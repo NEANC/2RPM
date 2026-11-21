@@ -455,6 +455,72 @@ def test_runtime_not_serialized(source_path):
     assert document.tree['_runtime'] == {'secret': 'hidden'}
 
 
+@pytest.mark.parametrize('merged', [
+    '<<: {_runtime: {secret: hidden}, retained: "keep"}\n',
+    '<<:\n  _runtime: {secret: hidden}\n  retained: "keep" # 继承说明\n',
+    '<<: [{_runtime: {secret: hidden}, retained: "keep"}, {retained: wrong}]\n'
+    '_runtime: {secret: override-hidden}\n',
+])
+def test_runtime_from_merge_not_serialized(tmp_path, merged):
+    path = tmp_path / 'merged_runtime.yaml'
+    source = merged + 'monitor: {target: ok.exe}\n'
+    path.write_text(source, encoding='utf-8')
+    document = read_document(path)
+    runtime = copy.deepcopy(document.tree['_runtime'])
+    saved = save_document(document, path, expected_fingerprint=document.fingerprint)
+    reloaded = read_document(path).tree
+    text = path.read_text(encoding='utf-8')
+
+    assert '_runtime' not in saved.tree
+    assert '_runtime' not in reloaded
+    assert '_runtime' not in text
+    assert 'hidden' not in text
+    assert saved.tree['retained'] == reloaded['retained'] == 'keep'
+    assert '"keep"' in text
+    if '# 继承说明' in source:
+        assert '# 继承说明' in text
+    assert document.tree['_runtime'] == runtime
+    assert document.fingerprint != saved.fingerprint
+
+
+@pytest.mark.parametrize('override', ['', '    unknown: overridden\n'])
+def test_delete_merged_key_keeps_shared_sources_after_round_trip(tmp_path, override):
+    path = tmp_path / 'merged_delete.yaml'
+    source = (
+        'shared: &base\n  max_wait: "-5s" # 继承说明\n'
+        '  unknown: remove\n  advanced: {custom: keep}\n'
+        'monitor:\n  target: ok.exe\n  common:\n    <<: *base\n'
+        + override + '    local: "keep" # 本地说明\nother: *base\n'
+        'untouched:\n  <<: {value: unchanged}\n')
+    path.write_text(source, encoding='utf-8')
+    document = read_document(path)
+    patched = patch_document(document, (
+        Change(('monitor', 'common', 'unknown'),
+               document.tree['monitor']['common']['unknown'], None, 'delete'),
+    ))
+    saved = save_document(patched, path, expected_fingerprint=document.fingerprint)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        reloaded = read_document(path).tree
+
+    for tree in (patched.tree, saved.tree, reloaded):
+        common = tree['monitor']['common']
+        assert 'unknown' not in common
+        assert common['max_wait'] == '-5s'
+        assert common['advanced'] == {'custom': 'keep'}
+        assert common['local'] == 'keep'
+        assert tree['other'] is tree['shared']
+        assert tree['shared']['unknown'] == 'remove'
+        assert tree['untouched'].merge
+    text = path.read_text(encoding='utf-8')
+    assert text.count('# 继承说明') == 2
+    assert '# 本地说明' in text
+    assert 'local: "keep"' in text
+    assert path.read_text(encoding='utf-8') != source
+    assert 'unknown' in document.tree['monitor']['common']
+    assert not any(isinstance(item.message, ReusedAnchorWarning) for item in caught)
+
+
 def test_save_as_and_continuous_save_refresh_fingerprint(source_path, tmp_path):
     document = read_document(source_path)
     destination = tmp_path / '另存 中文.yaml'

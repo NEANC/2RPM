@@ -344,6 +344,28 @@ def test_explicit_candidate_patch_deletes_only_confirmed_fields(tmp_path):
     assert read_document(path).tree == document.tree
 
 
+def test_confirmed_candidate_delete_from_merge_survives_round_trip(tmp_path):
+    path = tmp_path / 'merged_candidate.yaml'
+    path.write_text(
+        'monitor:\n  target: ok.exe\n  common:\n'
+        '    <<: {max_wait: -5s, unknown: remove}\n', encoding='utf-8')
+    document = read_document(path)
+    candidate = config_rules.analyze_config(
+        document.tree, config_dir=tmp_path, defaults=config.get_default_config())
+    assert any(change.path == ('monitor', 'common', 'unknown')
+               and change.operation == 'delete' for change in candidate.changes)
+    patched = patch_document(document, candidate.changes)
+    saved = save_document(patched, path, expected_fingerprint=document.fingerprint)
+    reloaded = read_document(path).tree
+
+    for tree in (candidate.tree, patched.tree, saved.tree, reloaded):
+        assert 'unknown' not in tree['monitor']['common']
+        assert tree['monitor']['common']['max_wait'] == '5s'
+    assert 'unknown' not in path.read_text(encoding='utf-8')
+    assert document.tree['monitor']['common']['unknown'] == 'remove'
+    assert document.tree['monitor']['common']['max_wait'] == '-5s'
+
+
 @pytest.mark.parametrize('title, content, values, names, expected', [
     ('{{字面}}', '{process_name:{width}} {screenshot_9}',
      {'process_name': 'demo', 'width': 8}, set(), ()),

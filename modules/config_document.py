@@ -8,6 +8,7 @@ from pathlib import Path
 
 from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedMap
+from ruamel.yaml.comments import merge_attrib
 
 from modules.config import _make_write_yaml
 from modules.config import get_default_config
@@ -140,6 +141,23 @@ def _patch_value(previous, replacement, used_names, memo=None):
     return _copy_branch(replacement, used_names, memo)
 
 
+def _delete_key(parent, key):
+    merged = getattr(parent, merge_attrib, ())
+    if any(key in source for source in merged):
+        for field, value in list(parent.items()):
+            parent[field] = value
+            if field in parent.ca.items:
+                continue
+            for source in merged:
+                if field not in source:
+                    continue
+                if field in source.ca.items:
+                    parent.ca.items[field] = copy.deepcopy(source.ca.items[field])
+                break
+        delattr(parent, merge_attrib)
+    del parent[key]
+
+
 def patch_document(document, changes: tuple[Change, ...]) -> ConfigDocument:
     try:
         tree = copy.deepcopy(document.tree)
@@ -158,7 +176,7 @@ def patch_document(document, changes: tuple[Change, ...]) -> ConfigDocument:
                 parent = child
             key = change.path[-1]
             if change.operation == 'delete':
-                del parent[key]
+                _delete_key(parent, key)
             else:
                 previous = parent.get(key) if isinstance(parent, dict) else parent[key]
                 parent[key] = _patch_value(previous, change.after, names)
@@ -185,7 +203,8 @@ def save_document(document, destination: Path, *,
         destination = Path(os.path.abspath(destination))
         _check_fingerprint(destination, expected_fingerprint)
         tree = copy.deepcopy(document.tree)
-        tree.pop('_runtime', None)
+        if '_runtime' in tree:
+            _delete_key(tree, '_runtime')
         descriptor, temporary = tempfile.mkstemp(
             dir=destination.parent, prefix=f'.{destination.name}.', suffix='.tmp')
         stream = os.fdopen(descriptor, 'w', encoding='utf-8')
