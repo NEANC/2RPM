@@ -22,6 +22,7 @@ from modules.config_document import (
     save_document,
 )
 from modules.config_rules import Change
+from modules.config_rules import analyze_config
 
 
 SOURCE = (
@@ -835,6 +836,200 @@ def test_delete_shared_target_merge_keeps_row_comments_after_round_trip(
         read_document(destination), destination, expected_fingerprint=saved.fingerprint)
     assert read_document(destination).tree == again.tree
     assert destination.read_text(encoding='utf-8') == text
+
+
+@pytest.mark.parametrize('merged, marker', [
+    ('    <<:\n      unknown: remove\n      # 保留时限前置说明\n'
+     '      max_wait: "5s"\n', '# 保留时限前置说明'),
+    ('    <<:\n      unknown: remove # 删除专属说明\n'
+     '      # 保留时限前置说明\n      max_wait: "5s"\n', '# 保留时限前置说明'),
+    ('    <<:\n      <<:\n        unknown: remove # 删除专属说明\n'
+     '        # 保留时限前置说明\n        max_wait: "5s"\n', '# 保留时限前置说明'),
+    ('    <<:\n      - unknown: remove # 删除专属说明\n'
+     '        # 保留时限前置说明\n        max_wait: "5s"\n'
+     '      - max_wait: "9s" # 非首来源说明\n        check_interval: "1s"\n',
+     '# 保留时限前置说明'),
+    ('    <<:\n      max_wait: "5s"\n      unknown: remove # 删除专属说明\n'
+     '      # 保留来源末尾说明\n', '# 保留来源末尾说明'),
+], ids=['standalone', 'after-eol', 'nested', 'multi-source', 'source-tail'])
+@pytest.mark.parametrize('confirmed_candidate', [False, True], ids=['delete', 'candidate'])
+def test_delete_merge_keeps_following_standalone_comments_after_round_trip(
+        tmp_path, merged, marker, confirmed_candidate):
+    path = tmp_path / 'following_comments.yaml'
+    source = 'monitor:\n  target: ok.exe\n  common:\n' + merged
+    path.write_text(source, encoding='utf-8')
+    document = read_document(path)
+    original = copy.deepcopy(document.tree)
+    changes = (Change(('monitor', 'common', 'unknown'), 'remove', None, 'delete'),)
+    if confirmed_candidate:
+        candidate = analyze_config(
+            document.tree, config_dir=tmp_path, defaults=get_default_config())
+        assert any(change.path == ('monitor', 'common', 'unknown')
+                   and change.operation == 'delete' for change in candidate.changes)
+        assert not any(change.path == ('monitor', 'common', 'max_wait')
+                       for change in candidate.changes)
+        changes = candidate.changes
+    patched = patch_document(document, changes)
+    destination = tmp_path / 'saved.yaml'
+    saved = save_document(patched, destination, expected_fingerprint=None)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        reloaded = read_document(destination).tree
+
+    for tree in (patched.tree, saved.tree, reloaded):
+        common = tree['monitor']['common']
+        assert 'unknown' not in common
+        assert common['max_wait'] == '5s'
+        assert type(common['max_wait']) is type(document.tree['monitor']['common']['max_wait'])
+        if 'check_interval:' in merged:
+            assert common['check_interval'] == '1s'
+    text = destination.read_text(encoding='utf-8')
+    assert text.count(marker) == 1
+    assert '# 删除专属说明' not in text
+    assert '# 非首来源说明' not in text
+    assert 'max_wait: "5s"' in text
+    assert document.tree == original
+    assert path.read_text(encoding='utf-8') == source
+    assert not any(isinstance(item.message, ReusedAnchorWarning) for item in caught)
+
+
+@pytest.mark.parametrize('override', ['', '    max_wait: "7s" # 本地时限说明\n'])
+def test_delete_merge_following_comment_respects_local_and_public_source(tmp_path, override):
+    path = tmp_path / 'following_public_comments.yaml'
+    source = (
+        'shared: &base\n  unknown: remove # 公共删除专属说明\n'
+        '  # 公共时限前置说明\n  max_wait: "5s"\nother: *base\n'
+        'monitor:\n  target: ok.exe\n  common:\n    <<: *base\n' + override)
+    path.write_text(source, encoding='utf-8')
+    document = read_document(path)
+    patched = patch_document(document, (
+        Change(('monitor', 'common', 'unknown'), 'remove', None, 'delete'),
+    ))
+    destination = tmp_path / 'saved.yaml'
+    save_document(patched, destination, expected_fingerprint=None)
+    reloaded = read_document(destination).tree
+
+    assert 'unknown' not in reloaded['monitor']['common']
+    assert reloaded['monitor']['common']['max_wait'] == ('7s' if override else '5s')
+    assert reloaded['shared']['unknown'] == 'remove'
+    assert reloaded['shared']['max_wait'] == '5s'
+    assert reloaded['other'] is reloaded['shared']
+    text = destination.read_text(encoding='utf-8')
+    assert text.count('# 公共时限前置说明') == (1 if override else 2)
+    assert text.count('# 公共删除专属说明') == 1
+    if override:
+        assert text.count('# 本地时限说明') == 1
+    assert document.tree['monitor']['common']['unknown'] == 'remove'
+    assert path.read_text(encoding='utf-8') == source
+
+
+@pytest.mark.parametrize('merged', [
+    '<<:\n  _runtime: {secret: hidden} # 运行专属说明\n'
+    '  # 保留设置前置说明\n  retained: "keep"\n',
+    '<<:\n  <<:\n    _runtime: {secret: hidden} # 运行专属说明\n'
+    '    # 保留设置前置说明\n    retained: "keep"\n',
+], ids=['single-source', 'nested'])
+def test_runtime_merge_keeps_following_standalone_comment_after_round_trip(tmp_path, merged):
+    path = tmp_path / 'following_runtime_comments.yaml'
+    source = merged + 'monitor: {target: ok.exe}\n'
+    path.write_text(source, encoding='utf-8')
+    document = read_document(path)
+    destination = tmp_path / 'saved.yaml'
+    saved = save_document(document, destination, expected_fingerprint=None)
+    reloaded = read_document(destination).tree
+
+    assert '_runtime' not in saved.tree
+    assert '_runtime' not in reloaded
+    assert saved.tree['retained'] == reloaded['retained'] == 'keep'
+    text = destination.read_text(encoding='utf-8')
+    assert text.count('# 保留设置前置说明') == 1
+    assert '# 运行专属说明' not in text
+    assert 'hidden' not in text
+    assert 'retained: "keep"' in text
+    assert document.tree['_runtime'] == {'secret': 'hidden'}
+    assert path.read_text(encoding='utf-8') == source
+
+
+def test_delete_shared_target_keeps_following_field_and_row_comments(tmp_path):
+    path = tmp_path / 'following_shared_target.yaml'
+    source = (
+        'shared: &row\n  # 保留共享行起始说明\n  <<: # 保留共享合并组说明\n'
+        '    provider: window\n    out: preview # 输出专属说明\n'
+        '    # 保留目标前置说明\n    target: "keep.exe"\n'
+        'push:\n  screenshot:\n    targets: [*row]\nexternal_ref: *row\n')
+    path.write_text(source, encoding='utf-8')
+    document = read_document(path)
+    patched = patch_document(document, (
+        Change(('push', 'screenshot', 'targets', 0, 'out'), 'preview', None, 'delete'),
+    ))
+    destination = tmp_path / 'saved.yaml'
+    saved = save_document(patched, destination, expected_fingerprint=None)
+    reloaded = read_document(destination).tree
+
+    for tree in (patched.tree, saved.tree, reloaded):
+        assert 'out' not in tree['push']['screenshot']['targets'][0]
+        assert tree['push']['screenshot']['targets'][0]['target'] == 'keep.exe'
+        assert tree['shared']['out'] == 'preview'
+        assert tree['external_ref'] is tree['shared']
+    text = destination.read_text(encoding='utf-8')
+    for marker in ('# 保留共享行起始说明', '# 保留共享合并组说明', '# 保留目标前置说明'):
+        assert text.count(marker) == 2
+    assert text.count('# 输出专属说明') == 1
+    assert path.read_text(encoding='utf-8') == source
+
+
+@pytest.mark.parametrize('merged, marker', [
+    ('    <<: {unknown: remove, max_wait: "5s"}\n'
+     '    unknown: local # 删除专属说明\n    # 本地末尾说明\n', '# 本地末尾说明'),
+    ('    <<:\n      unknown: remove\n      obsolete: remove # 删除专属说明\n'
+     '      # 保留连续删除后的时限说明\n      max_wait: "5s"\n',
+     '# 保留连续删除后的时限说明'),
+], ids=['local-tail', 'consecutive-deletes'])
+def test_confirmed_merge_deletes_keep_local_tail_and_following_comments(
+        tmp_path, merged, marker):
+    path = tmp_path / 'local_sequential_comments.yaml'
+    source = 'monitor:\n  target: ok.exe\n  common:\n' + merged
+    path.write_text(source, encoding='utf-8')
+    document = read_document(path)
+    candidate = analyze_config(
+        document.tree, config_dir=tmp_path, defaults=get_default_config())
+    patched = patch_document(document, candidate.changes)
+    destination = tmp_path / 'saved.yaml'
+    saved = save_document(patched, destination, expected_fingerprint=None)
+    reloaded = read_document(destination).tree
+
+    for tree in (patched.tree, saved.tree, reloaded):
+        assert 'unknown' not in tree['monitor']['common']
+        assert 'obsolete' not in tree['monitor']['common']
+        assert tree['monitor']['common']['max_wait'] == '5s'
+    text = destination.read_text(encoding='utf-8')
+    assert text.count(marker) == 1
+    assert '# 删除专属说明' not in text
+    assert document.tree['monitor']['common']['unknown'] in ('remove', 'local')
+    assert path.read_text(encoding='utf-8') == source
+
+
+@pytest.mark.parametrize('replacement', [False, True], ids=['plain-document', 'plain-patch'])
+def test_delete_plain_mapping_keeps_existing_save_behavior(tmp_path, replacement):
+    path = tmp_path / 'plain_delete.yaml'
+    path.write_text('monitor: {target: ok.exe}\n', encoding='utf-8')
+    document = read_document(path)
+    common = {'unknown': 'remove', 'max_wait': '5s'}
+    delete = Change(('monitor', 'common', 'unknown'), 'remove', None, 'delete')
+    if replacement:
+        changes = (Change(('monitor', 'common'), None, common, 'set'), delete)
+    else:
+        document = ConfigDocument(
+            {'monitor': {'target': 'ok.exe', 'common': common}}, path, document.fingerprint)
+        changes = (delete,)
+    patched = patch_document(document, changes)
+    destination = tmp_path / 'saved.yaml'
+    save_document(patched, destination, expected_fingerprint=None)
+    reloaded = read_document(destination).tree
+
+    assert reloaded['monitor']['common'] == {'max_wait': '5s'}
+    assert common == {'unknown': 'remove', 'max_wait': '5s'}
+    assert path.read_text(encoding='utf-8') == 'monitor: {target: ok.exe}\n'
 
 
 def test_save_as_and_continuous_save_refresh_fingerprint(source_path, tmp_path):

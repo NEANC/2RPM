@@ -146,18 +146,36 @@ def _patch_value(previous, replacement, used_names, memo=None):
     return _copy_branch(replacement, used_names, memo)
 
 
-def _field_comment(parent, key):
-    if key in parent.ca.items:
-        return parent.ca.items[key]
-    if key in (parent.lc.data or {}):
-        return None
+def _field_comment(parent, key, deleted_key):
+    comment = parent.ca.items.get(key)
+    fields = list(parent.lc.data or {})
+    if key in fields:
+        position = fields.index(key)
+        if position and fields[position - 1] == deleted_key:
+            previous = parent.ca.items.get(deleted_key)
+            if previous is not None:
+                return comment, previous[2]
+        return comment, None
+    if comment is not None:
+        return comment, None
     for source in getattr(parent, merge_attrib, ()):
         if key in source:
-            return _field_comment(source, key)
-    return None
+            return _field_comment(source, key, deleted_key)
+    return None, None
 
 
-def _merge_comments(merged, tree):
+def _following_comment(token):
+    text = token.value.partition('\n')[2]
+    if not text.strip():
+        return None
+    comment = copy.deepcopy(token)
+    comment.value = text
+    comment.start_mark.column = 0
+    comment.reset()
+    return comment
+
+
+def _merge_comments(merged, tree, deleted_key):
     retained = {id(node) for node in _nodes(tree)}
     names = _anchor_names(tree)
     sequence = getattr(merged, 'sequence', None)
@@ -177,6 +195,14 @@ def _merge_comments(merged, tree):
             for token in ([post] if post is not None else []) + (pre or []):
                 comments.setdefault(id(token), token)
         if isinstance(node, dict):
+            fields = list(node.lc.data or {})
+            item_comment = node.ca.items.get(deleted_key)
+            if fields and fields[-1] == deleted_key and item_comment is not None:
+                token = item_comment[2]
+                if token is not None:
+                    following = _following_comment(token)
+                    if following is not None:
+                        comments.setdefault(id(token), following)
             nested = getattr(node, merge_attrib, ())
             sequence = getattr(nested, 'sequence', None)
             if sequence is not None:
@@ -195,21 +221,32 @@ def _merge_comments(merged, tree):
 
 
 def _delete_key(parent, key, tree):
-    merged = getattr(parent, merge_attrib, ())
-    if any(key in source for source in merged):
-        for field, value in list(parent.items()):
-            comment = _field_comment(parent, field)
-            if comment is not None:
-                parent.ca.items[field] = copy.deepcopy(comment)
-            parent[field] = value
-        delattr(parent, merge_attrib)
-    else:
+    if not isinstance(parent, CommentedMap):
         del parent[key]
         return
+    merged = getattr(parent, merge_attrib, ())
+    comments = []
+    item_comment = parent.ca.items.get(key)
+    if item_comment is not None and item_comment[2] is not None:
+        following = _following_comment(item_comment[2])
+        if following is not None:
+            comments.append(following)
+    if any(key in source for source in merged):
+        for field, value in list(parent.items()):
+            comment, previous = _field_comment(parent, field, key)
+            if comment is not None:
+                parent.ca.items[field] = copy.deepcopy(comment)
+            if previous is not None:
+                following = _following_comment(previous)
+                if following is not None and following not in comments:
+                    comments.append(following)
+            parent[field] = value
+        delattr(parent, merge_attrib)
     del parent[key]
+    parent.ca.items.pop(key, None)
     if not parent:
         parent.fa.set_flow_style()
-    comments = _merge_comments(merged, tree)
+    comments.extend(_merge_comments(merged, tree, key))
     if not comments:
         return
     if parent is tree:
