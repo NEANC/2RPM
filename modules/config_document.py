@@ -99,8 +99,8 @@ def _anchor_names(tree):
     return names
 
 
-def _copy_branch(value, used_names):
-    branch = copy.deepcopy(value)
+def _copy_branch(value, used_names, memo=None):
+    branch = copy.deepcopy(value, memo)
     for node in _nodes(branch):
         getter = getattr(node, 'yaml_anchor', None)
         anchor = getter() if getter is not None else None
@@ -137,7 +137,7 @@ def _patch_value(previous, replacement, used_names, memo=None):
         for key, value in replacement.items():
             result[key] = _patch_value(result.get(key), value, used_names, memo)
         return result
-    return copy.deepcopy(replacement, memo)
+    return _copy_branch(replacement, used_names, memo)
 
 
 def patch_document(document, changes: tuple[Change, ...]) -> ConfigDocument:

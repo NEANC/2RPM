@@ -2,10 +2,12 @@ import copy
 import hashlib
 import os
 import stat
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from ruamel.yaml.error import ReusedAnchorWarning
 
 from modules.config import get_default_config
 from modules.config_document import (
@@ -185,6 +187,48 @@ def test_whole_mapping_patch_preserves_replacement_alias_identity(tmp_path):
     assert reloaded['shared']['nested']['value'] == 'old'
     assert reloaded['monitor']['launch']['nested']['value'] == 'new'
     assert reloaded['monitor']['launch']['nested']['custom'] == 'keep'
+
+
+@pytest.mark.parametrize('whole_mapping', [False, True])
+def test_whole_list_patch_keeps_external_alias_after_round_trip(tmp_path, whole_mapping):
+    path = tmp_path / 'list_alias.yaml'
+    path.write_text(
+        'shared: &item\n  provider: window\n  target: old # 目标说明\n'
+        '  custom: keep\nmonitor: {target: ok.exe}\npush:\n  screenshot:\n'
+        '    targets: &targets [*item, *item]\n    mirror: *targets\n'
+        'external_ref: *item\nexternal_targets: *targets\n', encoding='utf-8')
+    original = read_document(path)
+    before = original.tree['push']['screenshot']
+    field_path = ('push', 'screenshot')
+    if not whole_mapping:
+        before = before['targets']
+        field_path += ('targets',)
+    after = copy.deepcopy(before)
+    targets = after['targets'] if whole_mapping else after
+    targets[0]['target'] = 'new'
+    replacement = copy.deepcopy(after)
+    patched = patch_document(original, (Change(field_path, before, after, 'set'),))
+    saved = save_document(patched, path, expected_fingerprint=original.fingerprint)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        reloaded = read_document(path).tree
+
+    for tree in (patched.tree, saved.tree, reloaded):
+        screenshot = tree['push']['screenshot']
+        assert tree['external_ref'] is tree['shared']
+        assert tree['external_ref']['target'] == 'old'
+        assert tree['external_targets'][0] is tree['shared']
+        assert screenshot['targets'][0] is screenshot['targets'][1]
+        assert screenshot['targets'][0]['target'] == 'new'
+        assert screenshot['targets'][0]['custom'] == 'keep'
+        if whole_mapping:
+            assert screenshot['mirror'] is screenshot['targets']
+        else:
+            assert screenshot['mirror'] is tree['external_targets']
+    assert original.tree['shared']['target'] == 'old'
+    assert after == replacement
+    assert '# 目标说明' in path.read_text(encoding='utf-8')
+    assert not any(isinstance(item.message, ReusedAnchorWarning) for item in caught)
 
 
 def test_whole_list_reorder_preserves_item_comments_and_advanced_values(tmp_path):
