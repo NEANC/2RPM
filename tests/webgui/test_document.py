@@ -780,6 +780,63 @@ def test_delete_merged_key_preserves_source_sequence_item_comments(tmp_path):
     assert path.read_text(encoding='utf-8') == source
 
 
+@pytest.mark.parametrize('merged', [
+    '    provider: window\n    target: "keep.exe" # 保留目标行尾说明\n'
+    '    out: preview\n    advanced: {custom: keep}\n',
+    '    - provider: window\n      target: "keep.exe" # 保留目标行尾说明\n'
+    '      out: preview\n    - advanced: {custom: keep}\n',
+], ids=['single-source', 'multi-source'])
+@pytest.mark.parametrize('row_eol', ['', ' # 保留公共行尾说明'])
+def test_delete_shared_target_merge_keeps_row_comments_after_round_trip(
+        tmp_path, merged, row_eol):
+    path = tmp_path / 'shared_target_comments.yaml'
+    source = (
+        'shared: &row' + row_eol + '\n  # 保留行起始说明\n'
+        '  <<: # 保留合并组说明\n' + merged
+        + 'monitor: {target: ok.exe}\npush:\n  screenshot:\n'
+        '    targets:\n      - *row\nexternal_ref: *row\n')
+    path.write_text(source, encoding='utf-8')
+    document = read_document(path)
+    original = copy.deepcopy(document.tree)
+    patched = patch_document(document, (
+        Change(('push', 'screenshot', 'targets', 0, 'out'), 'preview', None, 'delete'),
+    ))
+    draft = copy.deepcopy(patched.tree)
+    destination = tmp_path / 'saved.yaml'
+    saved = save_document(patched, destination, expected_fingerprint=None)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        reloaded = read_document(destination).tree
+
+    for tree in (patched.tree, saved.tree, reloaded):
+        row = tree['push']['screenshot']['targets'][0]
+        assert 'out' not in row
+        assert row['provider'] == 'window'
+        assert row['target'] == 'keep.exe'
+        assert type(row['target']) is type(document.tree['shared']['target'])
+        assert row['advanced'] == {'custom': 'keep'}
+        assert row is not tree['shared']
+        assert tree['shared']['out'] == 'preview'
+        assert tree['shared'].merge
+        assert tree['external_ref'] is tree['shared']
+    text = destination.read_text(encoding='utf-8')
+    for marker in ('# 保留行起始说明', '# 保留合并组说明', '# 保留目标行尾说明'):
+        assert text.count(marker) == 2
+    if row_eol:
+        assert text.count('# 保留公共行尾说明') == 2
+    assert text.count('target: "keep.exe"') == 3
+    assert document.tree == original
+    assert patched.tree == draft
+    assert document.tree['push']['screenshot']['targets'][0] is document.tree['shared']
+    assert path.read_text(encoding='utf-8') == source
+    assert not list(tmp_path.glob('*.tmp'))
+    assert not any(isinstance(item.message, ReusedAnchorWarning) for item in caught)
+    again = save_document(
+        read_document(destination), destination, expected_fingerprint=saved.fingerprint)
+    assert read_document(destination).tree == again.tree
+    assert destination.read_text(encoding='utf-8') == text
+
+
 def test_save_as_and_continuous_save_refresh_fingerprint(source_path, tmp_path):
     document = read_document(source_path)
     destination = tmp_path / '另存 中文.yaml'

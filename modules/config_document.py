@@ -224,7 +224,15 @@ def _delete_key(parent, key, tree):
         for field, value in fields:
             if value is parent:
                 comment = node.ca.items.setdefault(field, [None, None, None, None])
-                comment[1] = (comment[1] or []) + comments
+                if isinstance(node, list) and parent.ca.comment:
+                    pre = parent.ca.comment[1] or []
+                    for token in (comment[1] or []) + comments:
+                        if token not in pre:
+                            pre.append(token)
+                    parent.ca.comment[1] = pre
+                    comment[1] = None
+                else:
+                    comment[1] = (comment[1] or []) + comments
                 return
 
 
