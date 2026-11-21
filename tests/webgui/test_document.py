@@ -1147,3 +1147,108 @@ def test_real_junction_parent_rejected(tmp_path):
         assert source.read_text(encoding='utf-8') == SOURCE
     finally:
         os.rmdir(link)
+
+
+@pytest.mark.parametrize('reorder', [False, True], ids=['one-row', 'reordered-shared'])
+@pytest.mark.parametrize('row_start', ['', '  # 保留行起始说明\n'])
+def test_plain_list_replacement_delete_keeps_commented_rows(tmp_path, reorder, row_start):
+    path = tmp_path / 'plain_owner_list.yaml'
+    source = (
+        'shared: &row\n' + row_start
+        + '  provider: window\n  out: preview # 删除输出说明\n'
+        '  # 保留目标说明\n  target: "keep.exe"\n'
+        '  advanced: {custom: keep}\n'
+        'other: &other {provider: window, target: "other.exe"}\n'
+        'monitor: {target: ok.exe}\npush:\n  screenshot:\n'
+        '    targets: &targets ' + ('[*other, *other, *row]' if reorder else '[*row]')
+        + '\nexternal_targets: *targets\nexternal_ref: *row\nexternal_other: *other\n')
+    path.write_text(source, encoding='utf-8')
+    document = read_document(path)
+    before = document.tree['push']['screenshot']['targets']
+    after = list(reversed(before)) if reorder else [copy.deepcopy(before[0])]
+    rebuilt = patch_document(document, (
+        Change(('push', 'screenshot', 'targets'), before, after, 'set'),
+    ))
+    assert type(rebuilt.tree['push']['screenshot']['targets']) is list
+    patched = patch_document(rebuilt, (
+        Change(('push', 'screenshot', 'targets', 0, 'out'), 'preview', None, 'delete'),
+    ))
+    assert path.read_text(encoding='utf-8') == source
+    destination = tmp_path / 'saved.yaml'
+    saved = save_document(patched, destination, expected_fingerprint=None)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        reloaded = read_document(destination).tree
+
+    for tree in (patched.tree, saved.tree, reloaded):
+        rows = tree['push']['screenshot']['targets']
+        assert 'out' not in rows[0]
+        assert rows[0]['target'] == 'keep.exe'
+        assert rows[0]['advanced'] == {'custom': 'keep'}
+        assert rows[0] is not tree['shared']
+        assert tree['shared']['out'] == 'preview'
+        assert tree['external_ref'] is tree['shared']
+        assert tree['external_targets'][-1] is tree['shared']
+        assert tree['external_other'] is tree['other']
+        if reorder:
+            assert rows[1] is rows[2]
+            assert rows[1]['target'] == 'other.exe'
+    text = destination.read_text(encoding='utf-8')
+    assert text.count('# 保留目标说明') == 2
+    assert text.count('# 删除输出说明') == 1
+    assert text.count('target: "keep.exe"') == 2
+    if row_start:
+        assert text.count('# 保留行起始说明') == 2
+    assert before[-1]['out'] == after[0]['out'] == 'preview'
+    assert rebuilt.tree['push']['screenshot']['targets'][0]['out'] == 'preview'
+    assert path.read_text(encoding='utf-8') == source
+    assert not list(tmp_path.glob('*.tmp'))
+    assert not any(isinstance(item.message, ReusedAnchorWarning) for item in caught)
+
+
+@pytest.mark.parametrize('root_owner', [False, True], ids=['replacement', 'plain-root'])
+@pytest.mark.parametrize('row_start', ['', '  # 保留行起始说明\n'])
+def test_plain_dict_owner_delete_keeps_commented_mapping(tmp_path, root_owner, row_start):
+    path = tmp_path / 'plain_owner_dict.yaml'
+    source = (
+        'shared: &row\n' + row_start
+        + '  out: preview # 删除输出说明\n  # 保留目标说明\n'
+        '  target: "keep.exe"\n  advanced: {custom: keep}\nmonitor: {target: ok.exe}\n')
+    path.write_text(source, encoding='utf-8')
+    original = read_document(path)
+    row = copy.deepcopy(original.tree['shared'])
+    owner = {'row': row, 'mirror': row}
+    if root_owner:
+        document = ConfigDocument(owner, path, original.fingerprint)
+        field_path = ('row', 'out')
+    else:
+        document = patch_document(original, (Change(('wrapper',), None, owner, 'set'),))
+        assert type(document.tree['wrapper']) is dict
+        field_path = ('wrapper', 'row', 'out')
+    patched = patch_document(document, (Change(field_path, 'preview', None, 'delete'),))
+    destination = tmp_path / 'saved.yaml'
+    saved = save_document(patched, destination, expected_fingerprint=None)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        reloaded = read_document(destination).tree
+
+    for tree in (patched.tree, saved.tree, reloaded):
+        container = tree if root_owner else tree['wrapper']
+        assert 'out' not in container['row']
+        assert container['row']['target'] == 'keep.exe'
+        assert container['row']['advanced'] == {'custom': 'keep'}
+        assert container['mirror']['out'] == 'preview'
+        assert container['row'] is not container['mirror']
+    text = destination.read_text(encoding='utf-8')
+    copies = 2 if root_owner else 3
+    assert text.count('# 保留目标说明') == copies
+    assert text.count('# 删除输出说明') == copies - 1
+    assert text.count('target: "keep.exe"') == copies
+    if row_start:
+        assert text.count('# 保留行起始说明') == copies
+    assert owner['row'] is owner['mirror']
+    assert owner['row']['out'] == 'preview'
+    assert original.tree['shared']['out'] == 'preview'
+    assert path.read_text(encoding='utf-8') == source
+    assert not list(tmp_path.glob('*.tmp'))
+    assert not any(isinstance(item.message, ReusedAnchorWarning) for item in caught)

@@ -260,6 +260,13 @@ def _delete_key(parent, key, tree):
         fields = node.items() if isinstance(node, dict) else enumerate(node)
         for field, value in fields:
             if value is parent:
+                if not hasattr(node, 'ca'):
+                    if parent.ca.comment is None:
+                        parent.ca.comment = [None, []]
+                    pre = parent.ca.comment[1] or []
+                    pre.extend(token for token in comments if token not in pre)
+                    parent.ca.comment[1] = pre
+                    return
                 comment = node.ca.items.setdefault(field, [None, None, None, None])
                 if isinstance(node, list) and parent.ca.comment:
                     pre = parent.ca.comment[1] or []
