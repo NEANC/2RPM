@@ -163,6 +163,55 @@ def test_nested_alias_anchors_remain_unique(tmp_path, value):
     assert reloaded['shared']['edited'] == 'old'
 
 
+def test_whole_mapping_patch_preserves_replacement_alias_identity(tmp_path):
+    path = tmp_path / 'mapping_alias.yaml'
+    path.write_text(
+        'shared: &base\n  nested: &child\n    value: old\n    custom: keep\n'
+        '  other: *child\nmonitor:\n  launch: *base\nexternal_ref: *child\n',
+        encoding='utf-8')
+    original = read_document(path)
+    before = original.tree['monitor']['launch']
+    after = copy.deepcopy(before)
+    after['nested']['value'] = 'new'
+    patched = patch_document(original, (
+        Change(('monitor', 'launch'), before, after, 'set'),
+    ))
+    saved = save_document(patched, path, expected_fingerprint=original.fingerprint)
+    reloaded = read_document(path).tree
+
+    assert saved.tree['monitor']['launch']['other'] is saved.tree['monitor']['launch']['nested']
+    assert reloaded['monitor']['launch']['other'] is reloaded['monitor']['launch']['nested']
+    assert reloaded['external_ref'] is reloaded['shared']['nested']
+    assert reloaded['shared']['nested']['value'] == 'old'
+    assert reloaded['monitor']['launch']['nested']['value'] == 'new'
+    assert reloaded['monitor']['launch']['nested']['custom'] == 'keep'
+
+
+def test_whole_list_reorder_preserves_item_comments_and_advanced_values(tmp_path):
+    path = tmp_path / 'reordered.yaml'
+    path.write_text(
+        'shared: &targets\n  - name: alpha # 第一项\n    custom: first\n'
+        '  - name: beta # 第二项\n    custom: second\n'
+        'monitor:\n  targets: *targets\nother: *targets\n', encoding='utf-8')
+    original = read_document(path)
+    before = original.tree['monitor']['targets']
+    after = copy.deepcopy(before)
+    after.reverse()
+    patched = patch_document(original, (
+        Change(('monitor', 'targets'), before, after, 'set'),
+    ))
+    save_document(patched, path, expected_fingerprint=original.fingerprint)
+    reloaded = read_document(path).tree
+    text = path.read_text(encoding='utf-8')
+
+    assert reloaded['other'] is reloaded['shared']
+    assert [item['name'] for item in reloaded['shared']] == ['alpha', 'beta']
+    assert [(item['name'], item['custom']) for item in reloaded['monitor']['targets']] == [
+        ('beta', 'second'), ('alpha', 'first')]
+    assert text.count('# 第一项') == 2
+    assert text.count('# 第二项') == 2
+
+
 def test_absent_target_created_before_replace_is_conflict(tmp_path, monkeypatch):
     import modules.config_document as module
 

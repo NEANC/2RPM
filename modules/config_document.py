@@ -126,13 +126,18 @@ def _shared(tree, value):
     return count > 1
 
 
-def _patch_value(previous, replacement, used_names):
+def _patch_value(previous, replacement, used_names, memo=None):
+    if memo is None:
+        memo = {}
+    if id(replacement) in memo:
+        return memo[id(replacement)]
     if isinstance(previous, dict) and isinstance(replacement, dict):
         result = _copy_branch(previous, used_names)
+        memo[id(replacement)] = result
         for key, value in replacement.items():
-            result[key] = _patch_value(result.get(key), value, used_names)
+            result[key] = _patch_value(result.get(key), value, used_names, memo)
         return result
-    return copy.deepcopy(replacement)
+    return copy.deepcopy(replacement, memo)
 
 
 def patch_document(document, changes: tuple[Change, ...]) -> ConfigDocument:
