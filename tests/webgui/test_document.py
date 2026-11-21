@@ -1,0 +1,479 @@
+import copy
+import hashlib
+import os
+import stat
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from modules.config import get_default_config
+from modules.config_document import (
+    ConfigConflictError,
+    ConfigDocument,
+    ConfigReadError,
+    ConfigSaveError,
+    new_document,
+    normalize_config_path,
+    patch_document,
+    read_document,
+    save_document,
+)
+from modules.config_rules import Change
+
+
+SOURCE = (
+    '# 保留说明\nmonitor:\n  target: "程序.exe" # 目标说明\n'
+    '  launch:\n    args: \'--name "中文 参数"\'\n'
+    'push:\n  screenshot:\n    image_host:\n'
+    '      - {provider: catbox, token: "${TOKEN}", options: {custom: keep}}\n'
+    'unknown:\n  value: 原样\n'
+)
+
+
+@pytest.fixture
+def source_path(tmp_path):
+    path = tmp_path / '中文 配置.yaml'
+    path.write_text(SOURCE, encoding='utf-8')
+    return path
+
+
+def test_read_document_never_writes(source_path, monkeypatch):
+    original = source_path.read_bytes()
+    writes = []
+
+    def forbidden(*args, **kwargs):
+        writes.append((args, kwargs))
+        pytest.fail('读取发生写入')
+
+    monkeypatch.setattr(os, 'replace', forbidden)
+    monkeypatch.setattr('tempfile.mkstemp', forbidden)
+    document = read_document(source_path)
+
+    assert isinstance(document, ConfigDocument)
+    assert document.path == source_path
+    assert document.fingerprint == hashlib.sha256(original).hexdigest()
+    assert source_path.read_bytes() == original
+    assert list(source_path.parent.iterdir()) == [source_path]
+    assert writes == []
+
+
+def test_new_document_uses_v4_defaults_without_creating_files(tmp_path):
+    document = new_document()
+
+    assert document.tree == get_default_config()
+    assert document.path is None
+    assert document.fingerprint is None
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_comments_advanced_fields_and_quotes_survive(source_path):
+    original = read_document(source_path)
+    patched = patch_document(original, (
+        Change(('monitor', 'target'), '程序.exe', '新程序.exe', 'set'),
+    ))
+    saved = save_document(
+        patched, source_path, expected_fingerprint=original.fingerprint)
+    text = source_path.read_text(encoding='utf-8')
+
+    assert original.tree['monitor']['target'] == '程序.exe'
+    assert saved.tree['unknown']['value'] == original.tree['unknown']['value']
+    assert saved.tree['monitor']['launch'] == original.tree['monitor']['launch']
+    assert saved.tree['push'] == original.tree['push']
+    assert '# 保留说明' in text
+    assert '# 目标说明' in text
+    assert 'target: "新程序.exe"' in text
+    assert 'token: "${TOKEN}"' in text
+    assert '${TOKEN}' in text
+    assert read_document(source_path).tree == saved.tree
+    assert saved.fingerprint == hashlib.sha256(source_path.read_bytes()).hexdigest()
+
+
+def test_patch_only_explicit_changes(source_path):
+    document = read_document(source_path)
+    patched = patch_document(document, (
+        Change(('push', 'screenshot', 'image_host', 0, 'token'),
+               '${TOKEN}', '${NEW_TOKEN}', 'set'),
+        Change(('monitor', 'launch', 'cwd'), None, '工作 目录', 'set'),
+        Change(('unknown', 'value'), '原样', None, 'delete'),
+    ))
+
+    assert patched.tree['push']['screenshot']['image_host'][0]['token'] == '${NEW_TOKEN}'
+    assert patched.tree['monitor']['launch']['cwd'] == '工作 目录'
+    assert 'value' not in patched.tree['unknown']
+    assert document.tree['unknown']['value'] == '原样'
+    assert document.tree['push']['screenshot']['image_host'][0]['token'] == '${TOKEN}'
+    assert patched.path == document.path
+    assert patched.fingerprint == document.fingerprint
+    assert source_path.read_text(encoding='utf-8') == SOURCE
+
+
+def test_mapping_patch_keeps_unmanaged_fields(source_path):
+    document = read_document(source_path)
+    patched = patch_document(document, (
+        Change(('monitor',), document.tree['monitor'], {'target': 'changed.exe'}, 'set'),
+    ))
+
+    assert patched.tree['monitor']['target'] == 'changed.exe'
+    assert patched.tree['monitor']['launch'] == document.tree['monitor']['launch']
+
+
+@pytest.mark.parametrize('field_path, replacement', [
+    (('monitor', 'common', 'known'), 'new'),
+    (('monitor', 'common'), {'known': 'new'}),
+])
+def test_patch_alias_branch_preserves_anchor(tmp_path, field_path, replacement):
+    path = tmp_path / 'alias.yaml'
+    path.write_text(
+        '# 顶部说明\nshared: &base\n  known: old # 锚点说明\n'
+        '  custom: retained\nmonitor:\n  common: *base\nother: *base\n',
+        encoding='utf-8')
+    original = read_document(path)
+    patched = patch_document(original, (
+        Change(field_path, 'old', replacement, 'set'),
+    ))
+    save_document(patched, path, expected_fingerprint=original.fingerprint)
+    reloaded = read_document(path).tree
+
+    assert reloaded['shared']['known'] == 'old'
+    assert reloaded['other'] is reloaded['shared']
+    assert reloaded['monitor']['common']['known'] == 'new'
+    assert reloaded['monitor']['common']['custom'] == 'retained'
+    assert original.tree['monitor']['common']['known'] == 'old'
+    assert '# 锚点说明' in path.read_text(encoding='utf-8')
+
+
+@pytest.mark.parametrize('value', ['old', '42', 'true', '3.5'])
+def test_nested_alias_anchors_remain_unique(tmp_path, value):
+    path = tmp_path / 'nested.yaml'
+    path.write_text(
+        f'shared: &base\n  label: &inside {value}\n  again: *inside\n'
+        '  edited: old\nmonitor:\n  common: *base\nother: *inside\n',
+        encoding='utf-8')
+    original = read_document(path)
+    patched = patch_document(original, (
+        Change(('monitor', 'common', 'edited'), 'old', 'new', 'set'),
+    ))
+    save_document(patched, path, expected_fingerprint=original.fingerprint)
+    reloaded = read_document(path).tree
+
+    assert reloaded['other'] is reloaded['shared']['label']
+    assert reloaded['monitor']['common']['again'] is reloaded['monitor']['common']['label']
+    assert reloaded['monitor']['common']['edited'] == 'new'
+    assert reloaded['shared']['edited'] == 'old'
+
+
+def test_absent_target_created_before_replace_is_conflict(tmp_path, monkeypatch):
+    import modules.config_document as module
+
+    path = tmp_path / '新建.yaml'
+    document = new_document()
+    draft = copy.deepcopy(document.tree)
+    real_dump = module.YAML.dump
+
+    def changing_dump(yaml, tree, stream, *args, **kwargs):
+        result = real_dump(yaml, tree, stream, *args, **kwargs)
+        path.write_bytes(b'external: true\n')
+        return result
+
+    monkeypatch.setattr(module.YAML, 'dump', changing_dump)
+    with pytest.raises(ConfigConflictError):
+        save_document(document, path, expected_fingerprint=None)
+
+    assert path.read_bytes() == b'external: true\n'
+    assert document.tree == draft
+    assert document.path is None
+    assert document.fingerprint is None
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_absent_target_race_at_atomic_install_is_conflict(tmp_path, monkeypatch):
+    import modules.config_document as module
+
+    path = tmp_path / 'new.yaml'
+    document = new_document()
+    real_rename = module.os.rename
+
+    def changing_rename(source, destination):
+        Path(destination).write_bytes(b'external: true\n')
+        return real_rename(source, destination)
+
+    monkeypatch.setattr(module.os, 'rename', changing_rename)
+    with pytest.raises(ConfigConflictError):
+        save_document(document, path, expected_fingerprint=None)
+
+    assert path.read_bytes() == b'external: true\n'
+    assert document.path is None
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_changed_target_after_confirmation_is_conflict(source_path, tmp_path):
+    document = read_document(source_path)
+    destination = tmp_path / '另存.yaml'
+    destination.write_bytes(b'old: true\n')
+    expected = hashlib.sha256(destination.read_bytes()).hexdigest()
+    destination.write_bytes(b'external: true\n')
+
+    with pytest.raises(ConfigConflictError):
+        save_document(document, destination, expected_fingerprint=expected)
+
+    assert destination.read_bytes() == b'external: true\n'
+    assert source_path.read_text(encoding='utf-8') == SOURCE
+    assert document.path == source_path
+
+
+@pytest.mark.parametrize('external', [b'external: true\n', None])
+def test_target_changed_during_serialization_is_conflict(
+        source_path, monkeypatch, external):
+    import modules.config_document as module
+
+    document = read_document(source_path)
+    draft = copy.deepcopy(document.tree)
+    real_dump = module.YAML.dump
+
+    def changing_dump(yaml, tree, stream, *args, **kwargs):
+        result = real_dump(yaml, tree, stream, *args, **kwargs)
+        if external is None:
+            source_path.unlink()
+        else:
+            source_path.write_bytes(external)
+        return result
+
+    monkeypatch.setattr(module.YAML, 'dump', changing_dump)
+    with pytest.raises(ConfigConflictError):
+        save_document(document, source_path, expected_fingerprint=document.fingerprint)
+
+    assert (source_path.read_bytes() if source_path.exists() else None) == external
+    assert document.tree == draft
+    assert list(source_path.parent.iterdir()) == ([source_path] if external else [])
+
+
+def test_existing_target_cannot_be_overwritten_with_none(source_path):
+    document = new_document()
+    with pytest.raises(ConfigConflictError):
+        save_document(document, source_path, expected_fingerprint=None)
+    assert source_path.read_text(encoding='utf-8') == SOURCE
+
+
+@pytest.mark.parametrize('stage', ['serialize', 'fdopen', 'close', 'replace'])
+def test_failed_replace_keeps_original_and_draft(source_path, monkeypatch, stage):
+    import modules.config_document as module
+
+    original = source_path.read_bytes()
+    document = read_document(source_path)
+    draft = patch_document(document, (
+        Change(('monitor', 'target'), '程序.exe', 'changed.exe', 'set'),
+    ))
+    before = copy.deepcopy(draft.tree)
+
+    def fail(*args, **kwargs):
+        raise OSError('private-secret')
+
+    if stage == 'serialize':
+        monkeypatch.setattr(module.YAML, 'dump', fail)
+    elif stage == 'fdopen':
+        monkeypatch.setattr(module.os, 'fdopen', fail)
+    elif stage == 'close':
+        real_fdopen = module.os.fdopen
+
+        class FailingClose:
+            def __init__(self, stream):
+                self.stream = stream
+
+            def __getattr__(self, name):
+                return getattr(self.stream, name)
+
+            def close(self):
+                self.stream.close()
+                raise OSError('private-secret')
+
+        monkeypatch.setattr(module.os, 'fdopen',
+                            lambda *a, **kw: FailingClose(real_fdopen(*a, **kw)))
+    else:
+        monkeypatch.setattr(module.os, 'replace', fail)
+
+    with pytest.raises(ConfigSaveError) as error:
+        save_document(draft, source_path, expected_fingerprint=draft.fingerprint)
+
+    assert 'private-secret' not in str(error.value)
+    assert source_path.read_bytes() == original
+    assert draft.tree == before
+    assert draft.fingerprint == hashlib.sha256(original).hexdigest()
+    assert list(source_path.parent.iterdir()) == [source_path]
+
+
+def test_close_failure_releases_raw_stream_and_temp_file(source_path, monkeypatch):
+    import modules.config_document as module
+
+    document = read_document(source_path)
+    opened = []
+    real_fdopen = module.os.fdopen
+
+    class FailingClose:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def __getattr__(self, name):
+            return getattr(self.stream, name)
+
+        def close(self):
+            raise OSError('private-close')
+
+    def capture_stream(*args, **kwargs):
+        stream = real_fdopen(*args, **kwargs)
+        opened.append(stream)
+        return FailingClose(stream)
+
+    monkeypatch.setattr(module.os, 'fdopen', capture_stream)
+    try:
+        with pytest.raises(ConfigSaveError) as error:
+            save_document(document, source_path,
+                          expected_fingerprint=document.fingerprint)
+        assert 'private-close' not in str(error.value)
+        assert opened[0].buffer.raw.closed
+        assert list(source_path.parent.iterdir()) == [source_path]
+        assert source_path.read_text(encoding='utf-8') == SOURCE
+    finally:
+        for stream in opened:
+            stream.close()
+
+
+def test_invalid_patch_does_not_mutate_document(source_path):
+    document = read_document(source_path)
+    before = copy.deepcopy(document.tree)
+    with pytest.raises(ConfigSaveError):
+        patch_document(document, (
+            Change(('monitor', 'target'), '程序.exe', 'first.exe', 'set'),
+            Change(('push', 'screenshot', 'image_host', 9, 'token'),
+                   None, 'private-token', 'set'),
+        ))
+    assert document.tree == before
+    assert source_path.read_text(encoding='utf-8') == SOURCE
+
+
+def test_runtime_not_serialized(source_path):
+    document = read_document(source_path)
+    document.tree['_runtime'] = {'secret': 'hidden'}
+    saved = save_document(
+        document, source_path, expected_fingerprint=document.fingerprint)
+
+    assert '_runtime' not in saved.tree
+    assert '_runtime' not in source_path.read_text(encoding='utf-8')
+    assert document.tree['_runtime'] == {'secret': 'hidden'}
+
+
+def test_save_as_and_continuous_save_refresh_fingerprint(source_path, tmp_path):
+    document = read_document(source_path)
+    destination = tmp_path / '另存 中文.yaml'
+    destination.write_bytes(b'old: true\n')
+    expected = hashlib.sha256(destination.read_bytes()).hexdigest()
+    saved = save_document(document, destination, expected_fingerprint=expected)
+    patched = patch_document(saved, (
+        Change(('monitor', 'target'), '程序.exe', 'again.exe', 'set'),
+    ))
+    again = save_document(patched, destination, expected_fingerprint=saved.fingerprint)
+
+    assert saved.fingerprint != again.fingerprint
+    assert again.path == destination
+    assert again.fingerprint == hashlib.sha256(destination.read_bytes()).hexdigest()
+    assert source_path.read_text(encoding='utf-8') == SOURCE
+    with pytest.raises(ConfigConflictError):
+        save_document(patched, destination, expected_fingerprint=saved.fingerprint)
+
+
+def test_low_level_save_does_not_normalize_destination(tmp_path):
+    path = tmp_path / 'a.YAML'
+    saved = save_document(new_document(), path, expected_fingerprint=None)
+    assert saved.path == path
+    assert path.exists()
+    assert not (tmp_path / 'a.YAML.yaml').exists()
+
+
+@pytest.mark.parametrize('name, final', [
+    ('a', 'a.yaml'), ('a.txt', 'a.txt.yaml'), ('a.yaml', 'a.yaml'),
+    ('a.yml', 'a.yml'), ('a.YAML', 'a.YAML.yaml'), ('a.YmL', 'a.YmL.yaml'),
+    ('中文 配置', '中文 配置.yaml'),
+])
+def test_normalize_config_path_keeps_cli_case_sensitive_suffix(tmp_path, name, final):
+    normalized = normalize_config_path(Path(name), program_dir=tmp_path)
+    assert normalized == tmp_path / final
+    assert normalize_config_path(normalized, program_dir=tmp_path) == normalized
+
+
+@pytest.mark.parametrize('source', [
+    '', '# 只有注释\n', 'null\n', '[]\n', 'private-secret: [\n',
+    'monitor: one\nmonitor: two\n',
+])
+def test_invalid_yaml_or_empty_root_returns_safe_read_error(tmp_path, source):
+    path = tmp_path / 'invalid.yaml'
+    path.write_text(source, encoding='utf-8')
+    original = path.read_bytes()
+    with pytest.raises(ConfigReadError) as error:
+        read_document(path)
+    assert 'private-secret' not in str(error.value)
+    assert path.read_bytes() == original
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_missing_read_never_creates_document(tmp_path):
+    path = tmp_path / 'missing.yaml'
+    with pytest.raises(ConfigReadError):
+        read_document(path)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_v4_compatible_scalars_are_read_without_write(tmp_path):
+    path = tmp_path / 'scalars.yaml'
+    source = (
+        'monitor:\n  target: ok.exe\npush:\n  screenshot:\n'
+        '    targets:\n      - {provider: window, target: App@{version}}\n'
+        '    image_host:\n      - {provider: catbox, token: ${TOKEN}}\n'
+    )
+    path.write_text(source, encoding='utf-8')
+    tree = read_document(path).tree
+    assert tree['push']['screenshot']['targets'][0]['target'] == 'App@{version}'
+    assert tree['push']['screenshot']['image_host'][0]['token'] == '${TOKEN}'
+    assert path.read_text(encoding='utf-8') == source
+
+
+@pytest.mark.parametrize('location', ['file', 'parent'])
+def test_reparse_point_rejected(source_path, monkeypatch, location):
+    checked = source_path if location == 'file' else source_path.parent
+    original_lstat = Path.lstat
+
+    def tagged_lstat(path):
+        if path == checked:
+            return SimpleNamespace(
+                st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT,
+                st_reparse_tag=stat.IO_REPARSE_TAG_MOUNT_POINT,
+                st_mode=stat.S_IFDIR if location == 'parent' else stat.S_IFREG)
+        return original_lstat(path)
+
+    monkeypatch.setattr(Path, 'lstat', tagged_lstat)
+    with pytest.raises(ConfigReadError):
+        read_document(source_path)
+    with pytest.raises(ConfigSaveError):
+        save_document(new_document(), source_path, expected_fingerprint=None)
+    assert source_path.read_text(encoding='utf-8') == SOURCE
+
+
+def test_real_junction_parent_rejected(tmp_path):
+    from tests.test_screenshot_winfs import make_junction
+
+    actual = tmp_path / 'actual'
+    actual.mkdir()
+    source = actual / 'original.yaml'
+    source.write_text(SOURCE, encoding='utf-8')
+    link = tmp_path / 'junction'
+    make_junction(link, actual)
+    try:
+        assert link.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        assert link.is_dir()
+        with pytest.raises(ConfigReadError):
+            read_document(link / source.name)
+        with pytest.raises(ConfigSaveError):
+            save_document(new_document(), link / 'new.yaml', expected_fingerprint=None)
+        assert list(actual.iterdir()) == [source]
+        assert source.read_text(encoding='utf-8') == SOURCE
+    finally:
+        os.rmdir(link)
