@@ -152,20 +152,28 @@ def _field_comment(parent, key, deleted_key):
     if key in fields:
         position = fields.index(key)
         if position and fields[position - 1] == deleted_key:
-            previous = parent.ca.items.get(deleted_key)
-            if previous is not None:
-                return comment, previous[2]
-        return comment, None
+            return comment, _tail_comments(parent, deleted_key), parent.lc.data[key]
+        return comment, [], parent.lc.data[key]
     if comment is not None:
-        return comment, None
+        return comment, [], None
     for source in getattr(parent, merge_attrib, ()):
         if key in source:
             return _field_comment(source, key, deleted_key)
-    return None, None
+    return None, [], None
 
 
-def _following_comment(token):
+def _following_comment(token, *, column=None, line=None):
     text = token.value.partition('\n')[2]
+    if column is not None and line is not None:
+        lines = token.value.splitlines(keepends=True)
+        text = ''
+        for index, part in enumerate(lines):
+            indentation = (token.start_mark.column if index == 0
+                           else len(part) - len(part.lstrip(' ')))
+            if (part.lstrip().startswith('#') and indentation <= column
+                    and token.start_mark.line + index > line):
+                text = ''.join(lines[index:])
+                break
     if not text.strip():
         return None
     comment = copy.deepcopy(token)
@@ -173,6 +181,31 @@ def _following_comment(token):
     comment.start_mark.column = 0
     comment.reset()
     return comment
+
+
+def _tail_comments(parent, key):
+    if key not in parent:
+        return []
+    position = (parent.lc.data or {}).get(key)
+    column, line = (position[1], position[0]) if position else (None, None)
+    item_comment = parent.ca.items.get(key)
+    tokens = [item_comment[2]] if item_comment is not None else []
+    value = parent[key]
+    while isinstance(value, (dict, list)) and value:
+        field = next(reversed(value)) if isinstance(value, dict) else len(value) - 1
+        if hasattr(value, 'ca'):
+            item_comment = value.ca.items.get(field)
+            if item_comment is not None:
+                tokens.append(item_comment[2 if isinstance(value, dict) else 0])
+            tokens.extend(value.ca.end)
+        value = value[field]
+    comments = []
+    for token in tokens:
+        if token is not None:
+            following = _following_comment(token, column=column, line=line)
+            if following is not None and following not in comments:
+                comments.append(following)
+    return comments
 
 
 def _merge_comments(merged, tree, deleted_key):
@@ -196,13 +229,9 @@ def _merge_comments(merged, tree, deleted_key):
                 comments.setdefault(id(token), token)
         if isinstance(node, dict):
             fields = list(node.lc.data or {})
-            item_comment = node.ca.items.get(deleted_key)
-            if fields and fields[-1] == deleted_key and item_comment is not None:
-                token = item_comment[2]
-                if token is not None:
-                    following = _following_comment(token)
-                    if following is not None:
-                        comments.setdefault(id(token), following)
+            if fields and fields[-1] == deleted_key:
+                for following in _tail_comments(node, deleted_key):
+                    comments.setdefault(id(following), following)
             nested = getattr(node, merge_attrib, ())
             sequence = getattr(nested, 'sequence', None)
             if sequence is not None:
@@ -225,25 +254,26 @@ def _delete_key(parent, key, tree):
         del parent[key]
         return
     merged = getattr(parent, merge_attrib, ())
-    comments = []
-    item_comment = parent.ca.items.get(key)
-    if item_comment is not None and item_comment[2] is not None:
-        following = _following_comment(item_comment[2])
-        if following is not None:
-            comments.append(following)
+    comments = _tail_comments(parent, key) if key in (parent.lc.data or {}) else []
     if any(key in source for source in merged):
+        positions = {}
         for field, value in list(parent.items()):
-            comment, previous = _field_comment(parent, field, key)
+            comment, previous, position = _field_comment(parent, field, key)
             if comment is not None:
                 parent.ca.items[field] = copy.deepcopy(comment)
-            if previous is not None:
-                following = _following_comment(previous)
-                if following is not None and following not in comments:
+            if position is not None:
+                positions[field] = copy.deepcopy(position)
+            for following in previous:
+                if following not in comments:
                     comments.append(following)
             parent[field] = value
+        for field, position in positions.items():
+            parent.lc.add_kv_line_col(field, position)
         delattr(parent, merge_attrib)
     del parent[key]
     parent.ca.items.pop(key, None)
+    if parent.lc.data:
+        parent.lc.data.pop(key, None)
     if not parent:
         parent.fa.set_flow_style()
     comments.extend(_merge_comments(merged, tree, key))

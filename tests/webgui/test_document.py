@@ -838,6 +838,179 @@ def test_delete_shared_target_merge_keeps_row_comments_after_round_trip(
     assert destination.read_text(encoding='utf-8') == text
 
 
+@pytest.mark.parametrize('value', [
+    '\n  # 删除块起始说明\n  nested:\n    child: remove # 删除块内说明\n'
+    '    # 删除块尾说明\n',
+    '\n  # 删除块起始说明\n  - child: remove # 删除块内说明\n'
+    '    # 删除块尾说明\n',
+    ' | # 删除块内说明\n  remove\n',
+    ' > # 删除块内说明\n  remove\n',
+], ids=['mapping', 'sequence', 'literal', 'folded'])
+@pytest.mark.parametrize('layout', ['plain', 'merge', 'nested', 'multi-source'])
+@pytest.mark.parametrize('confirmed_candidate', [False, True], ids=['delete', 'candidate'])
+def test_delete_block_value_keeps_following_field_comments(
+        tmp_path, value, layout, confirmed_candidate):
+    path = tmp_path / 'block_following_comments.yaml'
+    fields = 'unknown:' + value + '# 保留时限说明\nmax_wait: "5s"\n'
+    if layout == 'plain':
+        common = ''.join('    ' + line for line in fields.splitlines(keepends=True))
+    elif layout == 'merge':
+        common = '    <<:\n' + ''.join(
+            '      ' + line for line in fields.splitlines(keepends=True))
+    elif layout == 'nested':
+        common = '    <<:\n      <<:\n' + ''.join(
+            '        ' + line for line in fields.splitlines(keepends=True))
+    else:
+        common = '    <<:\n      -\n' + ''.join(
+            '        ' + line for line in fields.splitlines(keepends=True))
+        common += '      - max_wait: "9s" # 非首来源说明\n        check_interval: "1s"\n'
+    source = 'monitor:\n  target: ok.exe\n  common:\n' + common
+    path.write_text(source, encoding='utf-8')
+    document = read_document(path)
+    original = copy.deepcopy(document.tree)
+    before = document.tree['monitor']['common']['unknown']
+    changes = (Change(('monitor', 'common', 'unknown'), before, None, 'delete'),)
+    if confirmed_candidate:
+        candidate = analyze_config(
+            document.tree, config_dir=tmp_path, defaults=get_default_config())
+        assert any(change.path == ('monitor', 'common', 'unknown')
+                   and change.operation == 'delete' for change in candidate.changes)
+        assert not any(change.path == ('monitor', 'common', 'max_wait')
+                       for change in candidate.changes)
+        changes = candidate.changes
+    patched = patch_document(document, changes)
+    assert path.read_text(encoding='utf-8') == source
+    destination = tmp_path / 'saved.yaml'
+    saved = save_document(patched, destination, expected_fingerprint=None)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        reloaded = read_document(destination).tree
+
+    for tree in (patched.tree, saved.tree, reloaded):
+        common = tree['monitor']['common']
+        assert 'unknown' not in common
+        assert common['max_wait'] == '5s'
+        assert type(common['max_wait']) is type(document.tree['monitor']['common']['max_wait'])
+        if layout == 'multi-source':
+            assert common['check_interval'] == '1s'
+    text = destination.read_text(encoding='utf-8')
+    assert text.count('# 保留时限说明') == 1
+    for marker in ('# 删除块起始说明', '# 删除块内说明', '# 删除块尾说明', '# 非首来源说明'):
+        assert marker not in text
+    assert 'max_wait: "5s"' in text
+    assert document.tree == original
+    assert path.read_text(encoding='utf-8') == source
+    assert not list(tmp_path.glob('*.tmp'))
+    assert not any(isinstance(item.message, ReusedAnchorWarning) for item in caught)
+
+
+@pytest.mark.parametrize('value', [
+    '\n  child: hidden # 运行专属说明\n  # 运行块内说明\n',
+    '\n  - hidden # 运行专属说明\n  # 运行块内说明\n',
+    ' | # 运行专属说明\n  hidden\n',
+    ' > # 运行专属说明\n  hidden\n',
+], ids=['mapping', 'sequence', 'literal', 'folded'])
+@pytest.mark.parametrize('layout', ['plain', 'merge', 'nested'])
+def test_runtime_block_keeps_following_settings_comments(tmp_path, value, layout):
+    path = tmp_path / 'block_runtime_comments.yaml'
+    fields = '_runtime:' + value + '# 保留设置说明\nmonitor:\n  target: "ok.exe"\n'
+    if layout == 'plain':
+        source = fields
+    elif layout == 'merge':
+        source = '<<:\n' + ''.join(
+            '  ' + line for line in fields.splitlines(keepends=True))
+    else:
+        source = '<<:\n  <<:\n' + ''.join(
+            '    ' + line for line in fields.splitlines(keepends=True))
+    path.write_text(source, encoding='utf-8')
+    document = read_document(path)
+    original = copy.deepcopy(document.tree)
+    destination = tmp_path / 'saved.yaml'
+    saved = save_document(document, destination, expected_fingerprint=None)
+    reloaded = read_document(destination).tree
+
+    for tree in (saved.tree, reloaded):
+        assert '_runtime' not in tree
+        assert tree['monitor']['target'] == 'ok.exe'
+        assert type(tree['monitor']['target']) is type(document.tree['monitor']['target'])
+    text = destination.read_text(encoding='utf-8')
+    assert text.count('# 保留设置说明') == 1
+    for removed in ('_runtime', 'hidden', '# 运行专属说明', '# 运行块内说明'):
+        assert removed not in text
+    assert 'target: "ok.exe"' in text
+    assert document.tree == original
+    assert path.read_text(encoding='utf-8') == source
+    assert not list(tmp_path.glob('*.tmp'))
+
+
+@pytest.mark.parametrize('value', [
+    '\n  child: remove # 公共删除专属说明\n',
+    '\n  - remove # 公共删除专属说明\n',
+    ' | # 公共删除专属说明\n  remove\n',
+    ' > # 公共删除专属说明\n  remove\n',
+], ids=['mapping', 'sequence', 'literal', 'folded'])
+@pytest.mark.parametrize('override', ['', '    max_wait: "7s" # 本地时限说明\n'])
+def test_block_following_comment_respects_local_and_public_source(tmp_path, value, override):
+    path = tmp_path / 'block_public_comments.yaml'
+    fields = 'unknown:' + value + '# 公共时限前置说明\nmax_wait: "5s"\n'
+    source = (
+        'shared: &base\n' + ''.join(
+            '  ' + line for line in fields.splitlines(keepends=True))
+        + 'other: *base\nmonitor:\n  target: ok.exe\n  common:\n    <<: *base\n'
+        + override + 'untouched:\n  <<: {value: "keep"}\n')
+    path.write_text(source, encoding='utf-8')
+    document = read_document(path)
+    before = document.tree['monitor']['common']['unknown']
+    patched = patch_document(document, (
+        Change(('monitor', 'common', 'unknown'), before, None, 'delete'),
+    ))
+    destination = tmp_path / 'saved.yaml'
+    saved = save_document(patched, destination, expected_fingerprint=None)
+    reloaded = read_document(destination).tree
+
+    for tree in (patched.tree, saved.tree, reloaded):
+        assert 'unknown' not in tree['monitor']['common']
+        assert tree['monitor']['common']['max_wait'] == ('7s' if override else '5s')
+        assert tree['shared']['unknown'] == before
+        assert tree['shared']['max_wait'] == '5s'
+        assert tree['other'] is tree['shared']
+        assert tree['untouched'].merge
+    text = destination.read_text(encoding='utf-8')
+    assert text.count('# 公共时限前置说明') == (1 if override else 2)
+    assert text.count('# 公共删除专属说明') == 1
+    if override:
+        assert text.count('# 本地时限说明') == 1
+    assert document.tree['monitor']['common']['unknown'] == before
+    assert path.read_text(encoding='utf-8') == source
+
+
+@pytest.mark.parametrize('value', [
+    '\n  child: remove # 删除块内说明\n',
+    '\n  - remove # 删除块内说明\n',
+    ' | # 删除块内说明\n  remove\n',
+    ' > # 删除块内说明\n  remove\n',
+], ids=['mapping', 'sequence', 'literal', 'folded'])
+def test_deleted_block_keeps_inline_source_tail_comment(tmp_path, value):
+    path = tmp_path / 'block_source_tail.yaml'
+    fields = 'max_wait: "5s"\nunknown:' + value + '# 保留来源末尾说明\n'
+    source = 'monitor:\n  target: ok.exe\n  common:\n    <<:\n' + ''.join(
+        '      ' + line for line in fields.splitlines(keepends=True))
+    path.write_text(source, encoding='utf-8')
+    document = read_document(path)
+    patched = patch_document(document, (
+        Change(('monitor', 'common', 'unknown'),
+               document.tree['monitor']['common']['unknown'], None, 'delete'),
+    ))
+    destination = tmp_path / 'saved.yaml'
+    saved = save_document(patched, destination, expected_fingerprint=None)
+    assert saved.tree['monitor']['common'] == {'max_wait': '5s'}
+    assert read_document(destination).tree == saved.tree
+    text = destination.read_text(encoding='utf-8')
+    assert text.count('# 保留来源末尾说明') == 1
+    assert '# 删除块内说明' not in text
+    assert path.read_text(encoding='utf-8') == source
+
+
 @pytest.mark.parametrize('merged, marker', [
     ('    <<:\n      unknown: remove\n      # 保留时限前置说明\n'
      '      max_wait: "5s"\n', '# 保留时限前置说明'),
@@ -1252,3 +1425,39 @@ def test_plain_dict_owner_delete_keeps_commented_mapping(tmp_path, root_owner, r
     assert path.read_text(encoding='utf-8') == source
     assert not list(tmp_path.glob('*.tmp'))
     assert not any(isinstance(item.message, ReusedAnchorWarning) for item in caught)
+
+
+@pytest.mark.parametrize('value', [
+    '\n  child: remove # 删除块内说明\n',
+    '\n  - remove # 删除块内说明\n',
+    ' | # 删除块内说明\n  remove\n',
+    ' > # 删除块内说明\n  remove\n',
+], ids=['mapping', 'sequence', 'literal', 'folded'])
+def test_consecutive_candidate_deletes_keep_block_following_comment(tmp_path, value):
+    path = tmp_path / 'consecutive_block_comments.yaml'
+    fields = (
+        'unknown: remove\nobsolete:' + value
+        + '# 保留连续块式说明\nmax_wait: "5s"\n')
+    source = 'monitor:\n  target: ok.exe\n  common:\n    <<:\n' + ''.join(
+        '      ' + line for line in fields.splitlines(keepends=True))
+    path.write_text(source, encoding='utf-8')
+    document = read_document(path)
+    candidate = analyze_config(
+        document.tree, config_dir=tmp_path, defaults=get_default_config())
+    for field in ('unknown', 'obsolete'):
+        assert any(change.path == ('monitor', 'common', field)
+                   and change.operation == 'delete' for change in candidate.changes)
+    patched = patch_document(document, candidate.changes)
+    destination = tmp_path / 'saved.yaml'
+    saved = save_document(patched, destination, expected_fingerprint=None)
+    reloaded = read_document(destination).tree
+
+    for tree in (patched.tree, saved.tree, reloaded):
+        common = tree['monitor']['common']
+        assert 'unknown' not in common
+        assert 'obsolete' not in common
+        assert common['max_wait'] == '5s'
+    text = destination.read_text(encoding='utf-8')
+    assert text.count('# 保留连续块式说明') == 1
+    assert '# 删除块内说明' not in text
+    assert path.read_text(encoding='utf-8') == source
