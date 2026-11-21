@@ -1461,3 +1461,80 @@ def test_consecutive_candidate_deletes_keep_block_following_comment(tmp_path, va
     assert text.count('# 保留连续块式说明') == 1
     assert '# 删除块内说明' not in text
     assert path.read_text(encoding='utf-8') == source
+
+
+@pytest.mark.parametrize('multi_source', [False, True])
+@pytest.mark.parametrize('row_eol', ['', ' # 保留公共行尾说明'])
+@pytest.mark.parametrize('deleted', [False, True])
+def test_saved_return_tree_keeps_comments_across_repeated_edits(
+        tmp_path, monkeypatch, multi_source, row_eol, deleted):
+    path = tmp_path / 'shared_source.yaml'
+    fields = 'provider: window\ntarget: "keep.exe" # 保留目标说明\nout: preview\n'
+    merged = ''.join('    ' + line for line in fields.splitlines(keepends=True))
+    if multi_source:
+        merged = '    -\n' + ''.join(
+            '      ' + line for line in fields.splitlines(keepends=True))
+        merged += '    - advanced: {custom: keep}\n'
+    source = (
+        'shared: &row' + row_eol + '\n  # 保留行起始说明\n'
+        '  <<: # 保留合并组说明\n' + merged
+        + 'monitor: {target: "ok.exe"}\npush:\n  screenshot:\n'
+        '    targets: &targets [*row, *row]\n'
+        'external_ref: *row\nexternal_targets: *targets\n')
+    path.write_text(source, encoding='utf-8')
+    original = read_document(path)
+    draft = original
+    if deleted:
+        draft = patch_document(draft, (
+            Change(('push', 'screenshot', 'targets', 0, 'out'), 'preview', None, 'delete'),
+        ))
+    destination = tmp_path / '连续 保存.yaml'
+    saved = save_document(draft, destination, expected_fingerprint=None)
+
+    def forbidden_read(*args, **kwargs):
+        pytest.fail('保存返回树消费链不得重新读取配置文档')
+
+    monkeypatch.setattr('modules.config_document.read_document', forbidden_read)
+    baseline = destination.read_text(encoding='utf-8')
+    for marker in ('# 保留行起始说明', '# 保留合并组说明', '# 保留目标说明', row_eol.strip()):
+        if marker:
+            assert baseline.count(marker) == (3 if deleted else 1)
+    for number in range(5):
+        previous = saved
+        target = f'again-{number}.exe'
+        edited = patch_document(saved, (
+            Change(('monitor', 'target'), saved.tree['monitor']['target'], target, 'set'),
+        ))
+        saved = save_document(edited, destination, expected_fingerprint=previous.fingerprint)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            reloaded = read_document(destination)
+        for tree in (saved.tree, reloaded.tree):
+            rows = tree['push']['screenshot']['targets']
+            assert tree['monitor']['target'] == target
+            assert type(tree['monitor']['target']) is type(original.tree['monitor']['target'])
+            assert tree['external_ref'] is tree['shared']
+            assert tree['external_targets'][0] is tree['external_targets'][1] is tree['shared']
+            assert tree['shared']['out'] == 'preview'
+            assert ('out' not in rows[0]) == deleted
+            assert (rows[0] is tree['shared']) == (not deleted)
+            assert rows[0]['target'] == 'keep.exe'
+            assert type(rows[0]['target']) is type(original.tree['shared']['target'])
+            assert rows[1]['out'] == 'preview'
+            assert (rows[1] is tree['shared']) == (not deleted)
+            if multi_source:
+                assert rows[0]['advanced'] == rows[1]['advanced'] == {'custom': 'keep'}
+        text = destination.read_text(encoding='utf-8')
+        for marker in ('# 保留行起始说明', '# 保留合并组说明', '# 保留目标说明', row_eol.strip()):
+            if marker:
+                assert text.count(marker) == (3 if deleted else 1), (number, marker)
+        assert f'target: "{target}"' in text
+        assert 'target: "keep.exe"' in text
+        assert saved.path == destination
+        assert saved.fingerprint == reloaded.fingerprint
+        assert saved.fingerprint == hashlib.sha256(destination.read_bytes()).hexdigest()
+        assert saved.fingerprint != previous.fingerprint
+        assert previous.tree['monitor']['target'] != target
+        assert path.read_text(encoding='utf-8') == source
+        assert not list(tmp_path.glob('*.tmp'))
+        assert not any(isinstance(item.message, ReusedAnchorWarning) for item in caught)

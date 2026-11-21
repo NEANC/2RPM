@@ -95,6 +95,20 @@ def _nodes(tree):
             pending.extend(node)
 
 
+def _reset_comment_output(tree):
+    for node in _nodes(tree):
+        comment = getattr(node, 'ca', None)
+        if comment is None:
+            continue
+        pending = [comment.comment, comment.end, *comment.items.values()]
+        while pending:
+            token = pending.pop()
+            if isinstance(token, list):
+                pending.extend(token)
+            elif hasattr(token, 'reset'):
+                token.reset()
+
+
 def _anchor_names(tree):
     names = set()
     for node in _nodes(tree):
@@ -357,6 +371,7 @@ def save_document(document, destination: Path, *,
         tree = copy.deepcopy(document.tree)
         if '_runtime' in tree:
             _delete_key(tree, '_runtime', tree)
+        _reset_comment_output(tree)
         descriptor, temporary = tempfile.mkstemp(
             dir=destination.parent, prefix=f'.{destination.name}.', suffix='.tmp')
         stream = os.fdopen(descriptor, 'w', encoding='utf-8')
