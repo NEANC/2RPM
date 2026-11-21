@@ -187,7 +187,9 @@ def _yaml_text(tree):
 
 
 def _differences(before, after, path=()):
-    if path in (('push', 'screenshot', 'targets'), ('push', 'screenshot', 'image_host')):
+    if path in (('push', 'screenshot', 'targets'),
+                ('push', 'screenshot', 'image_host'),
+                ('push', 'push_channel_settings', 'channels')):
         if isinstance(before, list) and isinstance(after, list):
             return ([] if _yaml_text(before) == _yaml_text(after) else [
                 Change(path, copy.deepcopy(before), copy.deepcopy(after), 'set')])

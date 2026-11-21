@@ -286,6 +286,48 @@ def test_candidate_channel_overflow_is_safe_issue_not_log(tmp_path, caplog):
     assert 'private-' not in repr(candidate.issues)
 
 
+@pytest.mark.parametrize('raw, needs_change', [
+    ('      - sckey: example-key\n        provider: serverchan\n', True),
+    ('      - {sckey: example-key, provider: serverchan}\n', True),
+    ('      - {provider: serverchan, sckey: example-key}\n', False),
+], ids=['block-reordered', 'flow-reordered', 'canonical'])
+def test_candidate_channel_changes_match_cli_normalization(tmp_path, raw, needs_change):
+    path = tmp_path / 'channel_order.yaml'
+    source = 'monitor: {target: ok.exe}\npush:\n  push_channel_settings:\n    channels:\n'
+    path.write_text(source + raw, encoding='utf-8')
+    document = read_document(path)
+    defaults = config.get_default_config()
+    candidate = config_rules.analyze_config(
+        document.tree, config_dir=tmp_path, defaults=defaults)
+    channels = document.tree['push']['push_channel_settings']['channels']
+    normalized = candidate.tree['push']['push_channel_settings']['channels']
+    field_path = ('push', 'push_channel_settings', 'channels')
+    changes = [change for change in candidate.changes if change.path == field_path]
+
+    assert channels == normalized
+    assert list(normalized[0]) == ['provider', 'sckey']
+    assert len(changes) == int(needs_change)
+    if needs_change:
+        assert changes[0].operation == 'set'
+        assert changes[0].before == channels
+        assert changes[0].after == normalized
+    assert path.read_text(encoding='utf-8') == source + raw
+    patched = patch_document(document, candidate.changes)
+    saved = save_document(patched, path, expected_fingerprint=document.fingerprint)
+    reloaded = read_document(path).tree
+
+    for tree in (patched.tree, saved.tree, reloaded):
+        actual = tree['push']['push_channel_settings']['channels']
+        assert list(actual[0]) == ['provider', 'sckey']
+        assert actual[0].fa.flow_style() is True
+        assert config.correct_push_channel_config(copy.deepcopy(tree)) is False
+        assert config_rules.analyze_config(
+            tree, config_dir=tmp_path, defaults=defaults).changes == ()
+    assert list(channels[0]) == (
+        ['sckey', 'provider'] if needs_change else ['provider', 'sckey'])
+    assert '- {provider: serverchan, sckey: example-key}' in path.read_text(encoding='utf-8')
+
+
 def test_read_and_validate_never_write_or_apply_candidate(tmp_path, monkeypatch):
     path = tmp_path / '中文 配置.yaml'
     source = 'monitor:\n  target: ok.exe\nunknown:\n  value: keep\n'
