@@ -146,21 +146,86 @@ def _patch_value(previous, replacement, used_names, memo=None):
     return _copy_branch(replacement, used_names, memo)
 
 
-def _delete_key(parent, key):
+def _field_comment(parent, key):
+    if key in parent.ca.items:
+        return parent.ca.items[key]
+    if key in (parent.lc.data or {}):
+        return None
+    for source in getattr(parent, merge_attrib, ()):
+        if key in source:
+            return _field_comment(source, key)
+    return None
+
+
+def _merge_comments(merged, tree):
+    retained = {id(node) for node in _nodes(tree)}
+    names = _anchor_names(tree)
+    sequence = getattr(merged, 'sequence', None)
+    pending = [sequence] if sequence is not None else list(reversed(merged))
+    seen = set()
+    comments = {}
+    while pending:
+        node = pending.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        anchor = node.yaml_anchor()
+        if id(node) in retained or (anchor is not None and anchor.value in names):
+            continue
+        if node.ca.comment:
+            post, pre = node.ca.comment[:2]
+            for token in ([post] if post is not None else []) + (pre or []):
+                comments.setdefault(id(token), token)
+        if isinstance(node, dict):
+            nested = getattr(node, merge_attrib, ())
+            sequence = getattr(nested, 'sequence', None)
+            if sequence is not None:
+                pending.append(sequence)
+            else:
+                pending.extend(reversed(nested))
+        elif isinstance(node, list):
+            for item_comment in node.ca.items.values():
+                for slot in item_comment:
+                    tokens = slot if isinstance(slot, list) else [slot]
+                    for token in tokens:
+                        if token is not None:
+                            comments.setdefault(id(token), token)
+            pending.extend(reversed(node))
+    return copy.deepcopy(list(comments.values()))
+
+
+def _delete_key(parent, key, tree):
     merged = getattr(parent, merge_attrib, ())
     if any(key in source for source in merged):
         for field, value in list(parent.items()):
+            comment = _field_comment(parent, field)
+            if comment is not None:
+                parent.ca.items[field] = copy.deepcopy(comment)
             parent[field] = value
-            if field in parent.ca.items:
-                continue
-            for source in merged:
-                if field not in source:
-                    continue
-                if field in source.ca.items:
-                    parent.ca.items[field] = copy.deepcopy(source.ca.items[field])
-                break
         delattr(parent, merge_attrib)
+    else:
+        del parent[key]
+        return
     del parent[key]
+    if not parent:
+        parent.fa.set_flow_style()
+    comments = _merge_comments(merged, tree)
+    if not comments:
+        return
+    if parent is tree:
+        if parent.ca.comment is None:
+            parent.ca.comment = [None, []]
+        parent.ca.comment[1] = (parent.ca.comment[1] or []) + comments
+        return
+    for node in _nodes(tree):
+        if not isinstance(node, (dict, list)):
+            continue
+        fields = node.items() if isinstance(node, dict) else enumerate(node)
+        for field, value in fields:
+            if value is parent:
+                comment = node.ca.items.setdefault(field, [None, None, None, None])
+                comment[1] = (comment[1] or []) + comments
+                return
 
 
 def patch_document(document, changes: tuple[Change, ...]) -> ConfigDocument:
@@ -181,7 +246,7 @@ def patch_document(document, changes: tuple[Change, ...]) -> ConfigDocument:
                 parent = child
             key = change.path[-1]
             if change.operation == 'delete':
-                _delete_key(parent, key)
+                _delete_key(parent, key, tree)
             else:
                 previous = parent.get(key) if isinstance(parent, dict) else parent[key]
                 parent[key] = _patch_value(previous, change.after, names)
@@ -209,7 +274,7 @@ def save_document(document, destination: Path, *,
         _check_fingerprint(destination, expected_fingerprint)
         tree = copy.deepcopy(document.tree)
         if '_runtime' in tree:
-            _delete_key(tree, '_runtime')
+            _delete_key(tree, '_runtime', tree)
         descriptor, temporary = tempfile.mkstemp(
             dir=destination.parent, prefix=f'.{destination.name}.', suffix='.tmp')
         stream = os.fdopen(descriptor, 'w', encoding='utf-8')
