@@ -86,6 +86,11 @@ def _nodes(tree):
         yield node
         if isinstance(node, dict):
             pending.extend(node.values())
+            merged = getattr(node, merge_attrib, ())
+            pending.extend(merged)
+            sequence = getattr(merged, 'sequence', None)
+            if sequence is not None:
+                pending.append(sequence)
         elif isinstance(node, list):
             pending.extend(node)
 

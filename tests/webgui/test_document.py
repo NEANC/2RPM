@@ -231,6 +231,69 @@ def test_whole_list_patch_keeps_external_alias_after_round_trip(tmp_path, whole_
     assert not any(isinstance(item.message, ReusedAnchorWarning) for item in caught)
 
 
+@pytest.mark.parametrize('whole_mapping', [False, True])
+@pytest.mark.parametrize('merged', [
+    '      <<: {target: &label new, provider: window, custom: keep}\n',
+    '      <<: [{provider: window}, {target: &label new, custom: keep}]\n',
+    '      <<:\n        <<: {target: &label new, provider: window}\n'
+    '        custom: keep\n',
+    '      <<: &label [{target: new, provider: window}, {custom: keep}]\n'
+    '      source_ref: *label\n',
+], ids=['single-source', 'multi-source', 'nested-source', 'merge-sequence'])
+def test_whole_list_merge_anchors_keep_external_values_after_round_trip(
+        tmp_path, whole_mapping, merged):
+    path = tmp_path / 'merge_alias.yaml'
+    source = (
+        'shared: &label old\nreserved:\n'
+        '  <<: {hidden: &label_1 keep}\n  hidden: visible\n'
+        'monitor: {target: ok.exe}\npush:\n  screenshot:\n'
+        '    targets: []\n    advanced: "unchanged" # 保留高级说明\n'
+        'external_ref: *label\n')
+    path.write_text(source, encoding='utf-8')
+    replacement_path = tmp_path / 'replacement.yaml'
+    replacement_source = (
+        'targets: &targets\n    - &row\n' + merged
+        + '    - *row\nmirror: *targets\n')
+    replacement_path.write_text(replacement_source, encoding='utf-8')
+    original = read_document(path)
+    replacement = read_document(replacement_path)
+    before = original.tree['push']['screenshot']
+    after = replacement.tree
+    field_path = ('push', 'screenshot')
+    if not whole_mapping:
+        before = before['targets']
+        after = after['targets']
+        field_path += ('targets',)
+    patched = patch_document(original, (Change(field_path, before, after, 'set'),))
+    assert path.read_text(encoding='utf-8') == source
+    saved = save_document(patched, path, expected_fingerprint=original.fingerprint)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        reloaded = read_document(path).tree
+
+    for tree in (patched.tree, saved.tree, reloaded):
+        screenshot = tree['push']['screenshot']
+        assert tree['external_ref'] is tree['shared']
+        assert tree['external_ref'] == 'old'
+        assert tree['reserved']['hidden'] == 'visible'
+        assert tree['reserved'].merge
+        assert screenshot['advanced'] == 'unchanged'
+        assert screenshot['targets'][0] is screenshot['targets'][1]
+        assert screenshot['targets'][0]['target'] == 'new'
+        assert screenshot['targets'][0]['provider'] == 'window'
+        assert screenshot['targets'][0]['custom'] == 'keep'
+        assert screenshot['targets'][0].merge
+        if whole_mapping:
+            assert screenshot['mirror'] is screenshot['targets']
+    assert original.tree['shared'] == 'old'
+    assert original.tree['push']['screenshot']['targets'] == []
+    assert replacement.tree['targets'][0] is replacement.tree['targets'][1]
+    assert replacement.tree['targets'][0].merge
+    assert replacement_path.read_text(encoding='utf-8') == replacement_source
+    assert '# 保留高级说明' in path.read_text(encoding='utf-8')
+    assert not any(isinstance(item.message, ReusedAnchorWarning) for item in caught)
+
+
 def test_whole_list_reorder_preserves_item_comments_and_advanced_values(tmp_path):
     path = tmp_path / 'reordered.yaml'
     path.write_text(
