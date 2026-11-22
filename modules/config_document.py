@@ -36,8 +36,8 @@ class ConfigDocument:
     fingerprint: str | None
     # 不可变基线：读取/保存成功时的源文本，编辑与输出副作用不得原地改写
     _source: str | None = field(default=None, repr=False, compare=False)
-    # 明确编辑记录：记录 set/delete 意图；当前仅作意图台账，不作为渲染依据
-    _edits: tuple = field(default=(), repr=False, compare=False)
+    # 基线解析缓存：仅由 _baseline_tree 惰性填充，只读，不参与相等性
+    _baseline_cache: list = field(default_factory=list, repr=False, compare=False)
 
 
 def normalize_config_path(path: Path, *, program_dir: Path) -> Path:
@@ -88,6 +88,25 @@ def _normalize_newlines(text: str) -> str:
         str: 行尾为 LF 的文本。
     """
     return text.replace('\r\n', '\n')
+
+
+def _baseline_tree(document):
+    """按需解析并缓存只读基线树。
+
+    缓存放在文档私有槽内，仅供查询原始布局；新文档（读取、保存、新建、手工
+    构造）从空缓存开始，因此基线变化时自然失效。
+
+    Args:
+        document: 配置文档。
+
+    Returns:
+        dict | None: 只读基线树；没有源文本时为 None。
+    """
+    if document._source is None:
+        return None
+    if not document._baseline_cache:
+        document._baseline_cache.append(_parse_text(document._source))
+    return document._baseline_cache[0]
 
 
 def read_document(path: Path) -> ConfigDocument:
@@ -169,11 +188,31 @@ def _copy_branch(value, used_names, memo=None):
     return branch
 
 
-def _shared(tree, value):
-    count = int(tree is value)
-    for node in _nodes(tree):
-        children = node.values() if isinstance(node, dict) else node
+def _tree_index(tree):
+    """一次扫描得到节点列表、现存节点集合与锚点名称。
+
+    Args:
+        tree: 配置树。
+
+    Returns:
+        tuple: (节点列表, 现存节点 id 集合, 锚点名称集合)。
+    """
+    nodes = list(_nodes(tree))
+    retained = {id(node) for node in nodes}
+    names = set()
+    for node in nodes:
+        getter = getattr(node, 'yaml_anchor', None)
+        anchor = getter() if getter is not None else None
+        if anchor is not None and anchor.value:
+            names.add(anchor.value)
+    return nodes, retained, names
+
+
+def _shared(nodes, value):
+    count = int(nodes[0] is value)
+    for node in nodes:
         if isinstance(node, (dict, list)):
+            children = node.values() if isinstance(node, dict) else node
             count += sum(child is value for child in children)
     return count > 1
 
@@ -317,9 +356,7 @@ def _tail_comments(parent, key, original=None):
     return comments
 
 
-def _merge_comments(merged, tree, deleted_key):
-    retained = {id(node) for node in _nodes(tree)}
-    names = _anchor_names(tree)
+def _merge_comments(merged, retained, names, deleted_key):
     sequence = getattr(merged, 'sequence', None)
     pending = [sequence] if sequence is not None else list(reversed(merged))
     seen = set()
@@ -376,7 +413,7 @@ def _mapping_flow(node):
     return format_info is not None and format_info.flow_style()
 
 
-def _merge_sequence_comments(merged, tree):
+def _merge_sequence_comments(merged, retained):
     """收集来源序列容器上会被输出跳过的尾说明。
 
     flow 序列容器的尾说明不会被输出写出；块式序列若仍留在树中由输出正常
@@ -384,7 +421,7 @@ def _merge_sequence_comments(merged, tree):
 
     Args:
         merged: 映射上的 MergeValue。
-        tree: 当前草稿树，用于判断序列是否仍被保留。
+        retained: 当前草稿树中仍存在节点的 id 集合。
 
     Returns:
         list: 需要重新安置的说明 token 副本。
@@ -395,10 +432,8 @@ def _merge_sequence_comments(merged, tree):
     comment = getattr(sequence, 'ca', None)
     if comment is None:
         return []
-    if not _mapping_flow(sequence):
-        retained = any(node is sequence for node in _nodes(tree))
-        if retained:
-            return []
+    if not _mapping_flow(sequence) and id(sequence) in retained:
+        return []
     tokens = [token for token in comment.end
               if token is not None and hasattr(token, 'value')]
     if not tokens:
@@ -436,8 +471,9 @@ def _delete_key(parent, key, tree, original=None):
     if not parent:
         parent.fa.set_flow_style()
     # 存活字段说明从同组位置重新安置；合并来源分组说明仍沿既有外层路径
-    inner_comments = comments + _merge_sequence_comments(merged, tree)
-    outer_comments = _merge_comments(merged, tree, key)
+    nodes, retained, names = _tree_index(tree)
+    inner_comments = comments + _merge_sequence_comments(merged, retained)
+    outer_comments = _merge_comments(merged, retained, names, key)
     if parent is tree:
         if inner_comments or outer_comments:
             if parent.ca.comment is None:
@@ -453,7 +489,7 @@ def _delete_key(parent, key, tree, original=None):
         outer_comments = inner_comments + outer_comments
     if not outer_comments:
         return
-    for node in _nodes(tree):
+    for node in nodes:
         if not isinstance(node, (dict, list)):
             continue
         fields = node.items() if isinstance(node, dict) else enumerate(node)
@@ -490,15 +526,18 @@ def _apply_change(tree, change, baseline, names):
     """
     if not change.path or change.operation not in ('set', 'delete'):
         raise ValueError('配置补丁无效')
+    nodes = list(_nodes(tree))
     parent = tree
     base = baseline
     for key in change.path[:-1]:
         if isinstance(parent, dict) and key not in parent:
             parent[key] = CommentedMap()
         child = parent[key]
-        if _shared(tree, child):
+        if _shared(nodes, child):
             child = _copy_branch(child, names)
             parent[key] = child
+            # 私有化分支后新节点未进入旧列表，后续路径段需按当前树重新扫描
+            nodes = list(_nodes(tree))
         parent = child
         base = _lookup(base, key)
     key = change.path[-1]
@@ -512,13 +551,14 @@ def _apply_change(tree, change, baseline, names):
 def patch_document(document, changes: tuple[Change, ...]) -> ConfigDocument:
     try:
         tree = copy.deepcopy(document.tree)
-        baseline = _parse_text(document._source) if document._source is not None else None
+        baseline = _baseline_tree(document)
         names = _anchor_names(tree)
         for change in changes:
             _apply_change(tree, change, baseline, names)
         return ConfigDocument(
             tree, document.path, document.fingerprint,
-            _source=document._source, _edits=document._edits + tuple(changes))
+            _source=document._source,
+            _baseline_cache=document._baseline_cache)
     except Exception:
         raise ConfigSaveError('无法更新配置文档') from None
 

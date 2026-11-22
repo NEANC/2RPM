@@ -1989,3 +1989,39 @@ def test_block_merge_source_sequence_tail_comment_is_unique(tmp_path, body):
     assert 'remove' not in text
     assert document.tree == original
     assert path.read_text(encoding='utf-8') == source
+
+
+def test_block_merge_source_sequence_retained_tail_comment_stays_in_sequence(tmp_path):
+    path = tmp_path / 'block_source_sequence_retained.yaml'
+    source = (
+        'monitor:\n  target: ok.exe\n  common:\n'
+        '    <<:\n      - {max_wait: "5s"}\n        # 保留说明\n'
+        '    unknown: remove # 删除说明\n    local: "keep"\n')
+    path.write_text(source, encoding='utf-8')
+    document = read_document(path)
+    original = copy.deepcopy(document.tree)
+    before = document.tree['monitor']['common']['unknown']
+    patched = patch_document(document, (
+        Change(('monitor', 'common', 'unknown'), before, None, 'delete'),
+    ))
+    destination = tmp_path / 'saved.yaml'
+    saved = save_document(patched, destination, expected_fingerprint=None)
+    reloaded = read_document(destination).tree
+
+    for tree in (patched.tree, saved.tree, reloaded):
+        common = tree['monitor']['common']
+        assert 'unknown' not in common
+        assert common['max_wait'] == '5s'
+        assert common['local'] == 'keep'
+        assert common.merge
+    text = destination.read_text(encoding='utf-8')
+    assert text.count('# 保留说明') == 1
+    assert '# 删除说明' not in text
+    assert 'remove' not in text
+    comment_line = _marker_line(text, '# 保留说明')
+    assert _marker_line(text, '    <<:') < comment_line, text
+    assert _marker_line(text, '- {max_wait: "5s"}') < comment_line, text
+    assert comment_line < _marker_line(text, 'local: "keep"'), text
+    assert document.tree == original
+    assert path.read_text(encoding='utf-8') == source
+    assert saved.fingerprint == hashlib.sha256(destination.read_bytes()).hexdigest()
