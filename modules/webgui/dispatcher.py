@@ -288,6 +288,8 @@ class Dispatcher:
                 continue
             if job.command is not None:
                 job.result = self._closed_reply(job.command.request_id)
+            elif isinstance(job.event, SaveCompleted):
+                self._session.persistence.finish_save()
             elif job.event is None:
                 job.result = self._last_state
             job.done.set()

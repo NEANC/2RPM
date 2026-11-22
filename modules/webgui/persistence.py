@@ -353,8 +353,19 @@ class Persistence:
         except Exception:
             outcome = FAILED
         poster = self.events
+        posted = False
         if poster is not None:
-            poster(SaveCompleted(snapshot, outcome, saved))
+            posted = poster(SaveCompleted(snapshot, outcome, saved))
+        if not posted:
+            self.finish_save()
+
+    def note_saved(self, fingerprint):
+        """采用保存结果后把已观察指纹同步为新基线。
+
+        Args:
+            fingerprint: 保存返回的新磁盘指纹。
+        """
+        self._observed_fingerprint = fingerprint
 
     def finish_save(self):
         """由消费者在采用或放弃结果后释放保存互斥。"""

@@ -355,8 +355,9 @@ class Session:
         if snapshot.document != self._key:
             return
         if event.outcome == SAVED and event.saved is not None:
-            self.adopt_saved(
-                event.saved, snapshot.document, snapshot.revision)
+            if self.adopt_saved(
+                    event.saved, snapshot.document, snapshot.revision):
+                self._persistence.note_saved(event.saved.fingerprint)
         elif event.outcome == CONFLICT:
             self._persistence.check_external()
             if not self.has_disk_block():

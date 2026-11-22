@@ -13,6 +13,8 @@ from modules.config_document import save_document
 from modules.webgui.contracts import DocumentKey
 from modules.webgui.contracts import EditCommand
 from modules.webgui.contracts import FieldRef
+from modules.webgui.contracts import document_key_to_dict
+from modules.webgui.dispatcher import Dispatcher
 from modules.webgui.persistence import AUTO_SAVE_DELAY_MS
 from modules.webgui.persistence import SAVED
 from modules.webgui.persistence import SaveCompleted
@@ -407,6 +409,65 @@ def test_save_snapshot_keeps_later_edit_dirty(h):
     assert h.writes == 2
     assert read_document(h.path).tree['log']['max_log_files'] == '17'
     assert h.state.dirty is False
+
+
+def test_saved_fingerprint_tracks_new_baseline(h):
+    h.action('set_preferences', auto_save=False)
+    original = h.path.read_text(encoding='utf-8')
+    h.edit('log.max_log_files', '16')
+    assert h.action('save').code == 'saving'
+    h.wait_save()
+    saved = h.state.document
+    assert h.state.save_status == 'saved'
+
+    h.external_write(original)
+    h.advance(1000)
+
+    state = h.state
+    assert state.document.generation == saved.generation + 1
+    assert state.raw['log.max_log_files'] == '15'
+    assert h.writes == 1
+
+
+def test_closed_dispatcher_releases_save_mutex(h):
+    h.action('set_preferences', auto_save=False)
+    h.edit('log.max_log_files', '16')
+    started = threading.Event()
+    release = threading.Event()
+
+    def fail(_document, _destination, *, expected_fingerprint):
+        started.set()
+        release.wait(timeout=5)
+        raise ConfigSaveError('调度器已关闭')
+
+    h.session.persistence.saver = fail
+    assert h.action('save').code == 'saving'
+    assert started.wait(timeout=5), '保存未进入写入阶段'
+
+    h.dispatcher.close()
+    release.set()
+    h.session.persistence.wait_for_save()
+    assert h.session.persistence.is_saving() is False
+
+    h.session.persistence.saver = save_document
+    replacement = Dispatcher(h.session)
+    try:
+        state = replacement.snapshot()
+        reply = replacement.submit({
+            'type': 'action',
+            'request_id': 'after-close',
+            'document': document_key_to_dict(state.document),
+            'acknowledged_seq': state.acknowledged_seq,
+            'name': 'save',
+            'payload': {},
+        })
+        assert reply.status == 'ok'
+        assert reply.code == 'saving'
+        h.session.persistence.wait_for_save()
+        assert h.writes == 1
+        assert read_document(h.path).tree['log']['max_log_files'] == '16'
+    finally:
+        replacement.close()
 
 
 def test_manual_save_without_path_returns_needs_path(tmp_path):
