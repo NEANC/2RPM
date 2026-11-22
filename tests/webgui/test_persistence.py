@@ -1,5 +1,6 @@
 import io
 import threading
+import time
 
 import pytest
 
@@ -8,9 +9,14 @@ from modules.config import get_default_config
 from modules.config_document import ConfigSaveError
 from modules.config_document import new_document
 from modules.config_document import read_document
+from modules.config_document import save_document
+from modules.webgui.contracts import DocumentKey
 from modules.webgui.contracts import EditCommand
 from modules.webgui.contracts import FieldRef
 from modules.webgui.persistence import AUTO_SAVE_DELAY_MS
+from modules.webgui.persistence import SAVED
+from modules.webgui.persistence import SaveCompleted
+from modules.webgui.persistence import SaveSnapshot
 from modules.webgui.session import Session
 
 
@@ -35,9 +41,9 @@ def _write_config(path):
     return path
 
 
-def _changed_text(h):
+def _changed_text(h, old='max_log_files: 15', new='max_log_files: 16'):
     text = h.path.read_text(encoding='utf-8')
-    changed = text.replace('max_log_files: 15', 'max_log_files: 16')
+    changed = text.replace(old, new)
     assert changed != text
     return changed
 
@@ -64,12 +70,21 @@ def _blocking_saver(real, started, release):
     return saver
 
 
+def _notice_codes(state):
+    return [item['code'] for item in state.diagnostics
+            if item.get('kind') == 'notice']
+
+
 def test_auto_save_writes_after_500ms(h):
+    original = h.path.read_bytes()
     h.edit('log.max_log_files', '16')
     h.advance(499)
     assert h.writes == 0
     h.advance(1)
+    h.wait_save()
     assert h.writes == 1
+    assert h.path.read_bytes() != original
+    assert read_document(h.path).tree['log']['max_log_files'] == '16'
     assert h.state.dirty is False
     assert h.state.save_status == 'saved'
 
@@ -91,7 +106,21 @@ def test_auto_save_skips_incomplete_and_resumes_on_complete(h):
     h.advance(499)
     assert h.writes == 0
     h.advance(1)
+    h.wait_save()
     assert h.writes == 1
+
+
+def test_pending_cancel_without_write_in_flight(h):
+    before = h.path.read_bytes()
+    h.edit('log.max_log_files', '16')
+    h.action('set_preferences', auto_save=False)
+
+    h.advance(500)
+
+    assert h.writes == 0
+    assert h.path.read_bytes() == before
+    assert h.state.raw['log.max_log_files'] == '16'
+    assert h.state.dirty is True
 
 
 def test_disable_cancels_pending_not_completed_write(h):
@@ -118,6 +147,7 @@ def test_disable_cancels_pending_not_completed_write(h):
     disable_thread.join(timeout=5)
     assert not advance_thread.is_alive()
     assert not disable_thread.is_alive()
+    h.wait_save()
 
     assert outcomes['disable'].code == 'accepted'
     assert h.writes == 1
@@ -138,6 +168,7 @@ def test_enable_schedules_existing_eligible_draft(h):
     h.advance(499)
     assert h.writes == 0
     h.advance(1)
+    h.wait_save()
     assert h.writes == 1
 
 
@@ -153,6 +184,24 @@ def test_external_check_every_1000ms_in_both_modes(h, auto_save):
     h.advance(1)
     assert h.state.document.generation == before.generation + 1
     assert h.state.save_status == 'saved'
+    assert h.writes == 0
+
+
+def test_external_check_two_consecutive_periods(h):
+    h.action('set_preferences', auto_save=False)
+    first = h.state.document
+    h.external_write(_changed_text(h))
+    h.advance(1000)
+    second = h.state
+    assert second.document.generation == first.generation + 1
+    assert second.raw['log.max_log_files'] == '16'
+
+    h.external_write(_changed_text(
+        h, 'max_log_files: 16', 'max_log_files: 17'))
+    h.advance(1000)
+    third = h.state
+    assert third.document.generation == second.document.generation + 1
+    assert third.raw['log.max_log_files'] == '17'
     assert h.writes == 0
 
 
@@ -202,10 +251,15 @@ def test_unreadable_disk_blocks_overwrite(h):
     h.external_write('monitor: [')
     h.advance(1000)
     assert h.state.save_status == 'unreadable'
+    assert _notice_codes(h.state) == ['unreadable']
     blocked = h.path.read_bytes()
+
+    h.advance(1000)
+    assert _notice_codes(h.state) == ['unreadable']
 
     h.edit('log.max_log_files', '16')
     h.advance(500)
+    h.wait_save()
     assert h.state.save_status == 'unreadable'
     assert h.writes == 0
 
@@ -235,22 +289,29 @@ def test_failure_notice_once_until_new_attempt(h):
     h.session.persistence.saver = fail
 
     first = h.action('save')
-    assert first.status == 'error'
-    assert first.code == 'failed'
+    assert first.code == 'saving'
+    h.wait_save()
     assert h.state.save_status == 'failed'
     assert h.state.raw['log.max_log_files'] == '16'
-    assert h.dispatcher.take_notice()['code'] == 'save_failed'
-    assert h.dispatcher.take_notice() is None
-
-    h.advance(1000)
-    h.advance(1000)
-    assert h.dispatcher.take_notice() is None
-    assert h.state.save_status == 'failed'
+    assert _notice_codes(h.state) == ['save_failed']
     assert h.writes == 0
 
+    h.advance(1000)
+    h.advance(1000)
+    assert _notice_codes(h.state) == ['save_failed']
+    assert h.state.save_status == 'failed'
+
     second = h.action('save')
-    assert second.code == 'failed'
-    assert h.dispatcher.take_notice()['code'] == 'save_failed'
+    assert second.code == 'saving'
+    h.wait_save()
+    assert _notice_codes(h.state) == ['save_failed']
+
+    h.session.persistence.saver = save_document
+    h.action('save')
+    h.wait_save()
+    assert h.state.save_status == 'saved'
+    assert 'save_failed' not in _notice_codes(h.state)
+    assert h.writes == 1
 
 
 def test_repeated_manual_save_returns_busy_without_extra_write(h):
@@ -280,38 +341,69 @@ def test_repeated_manual_save_returns_busy_without_extra_write(h):
     release.set()
     worker.join(timeout=5)
     assert not worker.is_alive()
+    h.wait_save()
 
-    assert outcomes['first'].code == 'saved'
+    assert outcomes['first'].code == 'saving'
     assert h.writes == 1
     h.advance(2000)
     assert h.writes == 1
     assert h.state.dirty is False
 
 
+def test_two_manual_saves_write_once(h):
+    h.action('set_preferences', auto_save=False)
+    h.edit('log.max_log_files', '16')
+
+    first = h.action('save')
+    second = h.action('save')
+    h.wait_save()
+
+    assert first.code in ('saving', 'saved')
+    assert second.code in ('busy', 'saved')
+    assert h.writes == 1
+    assert h.state.dirty is False
+    assert read_document(h.path).tree['log']['max_log_files'] == '16'
+
+
+def test_clean_manual_save_writes_nothing(h):
+    before = h.path.read_bytes()
+    reply = h.action('save')
+    assert reply.code == 'saved'
+    assert h.writes == 0
+    assert h.path.read_bytes() == before
+    assert h.state.save_status == 'saved'
+
+
 def test_save_snapshot_keeps_later_edit_dirty(h):
     h.action('set_preferences', auto_save=False)
     h.edit('log.max_log_files', '16')
+    started = threading.Event()
+    release = threading.Event()
     persistence = h.session.persistence
-    real = persistence.saver
+    persistence.saver = _blocking_saver(
+        persistence.saver, started, release)
 
-    def saver(document, destination, *, expected_fingerprint):
-        session = h.session
-        _edit(session, 'log.max_log_files', '17', seq=2)
-        return real(
-            document, destination, expected_fingerprint=expected_fingerprint)
+    first = h.action('save')
+    assert first.code == 'saving'
+    assert started.wait(timeout=5), '保存未进入写入阶段'
 
-    persistence.saver = saver
+    begin = time.monotonic()
+    edit = h.edit('log.max_log_files', '17')
+    elapsed = time.monotonic() - begin
+    assert edit.status == 'ok'
+    assert elapsed < 1.0, '保存期间编辑被排队或超时'
 
-    reply = h.action('save')
+    release.set()
+    h.wait_save()
 
-    assert reply.code == 'saved'
-    assert h.writes == 1
     assert read_document(h.path).tree['log']['max_log_files'] == '16'
     assert h.state.raw['log.max_log_files'] == '17'
     assert h.state.dirty is True
     assert h.state.save_status == 'dirty'
 
-    assert h.action('save').code == 'saved'
+    second = h.action('save')
+    assert second.code == 'saving'
+    h.wait_save()
     assert h.writes == 2
     assert read_document(h.path).tree['log']['max_log_files'] == '17'
     assert h.state.dirty is False
@@ -324,6 +416,27 @@ def test_manual_save_without_path_returns_needs_path(tmp_path):
 
     assert session.persistence.save_current() == 'needs_path'
     assert session.state_view().save_status == 'dirty'
+
+
+def test_old_document_completion_is_discarded(tmp_path):
+    path = _write_config(tmp_path / 'config.yaml')
+    session = _session(path)
+    before = session.state_view()
+    baseline = session.baseline_fingerprint
+    saved = read_document(path)
+    snapshot = SaveSnapshot(
+        DocumentKey('other-document', 1), 0, path,
+        session.draft_document, baseline)
+
+    session.apply_save_result(SaveCompleted(snapshot, SAVED, saved))
+
+    after = session.state_view()
+    assert after.document == before.document
+    assert after.revision == 0
+    assert after.raw == before.raw
+    assert after.dirty is False
+    assert after.save_status == 'saved'
+    assert session.baseline_fingerprint == baseline
 
 
 def test_stale_timer_does_not_touch_new_document(tmp_path):
@@ -364,7 +477,8 @@ def test_incomplete_input_is_not_written(h):
 
     h.edit('monitor.target', 'notepad.exe')
     h.edit('log.max_log_files', '16')
-    assert h.action('save').code == 'saved'
+    assert h.action('save').code == 'saving'
+    h.wait_save()
     assert h.writes == 1
 
 
@@ -373,9 +487,10 @@ def test_complete_but_invalid_value_is_saved_and_diagnosed(h):
     h.edit('monitor.mode', 'bogus')
 
     reply = h.action('save')
+    assert reply.code == 'saving'
+    state = h.wait_save()
 
-    assert reply.code == 'saved'
     assert h.writes == 1
-    codes = [item['code'] for item in reply.state.diagnostics]
+    codes = [item['code'] for item in state.diagnostics]
     assert 'mode' in codes
     assert read_document(h.path).tree['monitor']['mode'] == 'bogus'

@@ -30,6 +30,11 @@ def _action(session, name, payload=None):
         dict(payload or {})))
 
 
+def _notices(state):
+    return [item for item in state.diagnostics
+            if item.get('kind') == 'notice']
+
+
 def test_missing_preferences_follow_system(tmp_path):
     preferences = load_preferences(tmp_path / 'gui.ini')
 
@@ -133,10 +138,27 @@ def test_preferences_write_failure_keeps_memory_choice(h, monkeypatch):
     assert reply.status == 'ok'
     assert reply.code == 'not_persisted'
     assert h.session.preferences.auto_save is False
-    assert h.session.take_notice() == {
-        'code': 'not_persisted', 'message': NOT_PERSISTED_NOTICE}
+    notices = _notices(h.state)
+    assert [item['code'] for item in notices] == ['not_persisted']
+    assert notices[0]['message'] == NOT_PERSISTED_NOTICE
     assert h.path.read_bytes() == yaml_before
     assert not (h.path.parent / 'gui.ini').exists()
+
+
+def test_notices_coexist_without_overwrite(h, monkeypatch):
+    h.action('set_preferences', auto_save=False)
+    h.edit('log.max_log_files', '16')
+
+    def explode(_path, _preferences):
+        raise OSError('无法写入偏好')
+
+    monkeypatch.setattr('modules.webgui.session.save_preferences', explode)
+
+    reply = h.action('set_preferences', auto_save=True)
+
+    assert reply.code == 'not_persisted'
+    codes = {item['code'] for item in _notices(h.state)}
+    assert codes == {'auto_save_enabled', 'not_persisted'}
 
 
 def test_reenable_prompts_and_reschedules(h):
@@ -148,7 +170,10 @@ def test_reenable_prompts_and_reschedules(h):
     reply = h.action('set_preferences', auto_save=True)
 
     assert reply.code == 'accepted'
-    assert h.dispatcher.take_notice() == {
-        'code': 'auto_save_enabled', 'message': AUTO_SAVE_ENABLED_NOTICE}
+    notices = [item for item in reply.state.diagnostics
+               if item.get('kind') == 'notice']
+    assert [item['code'] for item in notices] == ['auto_save_enabled']
+    assert notices[0]['message'] == AUTO_SAVE_ENABLED_NOTICE
     h.advance(500)
+    h.wait_save()
     assert h.writes == 1

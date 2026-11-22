@@ -169,6 +169,19 @@ class Harness:
     def advance(self, milliseconds):
         self.dispatcher.advance(milliseconds)
 
+    def wait_save(self, timeout=5.0):
+        """等待在途保存线程结束，并让完成事件经调度器生效。
+
+        Args:
+            timeout: 等待秒数。
+
+        Returns:
+            StateView: 保存结果生效后的状态快照。
+        """
+        self.session.persistence.wait_for_save(timeout)
+        self._sync()
+        return self.state
+
     def external_write(self, text):
         self.path.write_text(text, encoding='utf-8')
         self._digest = hashlib.sha256(self.path.read_bytes()).hexdigest()
@@ -217,4 +230,5 @@ def h(tmp_path, monkeypatch):
     try:
         yield harness
     finally:
+        session.persistence.wait_for_save()
         dispatcher.close()
