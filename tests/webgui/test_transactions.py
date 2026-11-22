@@ -43,6 +43,62 @@ def _changed_text(h):
     return changed
 
 
+def _pathless_session(tmp_path):
+    """建立无路径新文档的会话，返回会话、调度器与选择器替身。
+
+    Args:
+        tmp_path: 临时目录。
+
+    Returns:
+        tuple: (会话, 调度器, 选择器替身)。
+    """
+    selector = _Selector()
+    session = Session(
+        new_document(), clock=_Clock(),
+        preferences_path=tmp_path / 'gui.ini',
+        dialogs=selector, program_dir=tmp_path)
+    return session, Dispatcher(session), selector
+
+
+def _action_command(dispatcher, name):
+    """构造动作命令，携带当前文档身份与已确认编辑序号。"""
+    state = dispatcher.snapshot()
+    return {
+        'type': 'action',
+        'request_id': f'action-{name}',
+        'document': document_key_to_dict(state.document),
+        'acknowledged_seq': state.acknowledged_seq,
+        'name': name,
+        'payload': {},
+    }
+
+
+def _edit_command(dispatcher, raw):
+    """构造单字段编辑命令，序号紧接当前已确认序号。"""
+    state = dispatcher.snapshot()
+    return {
+        'type': 'edit',
+        'request_id': 'edit-1',
+        'document': document_key_to_dict(state.document),
+        'edit_seq': state.acknowledged_seq + 1,
+        'field': {'path': ['log', 'max_log_files'], 'item_id': None},
+        'raw': raw,
+    }
+
+
+def _confirm_command(dispatcher, choice):
+    """为当前事务构造确认命令。"""
+    state = dispatcher.snapshot()
+    return {
+        'type': 'confirm',
+        'request_id': f'confirm-{choice}',
+        'transaction_id': state.transaction['id'],
+        'document': document_key_to_dict(state.document),
+        'revision': state.revision,
+        'choice': choice,
+    }
+
+
 def test_save_as_locks_editing_saving_and_switching(h):
     h.action('set_preferences', auto_save=False)
     h.edit('log.max_log_files', '16')
@@ -881,5 +937,100 @@ def test_save_without_path_enters_save_as_transaction(tmp_path):
         assert target.exists()
         assert dispatcher.snapshot().dirty is False
         assert dispatcher.snapshot().revision == 0
+    finally:
+        dispatcher.close()
+
+
+def test_pathless_close_save_enters_save_as_then_asks_test(tmp_path):
+    session, dispatcher, selector = _pathless_session(tmp_path)
+    try:
+        assert dispatcher.submit(_edit_command(dispatcher, '16')).code == 'applied'
+        session._test = {'active': True, 'kind': 'capture', 'status': 'running'}
+
+        begin = dispatcher.submit(_action_command(dispatcher, 'close'))
+        assert begin.code == 'confirmation_required'
+
+        saved = dispatcher.submit(_confirm_command(dispatcher, 'save'))
+        assert saved.code == 'path_required'
+        assert saved.state.transaction['kind'] == 'save_as'
+        assert selector.requests == ['save_as']
+
+        target = tmp_path / 'saved.yaml'
+        asked = dispatcher.post(DialogCompleted(
+            saved.state.transaction['id'], saved.state.document,
+            saved.state.revision, str(target)))
+
+        assert asked.code == 'test_required'
+        assert read_document(target).tree['log']['max_log_files'] == '16'
+        assert dispatcher.snapshot().test is not None
+        assert session.path == target
+
+        done = dispatcher.submit(_confirm_command(dispatcher, 'end_test'))
+
+        assert done.code == 'completed'
+        assert session.exit_requested is True
+    finally:
+        dispatcher.close()
+
+
+def test_pathless_open_save_enters_save_as_then_continues(tmp_path):
+    session, dispatcher, selector = _pathless_session(tmp_path)
+    try:
+        assert dispatcher.submit(_edit_command(dispatcher, '16')).code == 'applied'
+
+        begin = dispatcher.submit(_action_command(dispatcher, 'open'))
+        assert begin.code == 'confirmation_required'
+
+        saved = dispatcher.submit(_confirm_command(dispatcher, 'save'))
+        assert saved.code == 'path_required'
+        assert saved.state.transaction['kind'] == 'save_as'
+
+        target = tmp_path / 'saved.yaml'
+        resumed = dispatcher.post(DialogCompleted(
+            saved.state.transaction['id'], saved.state.document,
+            saved.state.revision, str(target)))
+
+        assert resumed.code == 'path_required'
+        assert resumed.state.transaction['kind'] == 'open'
+        assert resumed.state.transaction['phase'] == 'awaiting_path'
+        assert selector.requests == ['save_as', 'open']
+        assert read_document(target).tree['log']['max_log_files'] == '16'
+
+        other = tmp_path / 'other.yaml'
+        other.write_text('monitor: {target: other.exe}\n', encoding='utf-8')
+        completed = dispatcher.post(DialogCompleted(
+            resumed.state.transaction['id'], resumed.state.document,
+            resumed.state.revision, str(other)))
+
+        assert completed.code == 'completed'
+        assert session.path == other
+        assert dispatcher.snapshot().raw['monitor.target'] == 'other.exe'
+        assert dispatcher.snapshot().dirty is False
+    finally:
+        dispatcher.close()
+
+
+def test_pathless_save_cancel_restores_original_prompt(tmp_path):
+    session, dispatcher, selector = _pathless_session(tmp_path)
+    try:
+        assert dispatcher.submit(_edit_command(dispatcher, '16')).code == 'applied'
+        dispatcher.submit(_action_command(dispatcher, 'open'))
+
+        saved = dispatcher.submit(_confirm_command(dispatcher, 'save'))
+        assert saved.code == 'path_required'
+
+        cancelled = dispatcher.post(DialogCompleted(
+            saved.state.transaction['id'], saved.state.document,
+            saved.state.revision, None))
+
+        assert cancelled.code == 'confirmation_required'
+        state = dispatcher.snapshot()
+        assert state.transaction['kind'] == 'open'
+        assert state.transaction['phase'] == 'awaiting_choice'
+        assert state.transaction['options'] == ['save', 'discard', 'cancel']
+        assert state.dirty is True
+        assert state.raw['log.max_log_files'] == '16'
+        assert session.path is None
+        assert selector.requests == ['save_as']
     finally:
         dispatcher.close()

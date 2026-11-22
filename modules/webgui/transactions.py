@@ -86,6 +86,7 @@ class _Active:
     options: tuple[str, ...] = ()
     path: Path | None = None
     locked: bool = False
+    resume: str | None = None
 
 
 def _new_id():
@@ -227,7 +228,7 @@ class Transactions:
         if active.phase != AWAITING_PATH:
             return self._error(request_id, 'unexpected_dialog')
         if event.selection is None:
-            return self._finish(CANCELLED, request_id)
+            return self._abort_flow(CANCELLED, request_id)
         native = Path(str(event.selection))
         target = normalize_config_path(native, program_dir=session.program_dir)
         if not native.is_absolute():
@@ -364,6 +365,7 @@ class Transactions:
             active.phase = AWAITING_TEST
             active.choice = None
             active.options = ('end_test', 'cancel')
+            active.document = session.document_key
             active.revision = session.revision
         session.touch()
         return self._ok(request_id, TEST_REQUIRED)
@@ -459,22 +461,24 @@ class Transactions:
     def _save_current(self, request_id):
         """同步保存当前草稿，成功时返回 None。
 
+        无路径草稿转入另存为路径流程，完成后继续原动作。
+
         Args:
             request_id: 请求标识。
 
         Returns:
-            Reply | None: 保存失败或不允许时的错误回复。
+            Reply | None: 保存失败、转入路径流程或不允许时的回复。
         """
         session = self._session
         if is_incomplete(session.draft_document.tree):
             return self._error(request_id, 'incomplete')
-        path = session.path
-        if path is None:
-            return self._error(request_id, 'needs_path')
-        if session.has_disk_block():
-            return self._error(request_id, 'conflict')
         if session.persistence.is_saving():
             return self._error(request_id, 'busy')
+        path = session.path
+        if path is None:
+            return self._begin_resumed_save_as(request_id)
+        if session.has_disk_block():
+            return self._error(request_id, 'conflict')
         key = session.document_key
         revision = session.revision
         try:
@@ -490,10 +494,33 @@ class Transactions:
         session.persistence.note_saved(saved.fingerprint)
         return None
 
+    def _begin_resumed_save_as(self, request_id):
+        """把无路径草稿转入另存为流程，成功后继续原动作。
+
+        Args:
+            request_id: 请求标识。
+
+        Returns:
+            Reply: 已打开路径选择器的结果。
+        """
+        session = self._session
+        active = self._active
+        active.resume = active.kind
+        active.kind = 'save_as'
+        active.phase = AWAITING_PATH
+        active.choice = None
+        active.options = ()
+        active.locked = True
+        active.path = None
+        active.expected_fingerprint = None
+        session.touch()
+        self._request('save_as')
+        return self._ok(request_id, PATH_REQUIRED)
+
     def _advance_path_choice(self, request_id):
         active = self._active
         if active.choice == 'cancel':
-            return self._finish(CANCELLED, request_id)
+            return self._abort_flow(CANCELLED, request_id)
         if active.choice == 'confirm' and active.path is not None:
             return self._prepare_target(request_id, active.path)
         return self._error(request_id, 'unexpected_choice')
@@ -501,7 +528,7 @@ class Transactions:
     def _advance_overwrite(self, request_id):
         active = self._active
         if active.choice == 'cancel':
-            return self._finish(CANCELLED, request_id)
+            return self._abort_flow(CANCELLED, request_id)
         if active.choice != 'overwrite':
             return self._error(request_id, 'unexpected_choice')
         return self._install(
@@ -607,14 +634,59 @@ class Transactions:
         except ConfigConflictError:
             code = 'new_conflict' if kind == 'new' else 'save_as_conflict'
             session.notify(code, '目标文件已变化，已保留当前草稿')
-            return self._finish(BLOCKED, request_id)
+            return self._abort_flow(BLOCKED, request_id)
         except (ConfigSaveError, OSError):
             code = 'new_failed' if kind == 'new' else 'save_as_failed'
             session.notify(code, '写入目标文件失败，已保留当前草稿')
-            return self._finish(FAILED, request_id)
+            return self._abort_flow(FAILED, request_id)
+        resume = active.resume
         session.adopt_switched(saved, kind)
         session.persistence.note_saved(saved.fingerprint)
+        if resume is not None:
+            active.resume = None
+            active.kind = resume
+            active.document = session.document_key
+            active.revision = session.revision
+            active.path = None
+            active.expected_fingerprint = None
+            if resume == 'close':
+                return self._after_close(request_id)
+            return self._start_path(request_id, resume)
         return self._finish(COMPLETED, request_id)
+
+    def _abort_flow(self, result, request_id):
+        """取消或失败时结束路径流程；源自保存选项时恢复原选择提示。
+
+        Args:
+            result: 结果码。
+            request_id: 请求标识。
+
+        Returns:
+            Reply: 终态结果或恢复后的原动作提示。
+        """
+        active = self._active
+        if active is None or active.resume is None:
+            return self._finish(result, request_id)
+        self._restore_parent()
+        code = CONFIRMATION_REQUIRED if result == CANCELLED else result
+        return self._reply(request_id, code, ok=(result == CANCELLED))
+
+    def _restore_parent(self):
+        """把另存为路径流程还原为原动作的保存、放弃、取消提示。"""
+        active = self._active
+        session = self._session
+        parent = active.resume
+        active.resume = None
+        active.kind = parent
+        active.phase = AWAITING_CHOICE
+        active.choice = None
+        active.options = ('save', 'discard', 'cancel')
+        active.locked = False
+        active.path = None
+        active.expected_fingerprint = None
+        active.document = session.document_key
+        active.revision = session.revision
+        session.touch()
 
     def _finish(self, result, request_id, *, exiting=False):
         self._active = None

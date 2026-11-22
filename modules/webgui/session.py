@@ -516,7 +516,8 @@ class Session:
         self._save_failed = False
         self._unreadable = False
         self._conflict = None
-        self._test = None
+        if kind != 'save_as':
+            self._test = None
         self._transactions.dismiss_conflict()
         self._drop_notices({
             'save_failed',
