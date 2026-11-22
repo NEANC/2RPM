@@ -1654,3 +1654,150 @@ def test_runtime_merged_block_keeps_physical_tail_comments(tmp_path, value, merg
     assert path.read_text(encoding='utf-8') == source
     assert saved.fingerprint == reloaded.fingerprint
     assert not list(tmp_path.glob('*.tmp'))
+
+
+@pytest.mark.parametrize('value, layout, confirmed_candidate, saved_input', [
+    (' remove # 删除专属说明\n', 'plain', False, False),
+    (' remove\n', 'merge', True, True),
+    (' {child: remove} # 删除专属说明\n', 'plain', True, False),
+    (' [remove] # 删除专属说明\n', 'merge', False, True),
+    (' {child:\n      remove} # 删除专属说明\n', 'plain', False, False),
+    (' [\n    remove] # 删除专属说明\n', 'public', False, True),
+    (' remove # 删除专属说明\n', 'public-override', False, False),
+], ids=['scalar-delete', 'standalone-merge-saved-candidate', 'flow-map-candidate',
+        'flow-list-merge-saved', 'multiline-flow-map', 'multiline-flow-public-saved',
+        'scalar-public-override'])
+def test_delete_finished_value_keeps_deeper_following_comments(
+        tmp_path, monkeypatch, value, layout, confirmed_candidate, saved_input):
+    path = tmp_path / 'deeper_following_comments.yaml'
+    fields = 'unknown:' + value + '  # max_wait 的等待时限说明\nmax_wait: "5s"\n'
+    public = layout.startswith('public')
+    override = layout == 'public-override'
+    if public:
+        source = 'shared: &base\n' + ''.join(
+            '  ' + line for line in fields.splitlines(keepends=True))
+        source += 'other: *base\nmonitor:\n  target: "ok.exe"\n  common:\n    <<: *base\n'
+        if override:
+            source += '    max_wait: "7s" # 本地时限说明\n'
+    else:
+        source = 'monitor:\n  target: "ok.exe"\n  common:\n'
+        if layout == 'merge':
+            source += '    <<:\n'
+        source += ''.join(('      ' if layout == 'merge' else '    ') + line
+                          for line in fields.splitlines(keepends=True))
+    path.write_text(source, encoding='utf-8')
+    original = read_document(path)
+    original_tree = copy.deepcopy(original.tree)
+    document = original
+    if saved_input:
+        document = save_document(original, tmp_path / 'prepared.yaml', expected_fingerprint=None)
+
+    def forbidden_read(*args, **kwargs):
+        pytest.fail('保存返回树消费链不得重新读取配置文档')
+
+    monkeypatch.setattr('modules.config_document.read_document', forbidden_read)
+    before = document.tree['monitor']['common']['unknown']
+    changes = (Change(('monitor', 'common', 'unknown'), before, None, 'delete'),)
+    if confirmed_candidate:
+        candidate = analyze_config(
+            document.tree, config_dir=tmp_path, defaults=get_default_config())
+        assert any(change.path == ('monitor', 'common', 'unknown')
+                   and change.operation == 'delete' for change in candidate.changes)
+        assert not any(change.path == ('monitor', 'common', 'max_wait')
+                       for change in candidate.changes)
+        changes = candidate.changes
+    patched = patch_document(document, changes)
+    draft = copy.deepcopy(patched.tree)
+    destination = tmp_path / 'saved.yaml'
+    saved = save_document(patched, destination, expected_fingerprint=None)
+
+    for number in range(4):
+        reloaded = read_document(destination)
+        for tree in (saved.tree, reloaded.tree):
+            common = tree['monitor']['common']
+            assert 'unknown' not in common
+            assert common['max_wait'] == ('7s' if override else '5s')
+            assert type(common['max_wait']) is type(original.tree['monitor']['common']['max_wait'])
+            assert type(tree['monitor']['target']) is type(original.tree['monitor']['target'])
+            if public:
+                assert tree['shared']['unknown'] == before
+                assert tree['shared']['max_wait'] == '5s'
+                assert tree['other'] is tree['shared']
+        text = destination.read_text(encoding='utf-8')
+        assert text.count('# max_wait 的等待时限说明') == (2 if public and not override else 1)
+        assert text.count('# 删除专属说明') == int(public and '# 删除专属说明' in source)
+        assert 'max_wait: "7s"' in text if override else 'max_wait: "5s"' in text
+        if override:
+            assert text.count('# 本地时限说明') == 1
+        assert saved.fingerprint == reloaded.fingerprint
+        assert saved.fingerprint == hashlib.sha256(destination.read_bytes()).hexdigest()
+        previous = saved
+        target = f'again-{number}.exe'
+        edited = patch_document(saved, (
+            Change(('monitor', 'target'), saved.tree['monitor']['target'], target, 'set'),
+        ))
+        saved = save_document(edited, destination, expected_fingerprint=previous.fingerprint)
+        assert saved.tree['monitor']['target'] == target
+        assert previous.tree['monitor']['target'] != target
+        assert saved.fingerprint != previous.fingerprint
+    final_text = destination.read_text(encoding='utf-8')
+    assert final_text.count('# max_wait 的等待时限说明') == (2 if public and not override else 1)
+    assert final_text.count('# 删除专属说明') == int(public and '# 删除专属说明' in source)
+    assert read_document(destination).tree == saved.tree
+    assert original.tree == original_tree
+    assert patched.tree == draft
+    assert path.read_text(encoding='utf-8') == source
+    assert not list(tmp_path.glob('*.tmp'))
+
+
+@pytest.mark.parametrize('value, merged', [
+    (' hidden # 运行专属说明\n', False),
+    (' {child: hidden} # 运行专属说明\n', False),
+    (' [hidden] # 运行专属说明\n', True),
+], ids=['scalar', 'flow-map', 'flow-list-outer-merge'])
+def test_runtime_finished_value_keeps_deeper_following_comments(
+        tmp_path, monkeypatch, value, merged):
+    path = tmp_path / 'deeper_runtime_comments.yaml'
+    fields = '_runtime:' + value + '  # monitor 的设置说明\nmonitor:\n  target: "ok.exe"\n'
+    source = fields
+    if merged:
+        source = '<<:\n' + ''.join(
+            '  ' + line for line in fields.splitlines(keepends=True))
+    path.write_text(source, encoding='utf-8')
+    document = read_document(path)
+    original = copy.deepcopy(document.tree)
+
+    def forbidden_read(*args, **kwargs):
+        pytest.fail('保存返回树消费链不得重新读取配置文档')
+
+    monkeypatch.setattr('modules.config_document.read_document', forbidden_read)
+    destination = tmp_path / 'saved.yaml'
+    saved = save_document(document, destination, expected_fingerprint=None)
+
+    for number in range(4):
+        reloaded = read_document(destination)
+        for tree in (saved.tree, reloaded.tree):
+            assert '_runtime' not in tree
+            assert type(tree['monitor']['target']) is type(document.tree['monitor']['target'])
+        text = destination.read_text(encoding='utf-8')
+        assert text.count('# monitor 的设置说明') == 1
+        for removed in ('_runtime', 'hidden', '# 运行专属说明'):
+            assert removed not in text
+        assert saved.fingerprint == reloaded.fingerprint
+        previous = saved
+        target = f'again-{number}.exe'
+        edited = patch_document(saved, (
+            Change(('monitor', 'target'), saved.tree['monitor']['target'], target, 'set'),
+        ))
+        saved = save_document(edited, destination, expected_fingerprint=previous.fingerprint)
+        assert saved.tree['monitor']['target'] == target
+        assert previous.tree['monitor']['target'] != target
+        assert saved.fingerprint != previous.fingerprint
+    final_text = destination.read_text(encoding='utf-8')
+    assert final_text.count('# monitor 的设置说明') == 1
+    assert '# 运行专属说明' not in final_text
+    assert '_runtime' not in saved.tree
+    assert read_document(destination).tree == saved.tree
+    assert document.tree == original
+    assert path.read_text(encoding='utf-8') == source
+    assert not list(tmp_path.glob('*.tmp'))

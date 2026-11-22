@@ -203,8 +203,12 @@ def _tail_comments(parent, key):
     position = (parent.lc.data or {}).get(key)
     column, line = (position[1], position[0]) if position else (None, None)
     item_comment = parent.ca.items.get(key)
-    tokens = [item_comment[2]] if item_comment is not None else []
+    field_token = item_comment[2] if item_comment is not None else None
+    tokens = [field_token]
     value = parent[key]
+    block_value = (getattr(value, 'style', None) in ('|', '>')
+                   or (isinstance(value, (dict, list))
+                       and (not hasattr(value, 'fa') or not value.fa.flow_style())))
     while isinstance(value, (dict, list)) and value:
         if hasattr(value, 'ca'):
             tokens.extend(value.ca.end)
@@ -235,7 +239,9 @@ def _tail_comments(parent, key):
     comments = []
     for token in tokens:
         if token is not None:
-            following = _following_comment(token, column=column, line=line)
+            following = (_following_comment(token)
+                         if token is field_token and not block_value
+                         else _following_comment(token, column=column, line=line))
             if following is not None and following not in comments:
                 comments.append(following)
     return comments
