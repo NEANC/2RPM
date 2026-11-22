@@ -486,6 +486,30 @@ def test_clean_manual_save_after_external_change_returns_saved(h):
     assert h.writes == 0
 
 
+def test_tick_failure_surfaces_notice(h, monkeypatch):
+    original = h.session.tick
+
+    def explode():
+        raise RuntimeError('计时失败')
+
+    monkeypatch.setattr(h.session, 'tick', explode)
+    h.dispatcher._tick_idle()
+    codes = [item['code'] for item in h.state.diagnostics
+             if item.get('kind') == 'notice']
+    assert codes == ['timer_failed']
+
+    h.dispatcher._tick_idle()
+    codes = [item['code'] for item in h.state.diagnostics
+             if item.get('kind') == 'notice']
+    assert codes == ['timer_failed']
+
+    monkeypatch.setattr(h.session, 'tick', original)
+    h.dispatcher._tick_idle()
+    codes = [item['code'] for item in h.state.diagnostics
+             if item.get('kind') == 'notice']
+    assert 'timer_failed' not in codes
+
+
 def test_manual_save_without_path_returns_needs_path(tmp_path):
     session = Session(
         new_document(), clock=Clock(),

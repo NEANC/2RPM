@@ -285,7 +285,16 @@ class Session:
         Returns:
             bool: 发生了保存尝试或磁盘检查时为 True。
         """
-        return self._persistence.tick()
+        result = self._persistence.tick()
+        if self._notices:
+            self._drop_notices({'timer_failed'})
+        return result
+
+    def mark_timer_failure(self):
+        """记录计时驱动异常，避免自动保存与检查静默失效。"""
+        self._add_notice(
+            'timer_failed', '保存计时器异常，自动保存与磁盘检查可能暂停')
+        self._state_version += 1
 
     def advance_clock(self, milliseconds):
         """推进注入时钟并处理到期动作。

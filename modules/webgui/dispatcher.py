@@ -126,10 +126,24 @@ class Dispatcher:
                 job.done.set()
 
     def _tick_idle(self):
-        """在空闲间隙推进到期保存与磁盘检查；异常不终止消费者。"""
+        """在空闲间隙推进到期保存与磁盘检查；异常转为提示后继续运行。"""
         try:
-            if self._session.tick():
-                self._last_state = self._session.state_view()
+            changed = self._session.tick()
+        except Exception:
+            self._record_timer_failure()
+            return
+        if not changed:
+            return
+        try:
+            self._last_state = self._session.state_view()
+        except Exception:
+            pass
+
+    def _record_timer_failure(self):
+        """把空闲计时异常写入一次性提示，避免生产驱动静默失效。"""
+        try:
+            self._session.mark_timer_failure()
+            self._last_state = self._session.state_view()
         except Exception:
             pass
 
