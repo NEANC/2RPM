@@ -1,0 +1,154 @@
+import pytest
+
+from modules.config_document import new_document
+from modules.webgui.contracts import ActionCommand
+from modules.webgui.preferences import AUTO_SAVE_ENABLED_NOTICE
+from modules.webgui.preferences import NOT_PERSISTED_NOTICE
+from modules.webgui.preferences import Preferences
+from modules.webgui.preferences import load_preferences
+from modules.webgui.preferences import save_preferences
+from modules.webgui.session import Session
+
+
+class Clock:
+    """测试用虚拟时钟，单位为毫秒。"""
+
+    def __init__(self):
+        self._now = 0
+
+    def now_ms(self):
+        return self._now
+
+    def advance(self, milliseconds):
+        self._now += milliseconds
+
+
+def _action(session, name, payload=None):
+    state = session.state_view()
+    return session.apply_action(ActionCommand(
+        f'{name}-1', state.document, state.acknowledged_seq, name,
+        dict(payload or {})))
+
+
+def test_missing_preferences_follow_system(tmp_path):
+    preferences = load_preferences(tmp_path / 'gui.ini')
+
+    assert preferences == Preferences(theme='system', auto_save=True)
+
+
+def test_manual_theme_survives_restart(tmp_path):
+    path = tmp_path / 'nested' / 'gui.ini'
+
+    save_preferences(path, Preferences(theme='dark', auto_save=False))
+
+    assert load_preferences(path) == Preferences(theme='dark', auto_save=False)
+    text = path.read_text(encoding='utf-8')
+    assert '[appearance]' in text
+    assert 'theme = dark' in text
+    assert '[editing]' in text
+    assert 'auto_save = false' in text
+
+
+def test_legacy_material_ignored_and_not_written_back(tmp_path):
+    path = tmp_path / 'gui.ini'
+    path.write_text(
+        '[appearance]\ntheme = light\nmaterial = mica\n', encoding='utf-8')
+
+    preferences = load_preferences(path)
+    assert preferences.theme == 'light'
+
+    save_preferences(path, preferences)
+    text = path.read_text(encoding='utf-8')
+    assert 'material' not in text
+    assert 'mica' not in text
+
+
+def test_invalid_values_fall_back_to_defaults(tmp_path):
+    path = tmp_path / 'gui.ini'
+    path.write_text(
+        '[appearance]\ntheme = neon\n[editing]\nauto_save = maybe\n',
+        encoding='utf-8')
+
+    assert load_preferences(path) == Preferences(theme='system', auto_save=True)
+
+
+def test_unreadable_preferences_fall_back(tmp_path):
+    path = tmp_path / 'gui.ini'
+    path.mkdir()
+
+    assert load_preferences(path) == Preferences()
+
+
+def test_auto_save_notice_text():
+    assert AUTO_SAVE_ENABLED_NOTICE == '开启后将自动保存当前及后续修改'
+    assert NOT_PERSISTED_NOTICE == '未持久化'
+
+
+def test_session_loads_persisted_preferences(tmp_path):
+    path = tmp_path / 'gui.ini'
+    save_preferences(path, Preferences(theme='dark', auto_save=False))
+
+    session = Session(
+        new_document(), clock=Clock(), preferences_path=path)
+
+    assert session.preferences == Preferences(theme='dark', auto_save=False)
+
+
+def test_set_preferences_persists_choice(tmp_path):
+    path = tmp_path / 'gui.ini'
+    session = Session(
+        new_document(), clock=Clock(), preferences_path=path)
+
+    reply = _action(
+        session, 'set_preferences', {'theme': 'dark', 'auto_save': False})
+
+    assert reply.status == 'ok'
+    assert reply.code == 'accepted'
+    assert session.preferences == Preferences(theme='dark', auto_save=False)
+    assert load_preferences(path) == Preferences(theme='dark', auto_save=False)
+
+
+def test_invalid_preferences_rejected_without_change(h):
+    reply = h.action('set_preferences', theme='neon')
+
+    assert reply.status == 'error'
+    assert reply.code == 'invalid_preferences'
+    assert h.session.preferences == Preferences(theme='system', auto_save=True)
+
+    bad_auto = h.action('set_preferences', auto_save=1)
+    assert bad_auto.code == 'invalid_preferences'
+    assert h.session.preferences.auto_save is True
+
+
+def test_preferences_write_failure_keeps_memory_choice(h, monkeypatch):
+    yaml_before = h.path.read_bytes()
+
+    def explode(_path, _preferences):
+        raise OSError('无法写入偏好')
+
+    monkeypatch.setattr('modules.webgui.session.save_preferences', explode)
+
+    reply = h.action('set_preferences', auto_save=False)
+
+    assert reply.status == 'ok'
+    assert reply.code == 'not_persisted'
+    assert h.session.preferences.auto_save is False
+    assert h.session.take_notice() == {
+        'code': 'not_persisted', 'message': NOT_PERSISTED_NOTICE}
+    assert h.path.read_bytes() == yaml_before
+    assert not (h.path.parent / 'gui.ini').exists()
+
+
+def test_reenable_prompts_and_reschedules(h):
+    h.action('set_preferences', auto_save=False)
+    h.edit('log.max_log_files', '16')
+    h.advance(2000)
+    assert h.writes == 0
+
+    reply = h.action('set_preferences', auto_save=True)
+
+    assert reply.code == 'accepted'
+    assert h.dispatcher.take_notice() == {
+        'code': 'auto_save_enabled', 'message': AUTO_SAVE_ENABLED_NOTICE}
+    h.advance(500)
+    assert h.writes == 1
