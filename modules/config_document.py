@@ -36,7 +36,7 @@ class ConfigDocument:
     fingerprint: str | None
     # 不可变基线：读取/保存成功时的源文本，编辑与输出副作用不得原地改写
     _source: str | None = field(default=None, repr=False, compare=False)
-    # 明确编辑记录：记录 set/delete 意图，删除归属另由基线源布局解析
+    # 明确编辑记录：记录 set/delete 意图；当前仅作意图台账，不作为渲染依据
     _edits: tuple = field(default=(), repr=False, compare=False)
 
 
@@ -246,6 +246,23 @@ def _block_layout(value):
     return False
 
 
+def _lookup(node, key):
+    """按路径段取值，缺失时返回 None。
+
+    Args:
+        node: 当前节点。
+        key: 路径段（映射键或序列下标）。
+
+    Returns:
+        object | None: 找到的值，缺失时为 None。
+    """
+    if isinstance(node, dict):
+        return node.get(key)
+    if isinstance(node, list) and isinstance(key, int) and -len(node) <= key < len(node):
+        return node[key]
+    return None
+
+
 def _tail_comments(parent, key, original=None):
     if key not in parent:
         return []
@@ -255,35 +272,40 @@ def _tail_comments(parent, key, original=None):
     field_token = item_comment[2] if item_comment is not None else None
     tokens = [field_token]
     value = parent[key]
-    # 说明归属由源布局决定：改型后的当前值不能代表最初的行内/块式结构
-    block_value = _block_layout(value if original is None else original)
-    while isinstance(value, (dict, list)) and value:
-        if hasattr(value, 'ca'):
-            tokens.extend(value.ca.end)
-        if isinstance(value, CommentedMap):
-            positions = [(tuple(position[:2]), value, field)
-                         for field, position in (value.lc.data or {}).items()
-                         if field in value]
+    # 说明归属由源布局决定：形状沿基线节点下钻，token 优先取草稿树对应节点
+    shape = value if original is None else original
+    block_value = _block_layout(shape)
+    while isinstance(shape, (dict, list)) and shape:
+        token_node = value if isinstance(value, (dict, list)) else shape
+        if hasattr(token_node, 'ca'):
+            tokens.extend(token_node.ca.end)
+        if isinstance(shape, CommentedMap):
+            positions = [(tuple(field_position[:2]), shape, field)
+                         for field, field_position in (shape.lc.data or {}).items()
+                         if field in shape]
             positions.extend(((source.lc.line, source.lc.col), source, None)
-                             for source in getattr(value, merge_attrib, ())
+                             for source in getattr(shape, merge_attrib, ())
                              if (source.lc.line, source.lc.col)
-                             > (value.lc.line, value.lc.col))
+                             > (shape.lc.line, shape.lc.col))
             if positions:
                 _, owner, field = max(positions, key=lambda item: item[0])
-                if owner is not value:
-                    value = owner
+                if owner is not shape:
+                    shape = owner
+                    value = None
                     continue
-            elif getattr(value, merge_attrib, ()):
+            elif getattr(shape, merge_attrib, ()):
                 break
             else:
-                field = next(reversed(value))
+                field = next(reversed(shape))
         else:
-            field = next(reversed(value)) if isinstance(value, dict) else len(value) - 1
-        if hasattr(value, 'ca'):
-            item_comment = value.ca.items.get(field)
+            field = next(reversed(shape)) if isinstance(shape, dict) else len(shape) - 1
+        token_node = value if isinstance(value, (dict, list)) else shape
+        if hasattr(token_node, 'ca'):
+            item_comment = token_node.ca.items.get(field)
             if item_comment is not None:
-                tokens.append(item_comment[2 if isinstance(value, dict) else 0])
-        value = value[field]
+                tokens.append(item_comment[2 if isinstance(token_node, dict) else 0])
+        shape = _lookup(shape, field)
+        value = _lookup(value, field)
     comments = []
     for token in tokens:
         if token is not None:
@@ -332,21 +354,37 @@ def _merge_comments(merged, tree, deleted_key):
                     for token in tokens:
                         if token is not None:
                             comments.setdefault(id(token), token)
-            for token in node.ca.end:
-                if token is not None:
-                    comments.setdefault(id(token), token)
+            format_info = getattr(node, 'fa', None)
+            if format_info is not None and format_info.flow_style():
+                for token in node.ca.end:
+                    if token is not None:
+                        comments.setdefault(id(token), token)
             pending.extend(reversed(node))
     return copy.deepcopy(list(comments.values()))
 
 
-def _merge_sequence_comments(merged):
-    """收集 flow 来源序列容器上会被输出跳过的尾说明。
+def _mapping_flow(node):
+    """判断映射或序列是否使用 flow 风格。
 
-    块式序列与存活来源项自身的说明会由输出正常写出，只有 flow 序列容器的
-    尾说明需要显式取出并重新安置。
+    Args:
+        node: 待判断的容器。
+
+    Returns:
+        bool: flow 风格时返回 True。
+    """
+    format_info = getattr(node, 'fa', None)
+    return format_info is not None and format_info.flow_style()
+
+
+def _merge_sequence_comments(merged, tree):
+    """收集来源序列容器上会被输出跳过的尾说明。
+
+    flow 序列容器的尾说明不会被输出写出；块式序列若仍留在树中由输出正常
+    写出，只有在合并展开后已离开树时，才需要搬移其尾说明以免丢失。
 
     Args:
         merged: 映射上的 MergeValue。
+        tree: 当前草稿树，用于判断序列是否仍被保留。
 
     Returns:
         list: 需要重新安置的说明 token 副本。
@@ -357,9 +395,10 @@ def _merge_sequence_comments(merged):
     comment = getattr(sequence, 'ca', None)
     if comment is None:
         return []
-    format_info = getattr(sequence, 'fa', None)
-    if format_info is None or not format_info.flow_style():
-        return []
+    if not _mapping_flow(sequence):
+        retained = any(node is sequence for node in _nodes(tree))
+        if retained:
+            return []
     tokens = [token for token in comment.end
               if token is not None and hasattr(token, 'value')]
     if not tokens:
@@ -396,15 +435,23 @@ def _delete_key(parent, key, tree, original=None):
         parent.lc.data.pop(key, None)
     if not parent:
         parent.fa.set_flow_style()
-    sequence_comments = _merge_sequence_comments(merged)
-    comments.extend(_merge_comments(merged, tree, key))
-    comments.extend(sequence_comments)
-    if not comments:
-        return
+    # 存活字段说明从同组位置重新安置；合并来源分组说明仍沿既有外层路径
+    inner_comments = comments + _merge_sequence_comments(merged, tree)
+    outer_comments = _merge_comments(merged, tree, key)
     if parent is tree:
+        if inner_comments or outer_comments:
+            if parent.ca.comment is None:
+                parent.ca.comment = [None, []]
+            parent.ca.comment[1] = ((parent.ca.comment[1] or [])
+                                    + inner_comments + outer_comments)
+        return
+    if inner_comments and not _mapping_flow(parent):
         if parent.ca.comment is None:
             parent.ca.comment = [None, []]
-        parent.ca.comment[1] = (parent.ca.comment[1] or []) + comments
+        parent.ca.comment[1] = (parent.ca.comment[1] or []) + inner_comments
+    else:
+        outer_comments = inner_comments + outer_comments
+    if not outer_comments:
         return
     for node in _nodes(tree):
         if not isinstance(node, (dict, list)):
@@ -416,37 +463,20 @@ def _delete_key(parent, key, tree, original=None):
                     if parent.ca.comment is None:
                         parent.ca.comment = [None, []]
                     pre = parent.ca.comment[1] or []
-                    pre.extend(token for token in comments if token not in pre)
+                    pre.extend(token for token in outer_comments if token not in pre)
                     parent.ca.comment[1] = pre
                     return
                 comment = node.ca.items.setdefault(field, [None, None, None, None])
                 if isinstance(node, list) and parent.ca.comment:
                     pre = parent.ca.comment[1] or []
-                    for token in (comment[1] or []) + comments:
+                    for token in (comment[1] or []) + outer_comments:
                         if token not in pre:
                             pre.append(token)
                     parent.ca.comment[1] = pre
                     comment[1] = None
                 else:
-                    comment[1] = (comment[1] or []) + comments
+                    comment[1] = (comment[1] or []) + outer_comments
                 return
-
-
-def _lookup(node, key):
-    """按路径段取值，缺失时返回 None。
-
-    Args:
-        node: 当前节点。
-        key: 路径段（映射键或序列下标）。
-
-    Returns:
-        object | None: 找到的值，缺失时为 None。
-    """
-    if isinstance(node, dict):
-        return node.get(key)
-    if isinstance(node, list) and isinstance(key, int) and -len(node) <= key < len(node):
-        return node[key]
-    return None
 
 
 def _apply_change(tree, change, baseline, names):

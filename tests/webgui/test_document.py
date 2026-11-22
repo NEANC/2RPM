@@ -1803,6 +1803,20 @@ def test_runtime_finished_value_keeps_deeper_following_comments(
     assert not list(tmp_path.glob('*.tmp'))
 
 
+def _marker_line(text, marker, start=0):
+    lines = text.splitlines()
+    for index in range(start, len(lines)):
+        if marker in lines[index]:
+            return index
+    raise AssertionError(f'缺少标记 {marker!r}')
+
+
+def _assert_comment_in_group(text, comment, group, field):
+    comment_line = _marker_line(text, comment)
+    assert _marker_line(text, group) < comment_line, text
+    assert _marker_line(text, field, start=comment_line + 1) > comment_line, text
+
+
 @pytest.mark.parametrize('merged', [
     '    <<: [{max_wait: "5s"} # 保留说明\n    ]\n'
     '    unknown: remove # 删除说明\n',
@@ -1831,6 +1845,7 @@ def test_delete_merge_flow_source_sequence_keeps_surviving_comments(tmp_path, me
         assert type(common['max_wait']) is type(document.tree['monitor']['common']['max_wait'])
     text = destination.read_text(encoding='utf-8')
     assert text.count('# 保留说明') == 1
+    _assert_comment_in_group(text, '# 保留说明', '  common:', 'max_wait: "5s"')
     assert '# 删除说明' not in text
     assert 'remove' not in text
     assert 'max_wait: "5s"' in text
@@ -1868,6 +1883,7 @@ def test_block_scalar_edited_then_deleted_keeps_following_comment(
             document.tree['monitor']['common']['check_interval'])
     text = destination.read_text(encoding='utf-8')
     assert text.count('# 保留说明') == 1
+    _assert_comment_in_group(text, '# 保留说明', '  common:', 'check_interval: "1s"')
     assert '# 删除说明' not in text
     assert 'remove' not in text
     assert 'check_interval: "1s"' in text
@@ -1899,6 +1915,77 @@ def test_edited_block_scalar_from_saved_document_then_delete_keeps_comment(tmp_p
         assert tree['monitor']['common']['check_interval'] == '1s'
     text = destination.read_text(encoding='utf-8')
     assert text.count('# 保留说明') == 1
+    _assert_comment_in_group(text, '# 保留说明', '  common:', 'check_interval: "1s"')
     assert '# 删除说明' not in text
     assert 'remove' not in text
     assert result.fingerprint == hashlib.sha256(destination.read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize('value', [
+    '\n      child: remove # 删除块内说明\n      # 删除块尾说明\n',
+    '\n      - remove # 删除块内说明\n      # 删除块尾说明\n',
+], ids=['mapping', 'sequence'])
+@pytest.mark.parametrize('replacement', [5, True, None], ids=['int', 'bool', 'null'])
+def test_container_edited_then_deleted_keeps_following_comment(
+        tmp_path, value, replacement):
+    path = tmp_path / 'edited_container.yaml'
+    source = (
+        'monitor:\n  target: ok.exe\n  common:\n'
+        '    unknown:' + value
+        + '    # 保留说明\n    check_interval: "1s"\n')
+    path.write_text(source, encoding='utf-8')
+    document = read_document(path)
+    original = copy.deepcopy(document.tree)
+    before = document.tree['monitor']['common']['unknown']
+    patched = patch_document(document, (
+        Change(('monitor', 'common', 'unknown'), before, replacement, 'set'),
+        Change(('monitor', 'common', 'unknown'), replacement, None, 'delete'),
+    ))
+    destination = tmp_path / 'saved.yaml'
+    saved = save_document(patched, destination, expected_fingerprint=None)
+    reloaded = read_document(destination).tree
+
+    for tree in (patched.tree, saved.tree, reloaded):
+        common = tree['monitor']['common']
+        assert 'unknown' not in common
+        assert common['check_interval'] == '1s'
+    text = destination.read_text(encoding='utf-8')
+    assert text.count('# 保留说明') == 1
+    _assert_comment_in_group(text, '# 保留说明', '  common:', 'check_interval: "1s"')
+    for removed in ('# 删除块内说明', '# 删除块尾说明', 'remove'):
+        assert removed not in text
+    assert document.tree == original
+    assert path.read_text(encoding='utf-8') == source
+
+
+@pytest.mark.parametrize('body', [
+    '    <<:\n      - {max_wait: "5s"}\n        # 保留说明\n'
+    '    unknown: remove # 删除说明\n    local: "keep"\n',
+    '    <<:\n      - unknown: remove\n      - {max_wait: "5s"}\n'
+    '        # 保留说明\n    local: "keep"\n',
+], ids=['retained', 'expanded'])
+def test_block_merge_source_sequence_tail_comment_is_unique(tmp_path, body):
+    path = tmp_path / 'block_source_sequence.yaml'
+    source = 'monitor:\n  target: ok.exe\n  common:\n' + body
+    path.write_text(source, encoding='utf-8')
+    document = read_document(path)
+    original = copy.deepcopy(document.tree)
+    before = document.tree['monitor']['common']['unknown']
+    patched = patch_document(document, (
+        Change(('monitor', 'common', 'unknown'), before, None, 'delete'),
+    ))
+    destination = tmp_path / 'saved.yaml'
+    saved = save_document(patched, destination, expected_fingerprint=None)
+    reloaded = read_document(destination).tree
+
+    for tree in (patched.tree, saved.tree, reloaded):
+        common = tree['monitor']['common']
+        assert 'unknown' not in common
+        assert common['max_wait'] == '5s'
+        assert common['local'] == 'keep'
+    text = destination.read_text(encoding='utf-8')
+    assert text.count('# 保留说明') == 1
+    assert text.count('# 删除说明') == 0
+    assert 'remove' not in text
+    assert document.tree == original
+    assert path.read_text(encoding='utf-8') == source
