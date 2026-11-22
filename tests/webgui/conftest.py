@@ -67,14 +67,12 @@ class FakeCli:
 class Harness:
     """包装真实会话与调度器的测试驱动，辅助方法均走桥接命令。"""
 
-    def __init__(self, path, session, dispatcher, clock, writes, dialogs,
-                 preferences_path):
+    def __init__(self, path, session, dispatcher, clock, writes, dialogs):
         self.path = path
         self.session = session
         self.dispatcher = dispatcher
         self.clock = clock
         self.dialogs = dialogs
-        self.preferences_path = preferences_path
         self.worker = FakeWorker()
         self.cli = FakeCli()
         self._writes = writes
@@ -225,8 +223,7 @@ def h(tmp_path, monkeypatch):
         read_document(path), clock=clock, preferences_path=preferences_path)
     dispatcher = Dispatcher(session)
     harness = Harness(
-        path, session, dispatcher, clock, writes, FakeSelector(),
-        preferences_path)
+        path, session, dispatcher, clock, writes, FakeSelector())
     try:
         yield harness
     finally:

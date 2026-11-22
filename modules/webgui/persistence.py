@@ -7,7 +7,6 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
 
 from modules.config_document import ConfigConflictError
 from modules.config_document import ConfigReadError
@@ -27,16 +26,6 @@ INCOMPLETE = 'incomplete'
 CONFLICT = 'conflict'
 FAILED = 'failed'
 SAVING = 'saving'
-
-SaveOutcome = Literal[
-    'saved',
-    'saving',
-    'busy',
-    'needs_path',
-    'incomplete',
-    'conflict',
-    'failed',
-]
 
 _REQUIRED_TEXT_PATHS = (
     ('monitor', 'target'),
@@ -271,7 +260,7 @@ class Persistence:
         """在消费者内固定快照并启动保存线程，不占用编辑通道。
 
         Returns:
-            str: SaveOutcome 之一；写入已启动时为 saving。
+            str: saved/saving/busy/needs_path/incomplete/conflict/failed 之一。
         """
         if self.is_saving():
             return BUSY
