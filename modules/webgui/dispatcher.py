@@ -17,6 +17,7 @@ from modules.webgui.contracts import parse_command
 from modules.webgui.contracts import reply_to_dict
 from modules.webgui.contracts import state_to_dict
 from modules.webgui.persistence import SaveCompleted
+from modules.webgui.transactions import DialogCompleted
 
 
 _STOP = object()
@@ -166,6 +167,8 @@ class Dispatcher:
         elif isinstance(job.event, SaveCompleted):
             self._session.apply_save_result(job.event)
             job.result = self._session.state_view()
+        elif isinstance(job.event, DialogCompleted):
+            job.result = self._session.dialog_completed(job.event)
         elif job.event is None:
             job.result = self._session.state_view()
 
@@ -198,6 +201,11 @@ class Dispatcher:
             if type(request_id) is not str:
                 request_id = ''
             return self._reject(request_id, error.code)
+        if (isinstance(parsed, (EditCommand, ActionCommand))
+                and self._session.transactions.locked
+                and not (isinstance(parsed, ActionCommand)
+                         and parsed.name == 'cancel_transaction')):
+            return self._locked_reply(parsed.request_id)
         if (isinstance(parsed, ActionCommand) and parsed.name == 'save'
                 and self._session.persistence.is_saving()):
             return self._busy_reply(parsed.request_id)
@@ -207,6 +215,17 @@ class Dispatcher:
         if not self._wait(job):
             return self._closed_reply(parsed.request_id, 'timeout')
         return job.result
+
+    def _locked_reply(self, request_id):
+        """在事务保护期立即拒绝编辑、保存与切换，不排队也不写盘。
+
+        Args:
+            request_id: 请求标识。
+
+        Returns:
+            Reply: 保护期错误回复。
+        """
+        return Reply(request_id, STATUS_ERROR, 'locked', self._last_state)
 
     def _busy_reply(self, request_id):
         """在保存互斥被占用时立即回复 busy，不排队也不补写。
@@ -235,12 +254,16 @@ class Dispatcher:
         """投递内部事件并等待消费者处理完成。
 
         Args:
-            event: 内部事件对象；本任务仅按序处理，不产生副作用。
+            event: 内部事件对象，例如对话框完成事件。
+
+        Returns:
+            object: 事件处理结果；调度器关闭或超时时返回 None。
         """
         job = _Job(event=event)
         if not self._enqueue(job):
-            return
+            return None
         self._wait(job)
+        return job.result
 
     def snapshot(self):
         """读取与内部状态隔离的状态快照。

@@ -12,6 +12,7 @@ from modules.webgui.contracts import DocumentKey
 from modules.webgui.contracts import document_key_to_dict
 from modules.webgui.dispatcher import Dispatcher
 from modules.webgui.session import Session
+from modules.webgui.transactions import DialogCompleted
 
 
 class ManualClock:
@@ -30,7 +31,7 @@ class ManualClock:
 
 
 class FakeSelector:
-    """原生选择器的可编程替身，记录请求并按队列返回预设选择。"""
+    """原生选择器的可编程替身，记录打开请求并按队列返回预设选择。"""
 
     def __init__(self):
         self.requests = []
@@ -38,6 +39,14 @@ class FakeSelector:
 
     def queue(self, value):
         self._responses.append(value)
+
+    def request(self, purpose):
+        """记录一次原生选择器打开请求，不阻塞消费者线程。
+
+        Args:
+            purpose: 选择器用途，例如 save_as、open 或 new。
+        """
+        self.requests.append(purpose)
 
     def choose(self, purpose):
         self.requests.append(purpose)
@@ -96,6 +105,11 @@ class Harness:
     def spawned(self):
         return self.cli.spawned
 
+    @property
+    def transaction(self):
+        """返回当前事务快照；没有活动事务时为 None。"""
+        return self.state.transaction
+
     def _sync(self, atomic_before=None):
         digest = hashlib.sha256(self.path.read_bytes()).hexdigest()
         if digest == self._digest:
@@ -151,12 +165,45 @@ class Harness:
             name=name, payload=body)
         return self._call(self.dispatcher.submit, command)
 
-    def answer(self, choice, transaction_id='transaction-1',
-               document=None, request_id=None):
+    def answer(self, choice, transaction_id=None, document=None,
+               request_id=None, revision=None):
+        transaction = self.state.transaction
+        if transaction_id is None:
+            transaction_id = transaction['id'] if transaction else 'transaction-1'
+        if revision is None:
+            revision = self.state.revision
         command = self._command(
             'confirm', document, request_id, transaction_id=transaction_id,
-            revision=self.state.revision, choice=choice)
+            revision=revision, choice=choice)
         return self._call(self.dispatcher.submit, command)
+
+    def dialogue(self, selection):
+        """投递宿主对话框结果事件，驱动事务进入下一阶段。
+
+        Args:
+            selection: 选择器返回的路径字符串；取消时为 None。
+
+        Returns:
+            Reply: 事务处理后的回复；没有活动事务时抛断言。
+        """
+        transaction = self.state.transaction
+        assert transaction is not None, '没有待完成的对话框事务'
+        event = DialogCompleted(
+            transaction['id'], self.state.document, self.state.revision,
+            selection)
+        return self.dispatcher.post(event)
+
+    def pick(self, path):
+        """以选定路径完成当前对话框事务。"""
+        return self.dialogue(str(path))
+
+    def cancel_picker(self):
+        """以取消操作完成当前对话框事务。"""
+        return self.dialogue(None)
+
+    def set_test(self, value):
+        """植入测试状态，用于验证切换互斥点而无需真实 worker。"""
+        self.session._test = value
 
     def submit(self, command):
         return self._call(self.dispatcher.submit, command)
@@ -219,11 +266,12 @@ def h(tmp_path, monkeypatch):
     writes = []
     _install_write_counter(monkeypatch, path, writes)
     clock = ManualClock()
+    dialogs = FakeSelector()
     session = Session(
-        read_document(path), clock=clock, preferences_path=preferences_path)
+        read_document(path), clock=clock, preferences_path=preferences_path,
+        dialogs=dialogs, program_dir=tmp_path)
     dispatcher = Dispatcher(session)
-    harness = Harness(
-        path, session, dispatcher, clock, writes, FakeSelector())
+    harness = Harness(path, session, dispatcher, clock, writes, dialogs)
     try:
         yield harness
     finally:

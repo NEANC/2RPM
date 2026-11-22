@@ -10,6 +10,7 @@ from modules.config import get_default_config
 from modules.config_document import patch_document
 from modules.config_rules import Change
 from modules.config_rules import analyze_config
+from modules.utils import get_program_directory
 from modules.webgui import fields
 from modules.webgui.contracts import ACTION_NAMES
 from modules.webgui.contracts import DocumentKey
@@ -30,6 +31,19 @@ from modules.webgui.preferences import Preferences
 from modules.webgui.preferences import default_preferences_path
 from modules.webgui.preferences import load_preferences
 from modules.webgui.preferences import save_preferences
+from modules.webgui.transactions import Transactions
+
+
+_FILE_ACTIONS = frozenset({'save_as', 'new', 'open'})
+_STRUCTURE_ACTIONS = frozenset({'list_add', 'list_delete', 'list_move'})
+_DISK_BLOCKED_ACTIONS = frozenset({
+    'list_add',
+    'list_delete',
+    'list_move',
+    'prepare_test',
+    'launch_cli',
+    'retry_test',
+})
 
 
 def _lookup(tree, path):
@@ -88,7 +102,7 @@ class Session:
     """独占可变编辑状态的串行会话，只由调度器消费者线程调用。"""
 
     def __init__(self, document, *, clock=None, preferences_path=None,
-                 saver=None):
+                 saver=None, dialogs=None, program_dir=None):
         self._baseline = document
         self._draft = document
         self._key = DocumentKey(secrets.token_hex(16), 1)
@@ -102,20 +116,44 @@ class Session:
         self._conflict = None
         self._notices = []
         self._diagnostics = ()
-        self._transaction = None
         self._test = None
+        self._exit_requested = False
         self._rows = {}
+        self._program_dir = (
+            Path(program_dir) if program_dir is not None
+            else Path(get_program_directory()))
         self._preferences_path = (
             Path(preferences_path) if preferences_path is not None
             else default_preferences_path())
         self._preferences = load_preferences(self._preferences_path)
         self._persistence = Persistence(self, clock=clock, saver=saver)
+        self._transactions = Transactions(self, dialogs=dialogs)
         self._seed()
 
     @property
     def persistence(self):
         """返回会话唯一的保存调度器。"""
         return self._persistence
+
+    @property
+    def transactions(self):
+        """返回会话唯一的文件与退出事务管理器。"""
+        return self._transactions
+
+    @property
+    def program_dir(self):
+        """返回相对配置路径的程序目录基准。"""
+        return self._program_dir
+
+    @property
+    def test_active(self):
+        """返回是否已接受测试并占用活动名额。"""
+        return bool(self._test and self._test.get('active'))
+
+    @property
+    def exit_requested(self):
+        """返回全部退出确认完成后是否已请求宿主退出。"""
+        return self._exit_requested
 
     @property
     def preferences(self):
@@ -247,9 +285,38 @@ class Session:
             conflict=copy.deepcopy(self._conflict),
             diagnostics=(copy.deepcopy(self._diagnostics)
                          + copy.deepcopy(tuple(self._notices))),
-            transaction=copy.deepcopy(self._transaction),
+            transaction=self._transactions.to_state(),
             test=copy.deepcopy(self._test),
         )
+
+    def touch(self):
+        """推进状态版本，使轮询能读到事务或退出状态变化。"""
+        self._state_version += 1
+
+    def notify(self, code, message, severity='warning'):
+        """追加一条去重后的结构化提示。
+
+        Args:
+            code: 稳定提示码。
+            message: 安全文案。
+            severity: 级别。
+        """
+        self._add_notice(code, message, severity)
+        self._state_version += 1
+
+    def forget(self, codes):
+        """移除指定提示码，使新的尝试能重新产生提示。
+
+        Args:
+            codes: 需要移除的提示码集合。
+        """
+        self._drop_notices(set(codes))
+        self._state_version += 1
+
+    def request_exit(self):
+        """记录全部确认已完成，宿主可在回收完成后释放资源。"""
+        self._exit_requested = True
+        self._state_version += 1
 
     def _add_notice(self, code, message, severity='warning'):
         """追加一条结构化提示，同一尝试内相同 code 只出现一次。
@@ -418,9 +485,48 @@ class Session:
         self._save_failed = False
         self._unreadable = False
         self._conflict = None
+        self._test = None
         self._drop_notices({'save_failed', 'external_change', 'unreadable'})
         self._diagnostics = _diagnose(document.tree, document.path)
         self._seed()
+        self._state_version += 1
+
+    def adopt_switched(self, document, kind):
+        """事务成功切换文档身份，重置修订、编辑序号与旧测试资源。
+
+        Args:
+            document: 成功读取或写入的文档。
+            kind: 事务类型；另存为保留文档 ID 并只增长代次。
+        """
+        if kind == 'save_as':
+            self._key = DocumentKey(
+                self._key.document_id, self._key.generation + 1)
+        else:
+            self._key = DocumentKey(secrets.token_hex(16), 1)
+        self._baseline = document
+        self._draft = document
+        self._revision = 0
+        self._edit_seq = 0
+        self._dirty = False
+        self._saving = False
+        self._save_failed = False
+        self._unreadable = False
+        self._conflict = None
+        self._test = None
+        self._drop_notices({
+            'save_failed',
+            'external_change',
+            'unreadable',
+            'save_as_failed',
+            'save_as_conflict',
+            'new_failed',
+            'new_conflict',
+            'open_failed',
+            'reload_failed',
+        })
+        self._diagnostics = _diagnose(document.tree, document.path)
+        if kind != 'save_as':
+            self._seed()
         self._state_version += 1
 
     def apply_edit(self, command):
@@ -435,6 +541,8 @@ class Session:
         stale = self._guard_document(command)
         if stale is not None:
             return stale
+        if self._transactions.locked:
+            return self._error(command.request_id, 'locked')
         if command.edit_seq <= self._edit_seq:
             return self._error(command.request_id, 'stale_edit')
         if command.edit_seq != self._edit_seq + 1:
@@ -486,6 +594,7 @@ class Session:
         self._revision += 1
         self._dirty = True
         self._diagnostics = ()
+        self._transactions.invalidate_for_edit()
         self._state_version += 1
         self._persistence.draft_changed()
         return self._ok(command.request_id, 'applied')
@@ -506,27 +615,61 @@ class Session:
             return self._error(command.request_id, 'unacknowledged_edit')
         if command.name not in ACTION_NAMES:
             return self._error(command.request_id, 'unknown_action')
+        if (self._transactions.locked
+                and command.name != 'cancel_transaction'):
+            return self._error(command.request_id, 'locked')
+        if (self._transactions.active is not None
+                and command.name in _STRUCTURE_ACTIONS):
+            return self._error(command.request_id, 'busy')
+        if self.test_active and command.name in _FILE_ACTIONS:
+            return self._error(command.request_id, 'test_active')
+        if self.has_disk_block() and command.name in _DISK_BLOCKED_ACTIONS:
+            return self._error(command.request_id, 'conflict')
         if command.name == 'save':
+            if self.path is None:
+                return self._transactions.begin(command)
+            if self.has_disk_block():
+                return self._error(command.request_id, 'conflict')
             return self._save_reply(command.request_id)
+        if command.name in ('save_as', 'new', 'open', 'close'):
+            return self._transactions.begin(command)
+        if command.name == 'cancel_transaction':
+            return self._transactions.cancel(command)
         if command.name == 'set_preferences':
             return self._set_preferences(command)
         return self._ok(command.request_id, 'accepted')
 
     def apply_confirm(self, command):
-        """校验事务确认命令；事务未建立时拒绝且不改变状态。
+        """校验事务确认命令；没有事务时按修订号区分过期与缺失。
 
         Args:
             command: 确认命令。
 
         Returns:
-            Reply: 拒绝结果。
+            Reply: 事务推进结果或拒绝。
         """
         stale = self._guard_document(command)
         if stale is not None:
             return stale
-        if command.revision != self._revision:
+        active = self._transactions.active
+        if active is None:
+            if command.revision != self._revision:
+                return self._error(command.request_id, 'stale_revision')
+            return self._error(command.request_id, 'no_transaction')
+        if active.kind != 'conflict' and command.revision != self._revision:
             return self._error(command.request_id, 'stale_revision')
-        return self._error(command.request_id, 'no_transaction')
+        return self._transactions.answer(command)
+
+    def dialog_completed(self, event):
+        """在消费者内采用宿主选择器结果。
+
+        Args:
+            event: 宿主投递的对话框完成事件。
+
+        Returns:
+            Reply: 事务推进或拒绝结果。
+        """
+        return self._transactions.dialog_completed(event)
 
     def _save_reply(self, request_id):
         outcome = self._persistence.save_current()

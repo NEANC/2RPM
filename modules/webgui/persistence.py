@@ -148,7 +148,7 @@ def is_incomplete(tree):
     return False
 
 
-def _fingerprint(path):
+def fingerprint(path):
     """读取文件指纹，缺失或不可读时返回 None。
 
     Args:
@@ -283,7 +283,7 @@ class Persistence:
         if is_incomplete(session.draft_document.tree):
             return INCOMPLETE
         if not session.dirty:
-            if _fingerprint(path) == session.baseline_fingerprint:
+            if fingerprint(path) == session.baseline_fingerprint:
                 return SAVED
             self.check_external()
             return CONFLICT if session.has_disk_block() else SAVED
@@ -299,12 +299,18 @@ class Persistence:
         return SAVING
 
     def check_external(self):
-        """检查磁盘变化：脏草稿记冲突，干净草稿重载并更换代次。"""
+        """检查磁盘变化：脏草稿记冲突，干净草稿重载并更换代次。
+
+        事务保护期内不替换正在处理的文档，也不产生冲突弹窗；变更留到
+        事务结束后由下一次检查重新核对。
+        """
         session = self._session
         path = session.path
         if path is None:
             return
-        current = _fingerprint(path)
+        if session.transactions.locked:
+            return
+        current = fingerprint(path)
         if current == self._observed_fingerprint:
             return
         self._observed_fingerprint = current
