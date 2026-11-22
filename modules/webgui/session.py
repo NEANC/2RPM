@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 # -_- coding: utf-8 -_-
-"""串行会话状态：文档身份、编辑序号、草稿与只读快照。"""
+"""串行会话状态：文档身份、编辑序号、草稿、保存状态与只读快照。"""
 
 import copy
 import secrets
+from pathlib import Path
 
+from modules.config import get_default_config
 from modules.config_document import patch_document
 from modules.config_rules import Change
+from modules.config_rules import analyze_config
 from modules.webgui import fields
 from modules.webgui.contracts import ACTION_NAMES
 from modules.webgui.contracts import DocumentKey
@@ -14,6 +17,16 @@ from modules.webgui.contracts import Reply
 from modules.webgui.contracts import STATUS_ERROR
 from modules.webgui.contracts import STATUS_OK
 from modules.webgui.contracts import StateView
+from modules.webgui.persistence import SAVED
+from modules.webgui.persistence import Persistence
+from modules.webgui.persistence import is_incomplete
+from modules.webgui.preferences import AUTO_SAVE_ENABLED_NOTICE
+from modules.webgui.preferences import NOT_PERSISTED_NOTICE
+from modules.webgui.preferences import THEMES
+from modules.webgui.preferences import Preferences
+from modules.webgui.preferences import default_preferences_path
+from modules.webgui.preferences import load_preferences
+from modules.webgui.preferences import save_preferences
 
 
 def _lookup(tree, path):
@@ -39,10 +52,39 @@ def _lookup(tree, path):
     return node
 
 
+def _diagnose(tree, path):
+    """用纯业务规则生成脱敏诊断列表。
+
+    Args:
+        tree: 当前草稿树。
+        path: 文档路径；决定目标解析基准目录。
+
+    Returns:
+        tuple[dict, ...]: 诊断字典；规则失败时为空。
+    """
+    config_dir = Path(path).parent if path is not None else Path.cwd()
+    try:
+        candidate = analyze_config(
+            tree, config_dir=config_dir,
+            defaults=get_default_config(for_file_creation=True))
+    except Exception:
+        return ()
+    return tuple(
+        {
+            'path': list(issue.path),
+            'code': issue.code,
+            'severity': issue.severity,
+            'message': issue.message,
+        }
+        for issue in candidate.issues
+    )
+
+
 class Session:
     """独占可变编辑状态的串行会话，只由调度器消费者线程调用。"""
 
-    def __init__(self, document):
+    def __init__(self, document, *, clock=None, preferences_path=None,
+                 saver=None):
         self._baseline = document
         self._draft = document
         self._key = DocumentKey(secrets.token_hex(16), 1)
@@ -50,15 +92,77 @@ class Session:
         self._edit_seq = 0
         self._state_version = 1
         self._dirty = False
-        self._save_status = 'saved'
+        self._saving = False
+        self._save_failed = False
+        self._unreadable = False
         self._conflict = None
+        self._notice = None
         self._diagnostics = ()
         self._transaction = None
         self._test = None
         self._rows = {}
+        self._preferences_path = (
+            Path(preferences_path) if preferences_path is not None
+            else default_preferences_path())
+        self._preferences = load_preferences(self._preferences_path)
+        self._persistence = Persistence(self, clock=clock, saver=saver)
         self._seed()
 
+    @property
+    def persistence(self):
+        """返回会话唯一的保存调度器。"""
+        return self._persistence
+
+    @property
+    def preferences(self):
+        """返回当前内存中的 GUI 偏好。"""
+        return self._preferences
+
+    @property
+    def auto_save_enabled(self):
+        """返回自动保存开关是否开启。"""
+        return self._preferences.auto_save
+
+    @property
+    def document_key(self):
+        """返回当前文档身份。"""
+        return self._key
+
+    @property
+    def revision(self):
+        """返回当前修订号。"""
+        return self._revision
+
+    @property
+    def path(self):
+        """返回当前文档的磁盘路径；新配置为 None。"""
+        return self._baseline.path
+
+    @property
+    def baseline_fingerprint(self):
+        """返回成功读取或保存时的磁盘指纹。"""
+        return self._baseline.fingerprint
+
+    @property
+    def draft_document(self):
+        """返回当前草稿文档。"""
+        return self._draft
+
+    @property
+    def dirty(self):
+        """返回草稿是否包含尚未确认的修改。"""
+        return self._dirty
+
+    def has_disk_block(self):
+        """返回外部冲突或磁盘不可读是否阻止写盘。
+
+        Returns:
+            bool: 需要先解决磁盘状态时为 True。
+        """
+        return self._conflict is not None or self._unreadable
+
     def _seed(self):
+        self._rows = {}
         tree = self._draft.tree
         for list_path in fields.LIST_PATHS:
             key = fields.list_key(list_path)
@@ -103,6 +207,21 @@ class Session:
             items[key] = rendered
         return raw, items
 
+    def _save_status(self):
+        """按冲突、不可读、保存中与草稿版本派生状态栏文字。"""
+        if self._unreadable:
+            return 'unreadable'
+        if self._conflict is not None:
+            return 'conflict'
+        if self._saving:
+            return 'saving'
+        if self._save_failed:
+            return 'failed'
+        if (self._baseline.path is None or self._dirty
+                or is_incomplete(self._draft.tree)):
+            return 'dirty'
+        return 'saved'
+
     def state_view(self):
         """生成当前状态的独立副本。
 
@@ -120,12 +239,135 @@ class Session:
             items=items,
             sensitive=fields.SENSITIVE_KEYS,
             dirty=self._dirty,
-            save_status=self._save_status,
+            save_status=self._save_status(),
             conflict=copy.deepcopy(self._conflict),
             diagnostics=copy.deepcopy(self._diagnostics),
             transaction=copy.deepcopy(self._transaction),
             test=copy.deepcopy(self._test),
         )
+
+    def take_notice(self):
+        """取走一次性提示；提示只交付一次。
+
+        Returns:
+            dict | None: 提示字典；没有待交付提示时为 None。
+        """
+        notice = self._notice
+        self._notice = None
+        return notice
+
+    def tick(self):
+        """处理到期的延迟保存与外部磁盘检查。
+
+        Returns:
+            bool: 发生了保存尝试或磁盘检查时为 True。
+        """
+        return self._persistence.tick()
+
+    def advance_clock(self, milliseconds):
+        """推进注入时钟并处理到期动作。
+
+        Args:
+            milliseconds: 推进的毫秒数。
+        """
+        self._persistence.advance(milliseconds)
+
+    def mark_saving(self):
+        """标记保存事务开始写入。"""
+        self._saving = True
+        self._save_failed = False
+        if self._notice is not None and self._notice.get('code') == 'save_failed':
+            self._notice = None
+        self._state_version += 1
+
+    def finish_saving(self):
+        """标记保存事务结束；保持已记录的失败状态。"""
+        self._saving = False
+
+    def mark_save_failed(self):
+        """记录保存失败，草稿保持不变。"""
+        self._saving = False
+        self._save_failed = True
+        self._notice = {
+            'code': 'save_failed',
+            'message': '保存失败，已保留当前草稿',
+        }
+        self._state_version += 1
+
+    def mark_conflict(self, code='external_change',
+                      message='配置文件已在外部更改，已保留当前草稿'):
+        """记录外部变更冲突，禁止以草稿覆盖磁盘。
+
+        Args:
+            code: 稳定的冲突码。
+            message: 安全提示文案。
+        """
+        if self._conflict is None:
+            self._notice = {'code': code, 'message': message}
+        self._conflict = {'code': code, 'message': message}
+        self._save_failed = False
+        self._state_version += 1
+
+    def mark_unreadable(self):
+        """记录磁盘不可读或不可解析，保留最后有效内容。"""
+        if not self._unreadable:
+            self._notice = {
+                'code': 'unreadable',
+                'message': '磁盘配置无法读取，已保留最后有效内容',
+            }
+        self._unreadable = True
+        self._save_failed = False
+        self._state_version += 1
+
+    def clear_disk_issues(self):
+        """磁盘状态恢复为成功基线时清除冲突与失败标记。"""
+        if (self._conflict is None and not self._unreadable
+                and not self._save_failed):
+            return
+        self._conflict = None
+        self._unreadable = False
+        self._save_failed = False
+        self._notice = None
+        self._state_version += 1
+
+    def adopt_saved(self, saved, snapshot_revision):
+        """采用成功保存的新基线，只确认快照内的修改。
+
+        Args:
+            saved: 保存成功后返回的文档。
+            snapshot_revision: 固定快照时的修订号。
+        """
+        self._baseline = saved
+        self._saving = False
+        self._unreadable = False
+        self._conflict = None
+        self._save_failed = False
+        self._notice = None
+        self._dirty = self._revision != snapshot_revision
+        self._diagnostics = _diagnose(self._draft.tree, saved.path)
+        self._state_version += 1
+
+    def adopt_external(self, document):
+        """采用磁盘版本并更换代次，重置修订与编辑序号。
+
+        Args:
+            document: 从磁盘重新读取的文档。
+        """
+        self._baseline = document
+        self._draft = document
+        self._key = DocumentKey(
+            self._key.document_id, self._key.generation + 1)
+        self._revision = 0
+        self._edit_seq = 0
+        self._dirty = False
+        self._saving = False
+        self._save_failed = False
+        self._unreadable = False
+        self._conflict = None
+        self._notice = None
+        self._diagnostics = _diagnose(document.tree, document.path)
+        self._seed()
+        self._state_version += 1
 
     def apply_edit(self, command):
         """应用一条单字段编辑，任何拒绝都不改变状态。
@@ -189,11 +431,13 @@ class Session:
         self._edit_seq = command.edit_seq
         self._revision += 1
         self._dirty = True
+        self._diagnostics = ()
         self._state_version += 1
+        self._persistence.draft_changed()
         return self._ok(command.request_id, 'applied')
 
     def apply_action(self, command):
-        """校验并接受动作命令；动作业务留给后续任务。
+        """校验并接受动作命令；保存与偏好在此落地。
 
         Args:
             command: 动作命令。
@@ -208,6 +452,10 @@ class Session:
             return self._error(command.request_id, 'unacknowledged_edit')
         if command.name not in ACTION_NAMES:
             return self._error(command.request_id, 'unknown_action')
+        if command.name == 'save':
+            return self._save_reply(command.request_id)
+        if command.name == 'set_preferences':
+            return self._set_preferences(command)
         return self._ok(command.request_id, 'accepted')
 
     def apply_confirm(self, command):
@@ -225,6 +473,43 @@ class Session:
         if command.revision != self._revision:
             return self._error(command.request_id, 'stale_revision')
         return self._error(command.request_id, 'no_transaction')
+
+    def _save_reply(self, request_id):
+        outcome = self._persistence.save_current()
+        status = STATUS_OK if outcome == SAVED else STATUS_ERROR
+        return Reply(request_id, status, outcome, self.state_view())
+
+    def _set_preferences(self, command):
+        request_id = command.request_id
+        payload = command.payload
+        if set(payload) - {'auto_save', 'theme'}:
+            return self._error(request_id, 'invalid_preferences')
+        theme = payload.get('theme', self._preferences.theme)
+        auto_save = payload.get('auto_save', self._preferences.auto_save)
+        if type(auto_save) is not bool:
+            return self._error(request_id, 'invalid_preferences')
+        if not isinstance(theme, str) or theme not in THEMES:
+            return self._error(request_id, 'invalid_preferences')
+        enabling = auto_save and not self._preferences.auto_save
+        self._preferences = Preferences(theme=theme, auto_save=auto_save)
+        if not auto_save:
+            self._persistence.cancel_pending()
+        elif enabling:
+            self._persistence.reschedule()
+            self._notice = {
+                'code': 'auto_save_enabled',
+                'message': AUTO_SAVE_ENABLED_NOTICE,
+            }
+        self._state_version += 1
+        try:
+            save_preferences(self._preferences_path, self._preferences)
+        except OSError:
+            self._notice = {
+                'code': 'not_persisted',
+                'message': NOT_PERSISTED_NOTICE,
+            }
+            return self._ok(request_id, 'not_persisted')
+        return self._ok(request_id, 'accepted')
 
     def _guard_document(self, command):
         if command.document != self._key:

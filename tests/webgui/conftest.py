@@ -67,12 +67,14 @@ class FakeCli:
 class Harness:
     """包装真实会话与调度器的测试驱动，辅助方法均走桥接命令。"""
 
-    def __init__(self, path, session, dispatcher, clock, writes, dialogs):
+    def __init__(self, path, session, dispatcher, clock, writes, dialogs,
+                 preferences_path):
         self.path = path
         self.session = session
         self.dispatcher = dispatcher
         self.clock = clock
         self.dialogs = dialogs
+        self.preferences_path = preferences_path
         self.worker = FakeWorker()
         self.cli = FakeCli()
         self._writes = writes
@@ -141,12 +143,14 @@ class Harness:
         return self._call(self.dispatcher.submit, command)
 
     def action(self, name, ack=None, payload=None,
-               document=None, request_id=None):
+               document=None, request_id=None, **values):
         if ack is None:
             ack = self.state.acknowledged_seq
+        body = dict(payload or {})
+        body.update(values)
         command = self._command(
             'action', document, request_id, acknowledged_seq=ack,
-            name=name, payload=dict(payload or {}))
+            name=name, payload=body)
         return self._call(self.dispatcher.submit, command)
 
     def answer(self, choice, transaction_id='transaction-1',
@@ -163,7 +167,7 @@ class Harness:
         return self._call(self.dispatcher.dispatch, command)
 
     def advance(self, milliseconds):
-        self.clock.advance(milliseconds)
+        self.dispatcher.advance(milliseconds)
 
     def external_write(self, text):
         self.path.write_text(text, encoding='utf-8')
@@ -199,13 +203,17 @@ def _write_default_config(path):
 @pytest.fixture
 def h(tmp_path, monkeypatch):
     path = tmp_path / 'config.yaml'
+    preferences_path = tmp_path / 'gui.ini'
     _write_default_config(path)
     writes = []
     _install_write_counter(monkeypatch, path, writes)
-    session = Session(read_document(path))
+    clock = ManualClock()
+    session = Session(
+        read_document(path), clock=clock, preferences_path=preferences_path)
     dispatcher = Dispatcher(session)
     harness = Harness(
-        path, session, dispatcher, ManualClock(), writes, FakeSelector())
+        path, session, dispatcher, clock, writes, FakeSelector(),
+        preferences_path)
     try:
         yield harness
     finally:

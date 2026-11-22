@@ -4,6 +4,7 @@
 
 import queue
 import threading
+from dataclasses import replace
 
 from modules.webgui.contracts import ActionCommand
 from modules.webgui.contracts import CommandError
@@ -11,6 +12,7 @@ from modules.webgui.contracts import ConfirmCommand
 from modules.webgui.contracts import EditCommand
 from modules.webgui.contracts import Reply
 from modules.webgui.contracts import STATUS_ERROR
+from modules.webgui.contracts import StateView
 from modules.webgui.contracts import parse_command
 from modules.webgui.contracts import reply_to_dict
 from modules.webgui.contracts import state_to_dict
@@ -19,6 +21,23 @@ from modules.webgui.contracts import state_to_dict
 _STOP = object()
 
 _WAIT_SECONDS = 5.0
+
+_IDLE_SECONDS = 0.05
+
+
+class _ClockAdvance:
+    """内部事件：推进虚拟时钟并处理到期动作。"""
+
+    __slots__ = ('milliseconds',)
+
+    def __init__(self, milliseconds):
+        self.milliseconds = milliseconds
+
+
+class _TakeNotice:
+    """内部事件：取走一次性提示。"""
+
+    __slots__ = ()
 
 
 class _Job:
@@ -39,6 +58,7 @@ class Dispatcher:
     def __init__(self, session):
         self._session = session
         self._last_state = session.state_view()
+        session.persistence.publisher = self._publish
         self._queue = queue.Queue()
         self._lock = threading.Lock()
         self._closed = False
@@ -86,14 +106,18 @@ class Dispatcher:
 
     def _run(self):
         while True:
-            job = self._queue.get()
+            try:
+                job = self._queue.get(timeout=_IDLE_SECONDS)
+            except queue.Empty:
+                self._tick_idle()
+                continue
             if job is _STOP:
                 return
             try:
                 self._apply(job)
                 if isinstance(job.result, Reply):
                     self._last_state = job.result.state
-                elif job.result is not None:
+                elif isinstance(job.result, StateView):
                     self._last_state = job.result
             except Exception:
                 request_id = getattr(job.command, 'request_id', '')
@@ -102,6 +126,18 @@ class Dispatcher:
                     self._last_state)
             finally:
                 job.done.set()
+
+    def _tick_idle(self):
+        """在空闲间隙推进到期保存与磁盘检查；异常不终止消费者。"""
+        try:
+            if self._session.tick():
+                self._last_state = self._session.state_view()
+        except Exception:
+            pass
+
+    def _publish(self, state):
+        """供保存调度器发布进行中状态，保证轮询能读到保存中。"""
+        self._last_state = state
 
     def _apply(self, job):
         if job.command is not None:
@@ -112,7 +148,12 @@ class Dispatcher:
             elif isinstance(job.command, ConfirmCommand):
                 job.result = self._session.apply_confirm(job.command)
             return
-        if job.event is None:
+        if isinstance(job.event, _ClockAdvance):
+            self._session.advance_clock(job.event.milliseconds)
+            job.result = self._session.state_view()
+        elif isinstance(job.event, _TakeNotice):
+            job.result = self._session.take_notice()
+        elif job.event is None:
             job.result = self._session.state_view()
 
     def submit(self, command):
@@ -133,11 +174,50 @@ class Dispatcher:
             if type(request_id) is not str:
                 request_id = ''
             return self._reject(request_id, error.code)
+        if (isinstance(parsed, ActionCommand) and parsed.name == 'save'
+                and self._session.persistence.is_saving()):
+            return self._busy_reply(parsed.request_id)
         job = _Job(command=parsed)
         if not self._enqueue(job):
             return self._closed_reply(parsed.request_id)
         if not self._wait(job):
             return self._closed_reply(parsed.request_id, 'timeout')
+        return job.result
+
+    def _busy_reply(self, request_id):
+        """在保存互斥被占用时立即回复 busy，不排队也不补写。
+
+        Args:
+            request_id: 请求标识。
+
+        Returns:
+            Reply: 保存中状态的错误回复。
+        """
+        state = replace(self._last_state, save_status='saving')
+        return Reply(request_id, STATUS_ERROR, 'busy', state)
+
+    def advance(self, milliseconds):
+        """推进注入时钟并处理到期动作。
+
+        Args:
+            milliseconds: 推进的毫秒数。
+        """
+        job = _Job(event=_ClockAdvance(milliseconds))
+        if not self._enqueue(job):
+            return
+        self._wait(job)
+
+    def take_notice(self):
+        """取走一次性提示。
+
+        Returns:
+            dict | None: 提示字典；关闭或超时时为 None。
+        """
+        job = _Job(event=_TakeNotice())
+        if not self._enqueue(job):
+            return None
+        if not self._wait(job):
+            return None
         return job.result
 
     def post(self, event):
