@@ -17,7 +17,10 @@ from modules.webgui.contracts import Reply
 from modules.webgui.contracts import STATUS_ERROR
 from modules.webgui.contracts import STATUS_OK
 from modules.webgui.contracts import StateView
+from modules.webgui.persistence import CONFLICT
+from modules.webgui.persistence import FAILED
 from modules.webgui.persistence import SAVED
+from modules.webgui.persistence import SAVING
 from modules.webgui.persistence import Persistence
 from modules.webgui.persistence import is_incomplete
 from modules.webgui.preferences import AUTO_SAVE_ENABLED_NOTICE
@@ -71,6 +74,7 @@ def _diagnose(tree, path):
         return ()
     return tuple(
         {
+            'kind': 'issue',
             'path': list(issue.path),
             'code': issue.code,
             'severity': issue.severity,
@@ -96,7 +100,7 @@ class Session:
         self._save_failed = False
         self._unreadable = False
         self._conflict = None
-        self._notice = None
+        self._notices = []
         self._diagnostics = ()
         self._transaction = None
         self._test = None
@@ -241,20 +245,39 @@ class Session:
             dirty=self._dirty,
             save_status=self._save_status(),
             conflict=copy.deepcopy(self._conflict),
-            diagnostics=copy.deepcopy(self._diagnostics),
+            diagnostics=(copy.deepcopy(self._diagnostics)
+                         + copy.deepcopy(tuple(self._notices))),
             transaction=copy.deepcopy(self._transaction),
             test=copy.deepcopy(self._test),
         )
 
-    def take_notice(self):
-        """取走一次性提示；提示只交付一次。
+    def _add_notice(self, code, message, severity='warning'):
+        """追加一条结构化提示，同一尝试内相同 code 只出现一次。
 
-        Returns:
-            dict | None: 提示字典；没有待交付提示时为 None。
+        Args:
+            code: 稳定提示码。
+            message: 安全文案。
+            severity: 级别。
         """
-        notice = self._notice
-        self._notice = None
-        return notice
+        if any(notice['code'] == code for notice in self._notices):
+            return
+        self._notices.append({
+            'kind': 'notice',
+            'path': [],
+            'code': code,
+            'severity': severity,
+            'message': message,
+        })
+
+    def _drop_notices(self, codes):
+        """移除指定提示码，使后续同类提示可再次出现。
+
+        Args:
+            codes: 需要移除的提示码集合。
+        """
+        self._notices = [
+            notice for notice in self._notices
+            if notice['code'] not in codes]
 
     def tick(self):
         """处理到期的延迟保存与外部磁盘检查。
@@ -273,11 +296,10 @@ class Session:
         self._persistence.advance(milliseconds)
 
     def mark_saving(self):
-        """标记保存事务开始写入。"""
+        """标记保存事务开始写入；新尝试清除上一次失败提示。"""
         self._saving = True
         self._save_failed = False
-        if self._notice is not None and self._notice.get('code') == 'save_failed':
-            self._notice = None
+        self._drop_notices({'save_failed'})
         self._state_version += 1
 
     def finish_saving(self):
@@ -288,10 +310,7 @@ class Session:
         """记录保存失败，草稿保持不变。"""
         self._saving = False
         self._save_failed = True
-        self._notice = {
-            'code': 'save_failed',
-            'message': '保存失败，已保留当前草稿',
-        }
+        self._add_notice('save_failed', '保存失败，已保留当前草稿')
         self._state_version += 1
 
     def mark_conflict(self, code='external_change',
@@ -302,21 +321,16 @@ class Session:
             code: 稳定的冲突码。
             message: 安全提示文案。
         """
-        if self._conflict is None:
-            self._notice = {'code': code, 'message': message}
         self._conflict = {'code': code, 'message': message}
         self._save_failed = False
+        self._add_notice(code, message)
         self._state_version += 1
 
     def mark_unreadable(self):
         """记录磁盘不可读或不可解析，保留最后有效内容。"""
-        if not self._unreadable:
-            self._notice = {
-                'code': 'unreadable',
-                'message': '磁盘配置无法读取，已保留最后有效内容',
-            }
         self._unreadable = True
         self._save_failed = False
+        self._add_notice('unreadable', '磁盘配置无法读取，已保留最后有效内容')
         self._state_version += 1
 
     def clear_disk_issues(self):
@@ -327,25 +341,52 @@ class Session:
         self._conflict = None
         self._unreadable = False
         self._save_failed = False
-        self._notice = None
+        self._drop_notices({'external_change', 'unreadable', 'save_failed'})
         self._state_version += 1
 
-    def adopt_saved(self, saved, snapshot_revision):
-        """采用成功保存的新基线，只确认快照内的修改。
+    def apply_save_result(self, event):
+        """在消费者采用保存线程的结果，按文档身份与修订号双条件校验。
+
+        Args:
+            event: 保存完成事件。
+        """
+        self._persistence.finish_save()
+        snapshot = event.snapshot
+        if snapshot.document != self._key:
+            return
+        if event.outcome == SAVED and event.saved is not None:
+            self.adopt_saved(
+                event.saved, snapshot.document, snapshot.revision)
+        elif event.outcome == CONFLICT:
+            self._persistence.check_external()
+            if not self.has_disk_block():
+                self.mark_conflict()
+        elif event.outcome == FAILED:
+            self.mark_save_failed()
+
+    def adopt_saved(self, saved, snapshot_document, snapshot_revision):
+        """采用成功保存的新基线，只确认快照内且身份一致的修改。
 
         Args:
             saved: 保存成功后返回的文档。
+            snapshot_document: 固定快照时的文档身份。
             snapshot_revision: 固定快照时的修订号。
+
+        Returns:
+            bool: 身份一致并采用基线时为 True。
         """
+        if snapshot_document != self._key:
+            return False
         self._baseline = saved
         self._saving = False
         self._unreadable = False
         self._conflict = None
         self._save_failed = False
-        self._notice = None
+        self._drop_notices({'save_failed', 'external_change', 'unreadable'})
         self._dirty = self._revision != snapshot_revision
         self._diagnostics = _diagnose(self._draft.tree, saved.path)
         self._state_version += 1
+        return True
 
     def adopt_external(self, document):
         """采用磁盘版本并更换代次，重置修订与编辑序号。
@@ -364,7 +405,7 @@ class Session:
         self._save_failed = False
         self._unreadable = False
         self._conflict = None
-        self._notice = None
+        self._drop_notices({'save_failed', 'external_change', 'unreadable'})
         self._diagnostics = _diagnose(document.tree, document.path)
         self._seed()
         self._state_version += 1
@@ -476,7 +517,8 @@ class Session:
 
     def _save_reply(self, request_id):
         outcome = self._persistence.save_current()
-        status = STATUS_OK if outcome == SAVED else STATUS_ERROR
+        status = (STATUS_OK if outcome in (SAVED, SAVING)
+                  else STATUS_ERROR)
         return Reply(request_id, status, outcome, self.state_view())
 
     def _set_preferences(self, command):
@@ -492,22 +534,18 @@ class Session:
             return self._error(request_id, 'invalid_preferences')
         enabling = auto_save and not self._preferences.auto_save
         self._preferences = Preferences(theme=theme, auto_save=auto_save)
+        self._drop_notices({'auto_save_enabled', 'not_persisted'})
         if not auto_save:
             self._persistence.cancel_pending()
         elif enabling:
             self._persistence.reschedule()
-            self._notice = {
-                'code': 'auto_save_enabled',
-                'message': AUTO_SAVE_ENABLED_NOTICE,
-            }
+            self._add_notice(
+                'auto_save_enabled', AUTO_SAVE_ENABLED_NOTICE, 'info')
         self._state_version += 1
         try:
             save_preferences(self._preferences_path, self._preferences)
         except OSError:
-            self._notice = {
-                'code': 'not_persisted',
-                'message': NOT_PERSISTED_NOTICE,
-            }
+            self._add_notice('not_persisted', NOT_PERSISTED_NOTICE)
             return self._ok(request_id, 'not_persisted')
         return self._ok(request_id, 'accepted')
 

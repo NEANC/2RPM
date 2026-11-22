@@ -16,12 +16,15 @@ from modules.webgui.contracts import StateView
 from modules.webgui.contracts import parse_command
 from modules.webgui.contracts import reply_to_dict
 from modules.webgui.contracts import state_to_dict
+from modules.webgui.persistence import SaveCompleted
 
 
 _STOP = object()
 
 _WAIT_SECONDS = 5.0
 
+# shortcut: 空闲 50 ms 轮询使到期动作有 0–50 ms 偏差，且单次大步只补一次检查；
+# 需要毫秒级补偿时改为按到期时间的最小堆调度，不在此处放大轮询频率。
 _IDLE_SECONDS = 0.05
 
 
@@ -32,12 +35,6 @@ class _ClockAdvance:
 
     def __init__(self, milliseconds):
         self.milliseconds = milliseconds
-
-
-class _TakeNotice:
-    """内部事件：取走一次性提示。"""
-
-    __slots__ = ()
 
 
 class _Job:
@@ -59,6 +56,7 @@ class Dispatcher:
         self._session = session
         self._last_state = session.state_view()
         session.persistence.publisher = self._publish
+        session.persistence.events = self._post_event
         self._queue = queue.Queue()
         self._lock = threading.Lock()
         self._closed = False
@@ -151,10 +149,22 @@ class Dispatcher:
         if isinstance(job.event, _ClockAdvance):
             self._session.advance_clock(job.event.milliseconds)
             job.result = self._session.state_view()
-        elif isinstance(job.event, _TakeNotice):
-            job.result = self._session.take_notice()
+        elif isinstance(job.event, SaveCompleted):
+            self._session.apply_save_result(job.event)
+            job.result = self._session.state_view()
         elif job.event is None:
             job.result = self._session.state_view()
+
+    def _post_event(self, event):
+        """供保存线程投递完成事件，只入队不等待消费者。
+
+        Args:
+            event: 内部事件。
+
+        Returns:
+            bool: 调度器未关闭并成功入队时为 True。
+        """
+        return self._enqueue(_Job(event=event))
 
     def submit(self, command):
         """解析并入队一条桥接命令，等待消费者处理完成。
@@ -206,19 +216,6 @@ class Dispatcher:
         if not self._enqueue(job):
             return
         self._wait(job)
-
-    def take_notice(self):
-        """取走一次性提示。
-
-        Returns:
-            dict | None: 提示字典；关闭或超时时为 None。
-        """
-        job = _Job(event=_TakeNotice())
-        if not self._enqueue(job):
-            return None
-        if not self._wait(job):
-            return None
-        return job.result
 
     def post(self, event):
         """投递内部事件并等待消费者处理完成。

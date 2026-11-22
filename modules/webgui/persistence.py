@@ -26,9 +26,11 @@ NEEDS_PATH = 'needs_path'
 INCOMPLETE = 'incomplete'
 CONFLICT = 'conflict'
 FAILED = 'failed'
+SAVING = 'saving'
 
 SaveOutcome = Literal[
     'saved',
+    'saving',
     'busy',
     'needs_path',
     'incomplete',
@@ -68,6 +70,15 @@ class SaveSnapshot:
     path: Path
     draft: object
     fingerprint: str | None
+
+
+@dataclass(frozen=True)
+class SaveCompleted:
+    """保存线程回投消费者的完成事件。"""
+
+    snapshot: SaveSnapshot
+    outcome: str
+    saved: object | None
 
 
 @dataclass(frozen=True)
@@ -154,16 +165,18 @@ def _fingerprint(path):
 
 
 class Persistence:
-    """会话内唯一的保存调度器，只由调度器消费者线程调用写盘逻辑。"""
+    """会话内唯一的保存调度器；消费者固定快照，独立线程生成与安装。"""
 
     def __init__(self, session, *, clock=None, saver=None):
         self._session = session
         self._clock = clock or MonotonicClock()
         self.saver = saver or save_document
         self.publisher = None
+        self.events = None
         self._lock = threading.Lock()
         self._saving = False
         self._pending = None
+        self._worker = None
         self._observed_fingerprint = session.baseline_fingerprint
         self._external_due_ms = (
             self._clock.now_ms() + EXTERNAL_CHECK_INTERVAL_MS)
@@ -228,7 +241,8 @@ class Persistence:
                     or pending.revision != session.revision):
                 self._pending = None
                 changed = True
-            elif self._clock.now_ms() >= pending.deadline_ms:
+            elif (self._clock.now_ms() >= pending.deadline_ms
+                    and not self.is_saving()):
                 self._pending = None
                 changed = True
                 if (session.auto_save_enabled and session.dirty
@@ -236,7 +250,7 @@ class Persistence:
                         and not is_incomplete(session.draft_document.tree)):
                     self.save_current()
         now = self._clock.now_ms()
-        if now >= self._external_due_ms:
+        if now >= self._external_due_ms and not self.is_saving():
             self._external_due_ms = now + EXTERNAL_CHECK_INTERVAL_MS
             self.check_external()
             changed = True
@@ -255,28 +269,36 @@ class Persistence:
         return self.tick()
 
     def save_current(self):
-        """以唯一互斥写入当前草稿快照。
+        """在消费者内固定快照并启动保存线程，不占用编辑通道。
 
         Returns:
-            str: SaveOutcome 之一。
+            str: SaveOutcome 之一；写入已启动时为 saving。
         """
         if self.is_saving():
             return BUSY
         session = self._session
         if session.has_disk_block():
             return CONFLICT
-        if session.path is None:
+        path = session.path
+        if path is None:
             return NEEDS_PATH
         if is_incomplete(session.draft_document.tree):
             return INCOMPLETE
+        if not session.dirty:
+            if _fingerprint(path) == session.baseline_fingerprint:
+                return SAVED
+            self.check_external()
+            return CONFLICT
         if not self._begin():
             return BUSY
-        try:
-            return self._write(session)
-        finally:
-            session.finish_saving()
-            with self._lock:
-                self._saving = False
+        snapshot = SaveSnapshot(
+            session.document_key, session.revision, path,
+            session.draft_document, session.baseline_fingerprint)
+        self._worker = threading.Thread(
+            target=self._run_save, args=(snapshot,), name='webgui-save',
+            daemon=True)
+        self._worker.start()
+        return SAVING
 
     def check_external(self):
         """检查磁盘变化：脏草稿记冲突，干净草稿重载并更换代次。"""
@@ -315,26 +337,40 @@ class Persistence:
         self._publish()
         return True
 
-    def _write(self, session):
-        snapshot = SaveSnapshot(
-            session.document_key, session.revision, session.path,
-            session.draft_document, session.baseline_fingerprint)
+    def _run_save(self, snapshot):
+        """在独立线程生成并安装快照，结果回投消费者。"""
+        outcome = FAILED
+        saved = None
         try:
             saved = self.saver(
                 snapshot.draft, snapshot.path,
                 expected_fingerprint=snapshot.fingerprint)
+            outcome = SAVED
         except ConfigConflictError:
-            self.check_external()
-            return CONFLICT
+            outcome = CONFLICT
         except (ConfigSaveError, OSError):
-            session.mark_save_failed()
-            return FAILED
+            outcome = FAILED
         except Exception:
-            session.mark_save_failed()
-            return FAILED
-        session.adopt_saved(saved, snapshot.revision)
-        self._observed_fingerprint = saved.fingerprint
-        return SAVED
+            outcome = FAILED
+        poster = self.events
+        if poster is not None:
+            poster(SaveCompleted(snapshot, outcome, saved))
+
+    def finish_save(self):
+        """由消费者在采用或放弃结果后释放保存互斥。"""
+        with self._lock:
+            self._saving = False
+        self._session.finish_saving()
+
+    def wait_for_save(self, timeout=5.0):
+        """等待在途保存线程结束，供测试与退出流程同步。
+
+        Args:
+            timeout: 最长等待秒数。
+        """
+        worker = self._worker
+        if worker is not None:
+            worker.join(timeout)
 
     def _publish(self):
         if self.publisher is None:
