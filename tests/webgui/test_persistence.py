@@ -512,6 +512,32 @@ def test_tick_failure_surfaces_notice(h, monkeypatch):
     assert 'timer_failed' not in codes
 
 
+def test_timer_failure_notice_visible_in_poll_and_cleared(h, monkeypatch):
+    original = h.session.tick
+    seen = h.dispatcher.poll(0)
+    version = seen['state_version']
+
+    def explode():
+        raise RuntimeError('计时失败')
+
+    monkeypatch.setattr(h.session, 'tick', explode)
+    h.dispatcher._tick_idle()
+    polled = h.dispatcher.poll(version)
+    assert polled['state'] is not None
+    codes = [item['code'] for item in polled['state']['diagnostics']
+             if item.get('kind') == 'notice']
+    assert codes == ['timer_failed']
+    version = polled['state_version']
+
+    monkeypatch.setattr(h.session, 'tick', original)
+    h.dispatcher._tick_idle()
+    cleared = h.dispatcher.poll(version)
+    assert cleared['state'] is not None
+    codes = [item['code'] for item in cleared['state']['diagnostics']
+             if item.get('kind') == 'notice']
+    assert 'timer_failed' not in codes
+
+
 def test_close_waits_for_save_thread(h, monkeypatch):
     h.action('set_preferences', auto_save=False)
     h.edit('log.max_log_files', '16')

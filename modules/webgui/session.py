@@ -283,11 +283,14 @@ class Session:
         """处理到期的延迟保存与外部磁盘检查。
 
         Returns:
-            bool: 发生了保存尝试或磁盘检查时为 True。
+            bool: 发生了保存尝试、磁盘检查或提示清除时为 True。
         """
         result = self._persistence.tick()
-        if self._notices:
+        if any(notice['code'] == 'timer_failed'
+               for notice in self._notices):
             self._drop_notices({'timer_failed'})
+            self._state_version += 1
+            return True
         return result
 
     def mark_timer_failure(self):

@@ -84,7 +84,6 @@ class SaveCompleted:
 @dataclass(frozen=True)
 class _Pending:
     document: object
-    revision: int
     deadline_ms: int
 
 
@@ -195,7 +194,7 @@ class Persistence:
 
         Args:
             document: 登记时的文档身份。
-            revision: 登记时的修订号。
+            revision: 登记时的修订号；过期判定按文档身份进行。
         """
         session = self._session
         if not session.auto_save_enabled or session.has_disk_block():
@@ -205,7 +204,7 @@ class Persistence:
         if is_incomplete(session.draft_document.tree):
             return
         self._pending = _Pending(
-            document, revision, self._clock.now_ms() + AUTO_SAVE_DELAY_MS)
+            document, self._clock.now_ms() + AUTO_SAVE_DELAY_MS)
 
     def cancel_pending(self):
         """取消尚未开始的延迟保存。"""
