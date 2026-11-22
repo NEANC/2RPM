@@ -15,6 +15,7 @@ from typing import Literal
 from modules.utils import CHANNEL_KEY_ALIASES
 from modules.utils import all_providers
 from modules.utils import get_provider_param_order
+from modules.utils import strip_wrapping_quotes
 
 
 FieldKind = Literal['text', 'number', 'boolean']
@@ -64,12 +65,6 @@ _EDITABLE_LISTS = {
 }
 
 LIST_PATHS = (*_EDITABLE_LISTS, CHANNEL_LIST_PATH)
-
-HIDDEN_FIELDS = frozenset({
-    ('monitor', 'launch', 'cwd'),
-    *(('push', 'templates', event, 'capture_screenshot')
-      for event in _TRIGGERS),
-})
 
 _CHANNEL_PARAM_NAMES = {
     str(provider).strip().lower(): frozenset(get_provider_param_order(provider))
@@ -178,7 +173,7 @@ def channel_fields(provider):
     """
     if not isinstance(provider, str):
         return frozenset()
-    name = provider.strip().lower()
+    name = strip_wrapping_quotes(provider).strip().lower()
     params = _CHANNEL_PARAM_NAMES.get(name)
     if not params:
         return frozenset()
@@ -262,8 +257,6 @@ def resolve(path, item_id, provider=None):
     """
     path = tuple(path)
     if item_id is None:
-        if path in HIDDEN_FIELDS:
-            return None
         spec = SCALAR_FIELDS.get(path)
         if spec is None:
             return None

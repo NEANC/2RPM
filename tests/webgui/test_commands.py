@@ -355,6 +355,14 @@ def test_poll_does_not_wait_for_running_command(h, monkeypatch):
     assert final['state_version'] == 2
 
 
+def test_channel_whitelist_accepts_quoted_provider():
+    resolved = fields.resolve(
+        ('push', 'push_channel_settings', 'channels', 'pushkey'),
+        'item', "'pushdeer'")
+    assert resolved is not None
+    assert resolved.kind == 'text'
+
+
 def _tags(annotation):
     if annotation is contracts.ActionName:
         return {'ActionName'}

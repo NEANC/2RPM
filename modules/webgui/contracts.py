@@ -42,8 +42,6 @@ PROTOCOL_VERSION = 1
 STATUS_OK = 'ok'
 STATUS_ERROR = 'error'
 
-COMMAND_TYPES = ('edit', 'action', 'confirm')
-
 
 class CommandError(ValueError):
     """表示桥接命令不合法；code 为稳定错误码。"""
