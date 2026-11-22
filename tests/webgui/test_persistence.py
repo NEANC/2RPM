@@ -1,6 +1,7 @@
 import io
 import threading
 import time
+from typing import get_args
 
 import pytest
 
@@ -18,6 +19,7 @@ from modules.webgui.dispatcher import Dispatcher
 from modules.webgui.persistence import AUTO_SAVE_DELAY_MS
 from modules.webgui.persistence import SAVED
 from modules.webgui.persistence import SaveCompleted
+from modules.webgui.persistence import SaveOutcome
 from modules.webgui.persistence import SaveSnapshot
 from modules.webgui.session import Session
 
@@ -629,3 +631,15 @@ def test_complete_but_invalid_value_is_saved_and_diagnosed(h):
     codes = [item['code'] for item in state.diagnostics]
     assert 'mode' in codes
     assert read_document(h.path).tree['monitor']['mode'] == 'bogus'
+
+
+def test_save_outcome_exposes_public_values():
+    values = set(get_args(SaveOutcome))
+    assert {
+        'saved',
+        'busy',
+        'needs_path',
+        'incomplete',
+        'conflict',
+        'failed',
+    } <= values
