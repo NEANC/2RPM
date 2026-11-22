@@ -168,6 +168,8 @@ def test_save_as_failure_keeps_identity_and_draft_and_unlocks(
     assert h.path.read_bytes() == original
     assert h.writes == 0
     assert _notice_codes(h.state) == ['save_as_failed']
+    h.advance(1000)
+    assert _notice_codes(h.state) == ['save_as_failed']
     assert h.edit('log.max_log_files', '17').status == 'ok'
 
     h.action('save_as')
@@ -210,6 +212,38 @@ def test_save_as_overwrite_confirmation_then_target_change_blocked(
     assert h.writes == 0
     assert 'save_as_conflict' in _notice_codes(h.state)
     assert h.edit('log.max_log_files', '17').status == 'ok'
+
+
+def test_save_as_absent_target_appearing_is_blocked(
+        h, monkeypatch, tmp_path):
+    import modules.webgui.transactions as transactions_module
+
+    real = transactions_module.save_document
+    target = tmp_path / 'later.yaml'
+
+    def racing(document, destination, *, expected_fingerprint):
+        destination.write_text('appeared: true\n', encoding='utf-8')
+        return real(
+            document, destination, expected_fingerprint=expected_fingerprint)
+
+    monkeypatch.setattr(transactions_module, 'save_document', racing)
+    h.action('set_preferences', auto_save=False)
+    h.edit('log.max_log_files', '16')
+    old = h.state.document
+    original = h.path.read_bytes()
+
+    h.action('save_as')
+    reply = h.pick(target)
+
+    assert reply.status == 'error'
+    assert reply.code == 'blocked'
+    assert h.transaction is None
+    assert target.read_text(encoding='utf-8') == 'appeared: true\n'
+    assert h.state.document == old
+    assert h.state.dirty is True
+    assert h.path.read_bytes() == original
+    assert h.writes == 0
+    assert 'save_as_conflict' in _notice_codes(h.state)
 
 
 def test_save_as_relative_path_requires_resolution_confirmation(h, tmp_path):
