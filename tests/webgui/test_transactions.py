@@ -756,7 +756,7 @@ def test_conflict_menu_blocks_other_file_actions(h):
     requested = list(h.dialogs.requests)
 
     h.edit('log.max_log_files', '-')
-    for name in ('open', 'new', 'save_as', 'close'):
+    for name in ('open', 'new', 'save_as'):
         rejected = h.action(name)
         assert rejected.status == 'error'
         assert rejected.code == 'busy'
@@ -978,7 +978,7 @@ def test_test_active_blocks_file_switch_but_allows_save(h):
     assert h.transaction is None
 
 
-def test_close_while_conflict_menu_active_is_rejected(h):
+def test_conflict_close_discard_exits_and_keeps_conflict(h):
     h.action('set_preferences', auto_save=False)
     h.edit('log.max_log_files', '16')
     changed = _changed_text(h)
@@ -986,14 +986,84 @@ def test_close_while_conflict_menu_active_is_rejected(h):
     h.advance(1000)
     assert h.transaction['kind'] == 'conflict'
 
-    reply = h.action('close')
+    begin = h.action('close')
 
-    assert reply.status == 'error'
-    assert reply.code == 'busy'
-    assert h.transaction['kind'] == 'conflict'
-    assert h.session.exit_requested is False
+    assert begin.status == 'ok'
+    assert begin.code == 'confirmation_required'
+    assert h.transaction['kind'] == 'close'
+
+    discarded = h.answer('discard')
+
+    assert discarded.status == 'ok'
+    assert discarded.code == 'completed'
+    assert h.session.exit_requested is True
+    state = h.state
+    assert state.dirty is True
+    assert state.conflict is not None
+    assert state.raw['log.max_log_files'] == '16'
+    assert state.transaction is None
     assert h.writes == 0
+    assert h.spawned == []
     assert h.path.read_text(encoding='utf-8') == changed
+
+
+def test_conflict_close_cancel_restores_menu(h):
+    h.action('set_preferences', auto_save=False)
+    h.edit('log.max_log_files', '16')
+    changed = _changed_text(h)
+    h.external_write(changed)
+    h.advance(1000)
+
+    h.action('close')
+    cancelled = h.answer('cancel')
+
+    assert cancelled.status == 'ok'
+    assert cancelled.code == 'cancelled'
+    assert h.session.exit_requested is False
+    assert h.transaction['kind'] == 'conflict'
+    assert h.transaction['options'] == ['reload', 'save_as', 'defer']
+    assert h.state.dirty is True
+    assert h.edit('log.max_log_files', '17').status == 'ok'
+    assert h.path.read_text(encoding='utf-8') == changed
+    assert h.writes == 0
+
+    begun = h.answer('save_as')
+    assert begun.code == 'path_required'
+    assert h.cancel_picker().code == 'cancelled'
+    assert h.answer('reload').code == 'reloaded'
+    assert h.state.conflict is None
+
+
+def test_conflict_close_save_enters_save_as_with_new_path(h, tmp_path):
+    h.action('set_preferences', auto_save=False)
+    h.edit('log.max_log_files', '16')
+    changed = _changed_text(h)
+    h.external_write(changed)
+    h.advance(1000)
+    original = h.path.read_bytes()
+
+    h.action('close')
+    saved = h.answer('save')
+
+    assert saved.status == 'ok'
+    assert saved.code == 'path_required'
+    assert h.transaction['kind'] == 'save_as'
+
+    same = h.pick(h.path)
+    assert same.code == 'same_path'
+    assert h.dialogs.requests == ['save_as', 'save_as']
+
+    target = tmp_path / 'exit.yaml'
+    completed = h.pick(target)
+
+    assert completed.status == 'ok'
+    assert completed.code == 'completed'
+    assert h.session.exit_requested is True
+    assert read_document(target).tree['log']['max_log_files'] == '16'
+    assert h.path.read_bytes() == original
+    assert h.writes == 0
+    assert h.state.conflict is None
+    assert h.session.path == target
 
 
 def test_exit_waits_for_save_before_requesting_exit(h):

@@ -103,6 +103,7 @@ class Transactions:
         self._session = session
         self._dialogs = dialogs
         self._active = None
+        self._conflict_backup = None
 
     @property
     def active(self):
@@ -164,10 +165,14 @@ class Transactions:
             Reply: 首个阶段的结果；拒绝时不产生任何副作用。
         """
         request_id = command.request_id
-        if self._active is not None:
+        active = self._active
+        if active is not None and not (
+                self.conflict_prompt and command.name == 'close'):
             return self._error(request_id, 'busy')
         if self._session.persistence.is_saving():
             return self._error(request_id, 'busy')
+        if self.conflict_prompt and command.name == 'close':
+            self._conflict_backup = active
         if command.name in ('save', 'save_as'):
             return self._begin_save_as(request_id)
         if command.name == 'open':
@@ -276,7 +281,26 @@ class Transactions:
             return self._error(command.request_id, 'no_transaction')
         if active.kind == 'conflict':
             return self._error(command.request_id, 'unexpected_choice')
-        return self._finish(CANCELLED, command.request_id)
+        if active.resume is not None:
+            return self._abort_flow(CANCELLED, command.request_id)
+        return self._cancel_current(command.request_id)
+
+    def _cancel_current(self, request_id):
+        """取消当前事务；源自冲突菜单时还原该菜单。
+
+        Args:
+            request_id: 请求标识。
+
+        Returns:
+            Reply: 取消结果与还原后的冲突菜单。
+        """
+        backup = self._conflict_backup
+        if backup is not None:
+            self._active = backup
+            self._conflict_backup = None
+            self._session.touch()
+            return self._ok(request_id, CANCELLED)
+        return self._finish(CANCELLED, request_id)
 
     def invalidate_for_edit(self):
         """普通输入使尚未进入保护期的原动作失效。
@@ -339,6 +363,7 @@ class Transactions:
                 options=('save', 'discard', 'cancel'))
             session.touch()
             return self._ok(request_id, CONFIRMATION_REQUIRED)
+        self._active = None
         return self._after_close(request_id)
 
     def _after_close(self, request_id):
@@ -360,9 +385,14 @@ class Transactions:
                 AWAITING_TEST, None, None, options=('end_test', 'cancel'))
             self._active = active
         else:
+            active.kind = 'close'
+            active.resume = None
             active.phase = AWAITING_TEST
             active.choice = None
             active.options = ('end_test', 'cancel')
+            active.locked = False
+            active.path = None
+            active.expected_fingerprint = None
             active.document = session.document_key
             active.revision = session.revision
         session.touch()
@@ -424,7 +454,7 @@ class Transactions:
     def _advance_close(self, request_id):
         active = self._active
         if active.choice == 'cancel':
-            return self._finish(CANCELLED, request_id)
+            return self._cancel_current(request_id)
         if active.choice == 'discard':
             return self._after_close(request_id)
         if active.choice == 'save':
@@ -437,7 +467,7 @@ class Transactions:
     def _advance_test(self, request_id):
         choice = self._active.choice
         if choice == 'cancel':
-            return self._finish(CANCELLED, request_id)
+            return self._cancel_current(request_id)
         if choice == 'end_test':
             return self._finish(COMPLETED, request_id, exiting=True)
         return self._error(request_id, 'unexpected_choice')
@@ -477,10 +507,8 @@ class Transactions:
         if session.persistence.is_saving():
             return self._error(request_id, 'busy')
         path = session.path
-        if path is None:
+        if path is None or session.has_disk_block():
             return self._begin_resumed_save_as(request_id)
-        if session.has_disk_block():
-            return self._error(request_id, 'conflict')
         key = session.document_key
         revision = session.revision
         try:
@@ -693,6 +721,7 @@ class Transactions:
 
     def _finish(self, result, request_id, *, exiting=False):
         self._active = None
+        self._conflict_backup = None
         session = self._session
         session.touch()
         if exiting:
