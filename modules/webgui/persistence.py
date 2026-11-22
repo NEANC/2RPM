@@ -237,8 +237,7 @@ class Persistence:
         pending = self._pending
         session = self._session
         if pending is not None:
-            if (pending.document != session.document_key
-                    or pending.revision != session.revision):
+            if pending.document != session.document_key:
                 self._pending = None
                 changed = True
             elif (self._clock.now_ms() >= pending.deadline_ms
