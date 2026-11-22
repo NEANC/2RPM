@@ -1,6 +1,7 @@
 import copy
 import json
 import threading
+import time
 import types
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import fields as dataclass_fields
@@ -261,6 +262,97 @@ def test_dispatcher_keeps_running_after_session_failure(h, monkeypatch):
     reply = h.dispatcher.submit(follow_up)
     assert reply.status == 'ok'
     assert reply.code == 'applied'
+
+
+def test_closed_dispatcher_answers_immediately(h):
+    h.dispatcher.close()
+    outcomes = {}
+
+    def exercise():
+        outcomes['submit'] = h.dispatcher.submit(_edit_command(h, 1))
+        outcomes['snapshot'] = h.dispatcher.snapshot()
+        outcomes['poll'] = h.dispatcher.poll(0)
+
+    worker = threading.Thread(target=exercise, daemon=True)
+    worker.start()
+    worker.join(timeout=3)
+
+    assert not worker.is_alive(), '关闭后调度器仍在等待'
+    assert outcomes['submit'].status == 'error'
+    assert outcomes['submit'].code == 'closed'
+    assert outcomes['snapshot'].revision == 0
+    assert outcomes['poll']['state']['revision'] == 0
+
+
+def test_close_drains_pending_commands(h, monkeypatch):
+    started = threading.Event()
+    release = threading.Event()
+    original_edit = h.session.apply_edit
+
+    def slow_edit(command):
+        started.set()
+        release.wait(timeout=2)
+        return original_edit(command)
+
+    monkeypatch.setattr(h.session, 'apply_edit', slow_edit)
+    first = _edit_command(h, 1)
+    second = dict(_edit_command(h, 2))
+    second['request_id'] = 'pending-2'
+    outcomes = {}
+
+    first_thread = threading.Thread(
+        target=lambda: outcomes.__setitem__(
+            'first', h.dispatcher.submit(first)), daemon=True)
+    first_thread.start()
+    assert started.wait(3)
+    second_thread = threading.Thread(
+        target=lambda: outcomes.__setitem__(
+            'second', h.dispatcher.submit(second)), daemon=True)
+    second_thread.start()
+
+    h.dispatcher.close()
+    second_thread.join(timeout=3)
+    assert not second_thread.is_alive(), '关闭时未置位排队任务'
+    assert outcomes['second'].status == 'error'
+    assert outcomes['second'].code == 'closed'
+
+    release.set()
+    first_thread.join(timeout=5)
+    assert not first_thread.is_alive()
+
+
+def test_poll_does_not_wait_for_running_command(h, monkeypatch):
+    started = threading.Event()
+    release = threading.Event()
+    original_edit = h.session.apply_edit
+
+    def slow_edit(command):
+        started.set()
+        release.wait(timeout=2)
+        return original_edit(command)
+
+    monkeypatch.setattr(h.session, 'apply_edit', slow_edit)
+    result = []
+    worker = threading.Thread(
+        target=lambda: result.append(h.dispatcher.submit(_edit_command(h, 1))),
+        daemon=True)
+    worker.start()
+    assert started.wait(3)
+
+    begin = time.monotonic()
+    polled = h.dispatcher.poll(0)
+    elapsed = time.monotonic() - begin
+
+    release.set()
+    worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert elapsed < 1.0, '长命令执行期间 poll 发生阻塞'
+    assert polled['state_version'] == 1
+    assert polled['state']['revision'] == 0
+
+    final = h.dispatcher.poll(0)
+    assert final['state']['revision'] == 1
+    assert final['state_version'] == 2
 
 
 def _tags(annotation):

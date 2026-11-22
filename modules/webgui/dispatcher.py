@@ -18,6 +18,8 @@ from modules.webgui.contracts import state_to_dict
 
 _STOP = object()
 
+_WAIT_SECONDS = 5.0
+
 
 class _Job:
     """队列任务：命令、内部事件或快照请求。"""
@@ -38,10 +40,49 @@ class Dispatcher:
         self._session = session
         self._last_state = session.state_view()
         self._queue = queue.Queue()
+        self._lock = threading.Lock()
         self._closed = False
         self._thread = threading.Thread(
             target=self._run, name='webgui-dispatch', daemon=True)
         self._thread.start()
+
+    def _enqueue(self, job):
+        """在关闭检查保护下入队任务。
+
+        Args:
+            job: 待处理任务。
+
+        Returns:
+            bool: 调度器未关闭并成功入队时为 True。
+        """
+        with self._lock:
+            if self._closed:
+                return False
+            self._queue.put(job)
+            return True
+
+    def _wait(self, job):
+        """等待任务完成，超时返回 False。
+
+        Args:
+            job: 已入队的任务。
+
+        Returns:
+            bool: 任务在超时前完成时为 True。
+        """
+        return job.done.wait(timeout=_WAIT_SECONDS)
+
+    def _closed_reply(self, request_id, code='closed'):
+        """以最近快照构造关闭或超时的错误回复。
+
+        Args:
+            request_id: 请求标识。
+            code: 稳定错误码。
+
+        Returns:
+            Reply: 错误回复。
+        """
+        return Reply(request_id, STATUS_ERROR, code, self._last_state)
 
     def _run(self):
         while True:
@@ -93,8 +134,10 @@ class Dispatcher:
                 request_id = ''
             return self._reject(request_id, error.code)
         job = _Job(command=parsed)
-        self._queue.put(job)
-        job.done.wait()
+        if not self._enqueue(job):
+            return self._closed_reply(parsed.request_id)
+        if not self._wait(job):
+            return self._closed_reply(parsed.request_id, 'timeout')
         return job.result
 
     def post(self, event):
@@ -104,18 +147,21 @@ class Dispatcher:
             event: 内部事件对象；本任务仅按序处理，不产生副作用。
         """
         job = _Job(event=event)
-        self._queue.put(job)
-        job.done.wait()
+        if not self._enqueue(job):
+            return
+        self._wait(job)
 
     def snapshot(self):
         """读取与内部状态隔离的状态快照。
 
         Returns:
-            StateView: 当前状态副本。
+            StateView: 当前状态副本；关闭或超时时返回最近快照。
         """
         job = _Job()
-        self._queue.put(job)
-        job.done.wait()
+        if not self._enqueue(job):
+            return self._last_state
+        if not self._wait(job):
+            return self._last_state
         return job.result
 
     def dispatch(self, command):
@@ -130,7 +176,7 @@ class Dispatcher:
         return reply_to_dict(self.submit(command))
 
     def poll(self, after_version):
-        """桥接入口：读取指定状态版本之后的状态。
+        """桥接入口：直接读取最近发布的状态快照，不排队等待。
 
         Args:
             after_version: 前端已见的最新 state_version。
@@ -140,7 +186,7 @@ class Dispatcher:
         """
         if type(after_version) is not int:
             after_version = 0
-        state = self.snapshot()
+        state = self._last_state
         return {
             'state_version': state.state_version,
             'state': (state_to_dict(state)
@@ -148,12 +194,27 @@ class Dispatcher:
         }
 
     def close(self):
-        """停止消费者线程；重复调用无副作用。"""
-        if self._closed:
-            return
-        self._closed = True
-        self._queue.put(_STOP)
-        self._thread.join(timeout=5)
+        """停止消费者线程，清空队列并置位未完成任务；重复调用无副作用。"""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            pending = []
+            while True:
+                try:
+                    pending.append(self._queue.get_nowait())
+                except queue.Empty:
+                    break
+            self._queue.put(_STOP)
+        for job in pending:
+            if job is _STOP:
+                continue
+            if job.command is not None:
+                job.result = self._closed_reply(job.command.request_id)
+            elif job.event is None:
+                job.result = self._last_state
+            job.done.set()
+        self._thread.join(timeout=_WAIT_SECONDS)
 
     def _reject(self, request_id, code):
         return Reply(request_id, STATUS_ERROR, code, self.snapshot())
