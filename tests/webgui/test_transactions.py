@@ -193,9 +193,8 @@ def test_save_as_cancel_keeps_identity_and_draft_and_unlocks(h):
 
 def test_save_as_failure_keeps_identity_and_draft_and_unlocks(
         h, monkeypatch, tmp_path):
-    import modules.webgui.transactions as transactions_module
-
-    real = transactions_module.save_document
+    persistence = h.session.persistence
+    real = persistence.saver
     failing = {'enabled': True}
 
     def saver(document, destination, *, expected_fingerprint):
@@ -204,7 +203,7 @@ def test_save_as_failure_keeps_identity_and_draft_and_unlocks(
         return real(
             document, destination, expected_fingerprint=expected_fingerprint)
 
-    monkeypatch.setattr(transactions_module, 'save_document', saver)
+    monkeypatch.setattr(persistence, 'saver', saver)
     h.action('set_preferences', auto_save=False)
     h.edit('log.max_log_files', '16')
     old = h.state.document
@@ -272,9 +271,8 @@ def test_save_as_overwrite_confirmation_then_target_change_blocked(
 
 def test_save_as_absent_target_appearing_is_blocked(
         h, monkeypatch, tmp_path):
-    import modules.webgui.transactions as transactions_module
-
-    real = transactions_module.save_document
+    persistence = h.session.persistence
+    real = persistence.saver
     target = tmp_path / 'later.yaml'
 
     def racing(document, destination, *, expected_fingerprint):
@@ -282,7 +280,7 @@ def test_save_as_absent_target_appearing_is_blocked(
         return real(
             document, destination, expected_fingerprint=expected_fingerprint)
 
-    monkeypatch.setattr(transactions_module, 'save_document', racing)
+    monkeypatch.setattr(persistence, 'saver', racing)
     h.action('set_preferences', auto_save=False)
     h.edit('log.max_log_files', '16')
     old = h.state.document
@@ -300,6 +298,29 @@ def test_save_as_absent_target_appearing_is_blocked(
     assert h.path.read_bytes() == original
     assert h.writes == 0
     assert 'save_as_conflict' in _notice_codes(h.state)
+
+
+def test_save_as_uses_persistence_saver(h, monkeypatch, tmp_path):
+    persistence = h.session.persistence
+    real = persistence.saver
+    calls = []
+
+    def saver(document, destination, *, expected_fingerprint):
+        calls.append((str(destination), expected_fingerprint))
+        return real(
+            document, destination, expected_fingerprint=expected_fingerprint)
+
+    monkeypatch.setattr(persistence, 'saver', saver)
+    h.action('set_preferences', auto_save=False)
+    h.edit('log.max_log_files', '16')
+    h.action('save_as')
+    target = tmp_path / 'via.yaml'
+
+    completed = h.pick(target)
+
+    assert completed.code == 'completed'
+    assert calls == [(str(target), None)]
+    assert read_document(target).tree['log']['max_log_files'] == '16'
 
 
 def test_save_as_relative_path_requires_resolution_confirmation(h, tmp_path):
@@ -747,12 +768,10 @@ def test_conflict_menu_blocks_other_file_actions(h):
 
 
 def test_new_write_failure_keeps_old_document(h, monkeypatch, tmp_path):
-    import modules.webgui.transactions as transactions_module
-
     def saver(document, destination, *, expected_fingerprint):
         raise ConfigSaveError('磁盘已满')
 
-    monkeypatch.setattr(transactions_module, 'save_document', saver)
+    monkeypatch.setattr(h.session.persistence, 'saver', saver)
     h.action('set_preferences', auto_save=False)
     h.edit('log.max_log_files', '16')
     h.set_test({'active': False, 'kind': 'capture', 'status': 'success'})
@@ -892,12 +911,10 @@ def test_close_save_success_proceeds_to_test_confirmation(h):
 
 
 def test_close_save_failure_keeps_confirmation(h, monkeypatch):
-    import modules.webgui.transactions as transactions_module
-
     def saver(document, destination, *, expected_fingerprint):
         raise ConfigSaveError('磁盘已满')
 
-    monkeypatch.setattr(transactions_module, 'save_document', saver)
+    monkeypatch.setattr(h.session.persistence, 'saver', saver)
     h.action('set_preferences', auto_save=False)
     h.edit('log.max_log_files', '16')
     original = h.path.read_bytes()

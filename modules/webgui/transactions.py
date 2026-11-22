@@ -12,7 +12,6 @@ from modules.config_document import ConfigSaveError
 from modules.config_document import new_document
 from modules.config_document import normalize_config_path
 from modules.config_document import read_document
-from modules.config_document import save_document
 from modules.webgui.contracts import Reply
 from modules.webgui.contracts import STATUS_ERROR
 from modules.webgui.contracts import STATUS_OK
@@ -485,7 +484,7 @@ class Transactions:
         key = session.document_key
         revision = session.revision
         try:
-            saved = save_document(
+            saved = session.persistence.saver(
                 session.draft_document, path,
                 expected_fingerprint=session.baseline_fingerprint)
         except ConfigConflictError:
@@ -633,7 +632,7 @@ class Transactions:
         kind = active.kind
         document = new_document() if kind == 'new' else session.draft_document
         try:
-            saved = save_document(
+            saved = session.persistence.saver(
                 document, target, expected_fingerprint=expected)
         except ConfigConflictError:
             code = 'new_conflict' if kind == 'new' else 'save_as_conflict'
