@@ -510,6 +510,40 @@ def test_tick_failure_surfaces_notice(h, monkeypatch):
     assert 'timer_failed' not in codes
 
 
+def test_close_waits_for_save_thread(h, monkeypatch):
+    h.action('set_preferences', auto_save=False)
+    h.edit('log.max_log_files', '16')
+    started = threading.Event()
+    release = threading.Event()
+    persistence = h.session.persistence
+    persistence.saver = _blocking_saver(
+        persistence.saver, started, release)
+    assert h.action('save').code == 'saving'
+    assert started.wait(timeout=5), '保存未进入写入阶段'
+
+    entered = threading.Event()
+    original_wait = persistence.wait_for_save
+
+    def tracked(timeout=5.0):
+        entered.set()
+        return original_wait(timeout)
+
+    monkeypatch.setattr(persistence, 'wait_for_save', tracked)
+    closer = threading.Thread(target=h.dispatcher.close, daemon=True)
+    closer.start()
+    try:
+        assert entered.wait(timeout=5), '关闭未等待保存线程'
+        assert closer.is_alive(), '保存未结束时关闭已返回'
+    finally:
+        release.set()
+    closer.join(timeout=5)
+
+    assert not closer.is_alive()
+    assert persistence.is_saving() is False
+    assert list(h.path.parent.glob('*.tmp')) == []
+    assert read_document(h.path).tree['log']['max_log_files'] == '16'
+
+
 def test_manual_save_without_path_returns_needs_path(tmp_path):
     session = Session(
         new_document(), clock=Clock(),

@@ -308,6 +308,7 @@ class Dispatcher:
                 job.result = self._last_state
             job.done.set()
         self._thread.join(timeout=_WAIT_SECONDS)
+        self._session.persistence.wait_for_save()
 
     def _reject(self, request_id, code):
         return Reply(request_id, STATUS_ERROR, code, self.snapshot())
