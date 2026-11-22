@@ -150,6 +150,7 @@ def test_save_as_success_adopts_new_identity_and_unlocks(h, tmp_path):
     assert reply.code == 'completed'
     assert h.transaction is None
     assert target.exists()
+    assert read_document(target).tree['log']['max_log_files'] == '16'
     assert h.path.read_bytes() == original
     assert h.writes == 0
 
@@ -625,6 +626,7 @@ def test_conflict_save_as_requires_different_path(h, tmp_path):
     assert state.document.generation == old.generation + 1
     assert h.session.path == target
     assert target.exists()
+    assert read_document(target).tree['log']['max_log_files'] == '16'
     assert h.writes == 0
 
 
