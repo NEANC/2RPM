@@ -470,6 +470,22 @@ def test_closed_dispatcher_releases_save_mutex(h):
         replacement.close()
 
 
+def test_clean_manual_save_after_external_change_returns_saved(h):
+    h.action('set_preferences', auto_save=False)
+    before = h.state.document
+    h.external_write(_changed_text(h))
+
+    reply = h.action('save')
+
+    assert reply.status == 'ok'
+    assert reply.code == 'saved'
+    state = h.state
+    assert state.document.generation == before.generation + 1
+    assert state.raw['log.max_log_files'] == '16'
+    assert state.save_status == 'saved'
+    assert h.writes == 0
+
+
 def test_manual_save_without_path_returns_needs_path(tmp_path):
     session = Session(
         new_document(), clock=Clock(),

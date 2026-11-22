@@ -276,7 +276,7 @@ class Persistence:
             if _fingerprint(path) == session.baseline_fingerprint:
                 return SAVED
             self.check_external()
-            return CONFLICT
+            return CONFLICT if session.has_disk_block() else SAVED
         if not self._begin():
             return BUSY
         snapshot = SaveSnapshot(
