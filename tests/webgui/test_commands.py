@@ -1,3 +1,4 @@
+import copy
 import json
 import threading
 import types
@@ -7,11 +8,16 @@ from pathlib import Path
 from typing import get_args
 from typing import get_origin
 
+import pytest
+
 from modules.webgui import contracts
+from modules.webgui import fields
 from modules.webgui.fields import item_key
 
 
 CONTRACT_PATH = Path(__file__).parent / 'fixtures' / 'bridge_contract.json'
+
+CHANNELS_PATH = 'push.push_channel_settings.channels'
 
 
 def _document(h):
@@ -32,6 +38,8 @@ def _edit_command(h, seq, raw='1', path=('log', 'max_log_files')):
 
 def test_unknown_command_and_action_are_rejected(h):
     before = h.state
+    draft_before = copy.deepcopy(h.draft_tree)
+    file_before = h.path.read_bytes()
 
     reply = h.dispatch({'type': 'inspect', 'request_id': 'r1'})
     assert reply['status'] == 'error'
@@ -44,11 +52,15 @@ def test_unknown_command_and_action_are_rejected(h):
     assert unknown.status == 'error'
     assert unknown.code == 'unknown_action'
     assert h.state.state_version == before.state_version
+    assert h.draft_tree == draft_before
+    assert h.path.read_bytes() == file_before
     assert h.writes == 0
 
 
 def test_object_and_extra_key_injection_rejected(h):
     before = h.state
+    draft_before = copy.deepcopy(h.draft_tree)
+    file_before = h.path.read_bytes()
 
     extra = _edit_command(h, 1)
     extra['__dict__'] = {}
@@ -72,12 +84,15 @@ def test_object_and_extra_key_injection_rejected(h):
 
     assert h.state.state_version == before.state_version
     assert h.state.revision == 0
+    assert h.draft_tree == draft_before
+    assert h.path.read_bytes() == file_before
     assert h.writes == 0
 
 
 def test_invalid_item_and_hidden_field_rejected(h):
     original = h.path.read_bytes()
-    channels = h.state.rows['push.push_channel_settings.channels']
+    draft_before = copy.deepcopy(h.draft_tree)
+    channels = h.state.rows[CHANNELS_PATH]
     assert channels
 
     invalid = h.edit(
@@ -98,6 +113,7 @@ def test_invalid_item_and_hidden_field_rejected(h):
     assert 'push.templates.on_end.capture_screenshot' not in h.state.raw
     assert 'monitor.launch.cwd' not in h.state.raw
     assert h.state.revision == 0
+    assert h.draft_tree == draft_before
     assert h.writes == 0
     assert h.path.read_bytes() == original
 
@@ -106,7 +122,7 @@ def test_rows_are_session_identities_not_written_to_yaml(h):
     rows = h.state.rows
     assert rows['push.screenshot.targets'] == ()
     assert len(rows['push.screenshot.image_host']) == 1
-    assert len(rows['push.push_channel_settings.channels']) == 5
+    assert len(rows[CHANNELS_PATH]) == 5
 
     text = h.path.read_text(encoding='utf-8')
     for item_ids in rows.values():
@@ -116,20 +132,30 @@ def test_rows_are_session_identities_not_written_to_yaml(h):
     assert h.state.rows == rows
 
 
+def _channel_with_provider(h, provider):
+    channels = h.state.items[CHANNELS_PATH]
+    return next(item_id for item_id, values in channels.items()
+                if values['provider'] == provider)
+
+
 def test_credentials_marked_sensitive_and_not_echoed(h):
     sensitive = h.state.sensitive
     assert 'push.push_channel_settings.channels.token' in sensitive
     assert 'push.push_channel_settings.channels.password' in sensitive
     assert 'push.screenshot.image_host.token' in sensitive
 
-    channel = h.state.rows['push.push_channel_settings.channels'][0]
+    channel = _channel_with_provider(h, 'dingtalk')
     key = item_key(('push', 'push_channel_settings', 'channels'),
                    channel, 'token')
+    file_before = h.path.read_bytes()
     accepted = h.edit(
         'push.push_channel_settings.channels.token', 'plain-secret',
         seq=1, item_id=channel)
     assert accepted.status == 'ok'
     assert h.state.raw[key] == 'plain-secret'
+    assert h.state.items[CHANNELS_PATH][channel]['token'] == 'plain-secret'
+    assert h.path.read_bytes() == file_before
+    assert h.writes == 0
 
     rejected = h.edit(
         'push.push_channel_settings.channels.token', 'plain-secret',
@@ -139,6 +165,44 @@ def test_credentials_marked_sensitive_and_not_echoed(h):
     assert 'plain-secret' not in rejected.code
     assert {field.name for field in dataclass_fields(type(rejected))} == {
         'request_id', 'status', 'code', 'state'}
+
+
+@pytest.mark.parametrize(('provider', 'name', 'allowed'), [
+    ('pushdeer', 'pushkey', True),
+    ('pushdeer', 'key', True),
+    ('pushdeer', 'token', False),
+    ('serverchanturbo', 'sctkey', True),
+    ('serverchanturbo', 'key', True),
+    ('serverchanturbo', 'sckey', False),
+    ('serverchan', 'sckey', True),
+    ('qmsg', 'userid', False),
+    ('dingtalk', 'agentid', False),
+])
+def test_channel_whitelist_follows_onepush_metadata(provider, name, allowed):
+    resolved = fields.resolve(
+        ('push', 'push_channel_settings', 'channels', name), 'item', provider)
+    assert (resolved is not None) is allowed
+
+
+def test_channel_edit_follows_current_provider(h):
+    item_id = h.state.rows[CHANNELS_PATH][0]
+
+    provider_reply = h.edit(
+        f'{CHANNELS_PATH}.provider', 'pushdeer', seq=1, item_id=item_id)
+    assert provider_reply.status == 'ok'
+
+    accepted = h.edit(
+        f'{CHANNELS_PATH}.pushkey', 'PUSHKEY', seq=2, item_id=item_id)
+    assert accepted.status == 'ok'
+    key = item_key(('push', 'push_channel_settings', 'channels'),
+                   item_id, 'pushkey')
+    assert h.state.raw[key] == 'PUSHKEY'
+    assert h.state.items[CHANNELS_PATH][item_id]['pushkey'] == 'PUSHKEY'
+
+    rejected = h.edit(
+        f'{CHANNELS_PATH}.token', 'TOKEN', seq=3, item_id=item_id)
+    assert rejected.status == 'error'
+    assert rejected.code == 'unknown_field'
 
 
 def test_concurrent_submits_preserve_order_and_state(h):

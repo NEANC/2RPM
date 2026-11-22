@@ -1,3 +1,4 @@
+import hashlib
 import io
 import itertools
 from pathlib import Path
@@ -75,6 +76,7 @@ class Harness:
         self.worker = FakeWorker()
         self.cli = FakeCli()
         self._writes = writes
+        self._digest = hashlib.sha256(path.read_bytes()).hexdigest()
         self._request_ids = itertools.count(1)
 
     @property
@@ -82,12 +84,32 @@ class Harness:
         return self.dispatcher.snapshot()
 
     @property
+    def draft_tree(self):
+        return self.session._draft.tree
+
+    @property
     def writes(self):
+        self._sync()
         return len(self._writes)
 
     @property
     def spawned(self):
         return self.cli.spawned
+
+    def _sync(self, atomic_before=None):
+        digest = hashlib.sha256(self.path.read_bytes()).hexdigest()
+        if digest == self._digest:
+            return
+        self._digest = digest
+        if atomic_before is not None and len(self._writes) == atomic_before:
+            self._writes.append('<content>')
+
+    def _call(self, function, *args):
+        self._sync()
+        atomic_before = len(self._writes)
+        result = function(*args)
+        self._sync(atomic_before)
+        return result
 
     def _request_id(self, prefix):
         return f'{prefix}-{next(self._request_ids)}'
@@ -116,7 +138,7 @@ class Harness:
         command = self._command(
             'edit', document, request_id, edit_seq=seq,
             field={'path': list(path), 'item_id': item_id}, raw=raw)
-        return self.dispatcher.submit(command)
+        return self._call(self.dispatcher.submit, command)
 
     def action(self, name, ack=None, payload=None,
                document=None, request_id=None):
@@ -125,26 +147,27 @@ class Harness:
         command = self._command(
             'action', document, request_id, acknowledged_seq=ack,
             name=name, payload=dict(payload or {}))
-        return self.dispatcher.submit(command)
+        return self._call(self.dispatcher.submit, command)
 
     def answer(self, choice, transaction_id='transaction-1',
                document=None, request_id=None):
         command = self._command(
             'confirm', document, request_id, transaction_id=transaction_id,
             revision=self.state.revision, choice=choice)
-        return self.dispatcher.submit(command)
+        return self._call(self.dispatcher.submit, command)
 
     def submit(self, command):
-        return self.dispatcher.submit(command)
+        return self._call(self.dispatcher.submit, command)
 
     def dispatch(self, command):
-        return self.dispatcher.dispatch(command)
+        return self._call(self.dispatcher.dispatch, command)
 
     def advance(self, milliseconds):
         self.clock.advance(milliseconds)
 
     def external_write(self, text):
         self.path.write_text(text, encoding='utf-8')
+        self._digest = hashlib.sha256(self.path.read_bytes()).hexdigest()
 
 
 def _install_write_counter(monkeypatch, path, writes):

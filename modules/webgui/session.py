@@ -55,33 +55,19 @@ class Session:
         self._diagnostics = ()
         self._transaction = None
         self._test = None
-        self._raw = {}
         self._rows = {}
-        self._items = {}
         self._seed()
 
     def _seed(self):
         tree = self._draft.tree
-        for path in fields.SCALAR_FIELDS:
-            self._raw[fields.scalar_key(path)] = fields.present(
-                _lookup(tree, path))
-        for list_path, spec_map in fields.LIST_FIELDS.items():
+        for list_path in fields.LIST_PATHS:
             key = fields.list_key(list_path)
             values = _lookup(tree, list_path)
             entries = values if isinstance(values, list) else []
             ids = []
-            items = {}
-            for entry in entries:
-                item_id = self._new_item_id(ids)
-                ids.append(item_id)
-                mapping = entry if isinstance(entry, dict) else {}
-                items[item_id] = {
-                    name: fields.present(mapping.get(name)) for name in spec_map
-                }
-                for name, value in items[item_id].items():
-                    self._raw[fields.item_key(list_path, item_id, name)] = value
+            for _entry in entries:
+                ids.append(self._new_item_id(ids))
             self._rows[key] = tuple(ids)
-            self._items[key] = items
 
     @staticmethod
     def _new_item_id(ids):
@@ -90,20 +76,48 @@ class Session:
             if candidate not in ids:
                 return candidate
 
+    def _render(self):
+        """从草稿树派生白名单呈现值与列表项值，保持单一来源。
+
+        Returns:
+            tuple[dict, dict]: (呈现值, 列表项呈现值)。
+        """
+        tree = self._draft.tree
+        raw = {}
+        items = {}
+        for path in fields.SCALAR_FIELDS:
+            raw[fields.scalar_key(path)] = fields.present(_lookup(tree, path))
+        for list_path in fields.LIST_PATHS:
+            key = fields.list_key(list_path)
+            ids = self._rows.get(key, ())
+            rendered = {}
+            for index, item_id in enumerate(ids):
+                entry = _lookup(tree, list_path + (index,))
+                mapping = entry if isinstance(entry, dict) else {}
+                specs = fields.item_fields(list_path, mapping.get('provider'))
+                values = {name: fields.present(mapping.get(name))
+                          for name in specs}
+                rendered[item_id] = values
+                for name, value in values.items():
+                    raw[fields.item_key(list_path, item_id, name)] = value
+            items[key] = rendered
+        return raw, items
+
     def state_view(self):
         """生成当前状态的独立副本。
 
         Returns:
             StateView: 与内部可变状态完全隔离的快照。
         """
+        raw, items = self._render()
         return StateView(
             document=self._key,
             revision=self._revision,
             acknowledged_seq=self._edit_seq,
             state_version=self._state_version,
-            raw=copy.deepcopy(self._raw),
-            rows=copy.deepcopy(self._rows),
-            items=copy.deepcopy(self._items),
+            raw=raw,
+            rows=dict(self._rows),
+            items=items,
             sensitive=fields.SENSITIVE_KEYS,
             dirty=self._dirty,
             save_status=self._save_status,
@@ -130,7 +144,24 @@ class Session:
         if command.edit_seq != self._edit_seq + 1:
             return self._error(command.request_id, 'out_of_order')
 
-        resolved = fields.resolve(command.field.path, command.field.item_id)
+        list_path = None
+        index = None
+        entry = None
+        provider = None
+        if command.field.item_id is not None:
+            list_path = fields.list_path_for(command.field.path)
+            if list_path is not None:
+                ids = self._rows.get(fields.list_key(list_path), ())
+                if command.field.item_id not in ids:
+                    return self._error(command.request_id, 'unknown_item')
+                index = ids.index(command.field.item_id)
+                entry = _lookup(self._draft.tree, list_path + (index,))
+                if not isinstance(entry, dict):
+                    return self._error(command.request_id, 'unknown_item')
+                provider = entry.get('provider')
+
+        resolved = fields.resolve(
+            command.field.path, command.field.item_id, provider)
         if resolved is None:
             return self._error(command.request_id, 'unknown_field')
         if resolved.kind == 'boolean':
@@ -141,22 +172,10 @@ class Session:
             return self._error(command.request_id, 'unrepresentable')
 
         if resolved.list_path is None:
-            key = fields.scalar_key(resolved.path)
             tree_path = resolved.path
             before = _lookup(self._draft.tree, tree_path)
         else:
-            list_name = fields.list_key(resolved.list_path)
-            ids = self._rows.get(list_name, ())
-            if command.field.item_id not in ids:
-                return self._error(command.request_id, 'unknown_item')
-            index = ids.index(command.field.item_id)
-            entry = _lookup(self._draft.tree, resolved.list_path + (index,))
-            if not isinstance(entry, dict):
-                return self._error(command.request_id, 'unknown_item')
-            key = fields.item_key(
-                resolved.list_path, command.field.item_id,
-                resolved.item_field)
-            tree_path = resolved.list_path + (index, resolved.item_field)
+            tree_path = list_path + (index, resolved.item_field)
             before = entry.get(resolved.item_field)
 
         try:
@@ -167,7 +186,6 @@ class Session:
             return self._error(command.request_id, 'unrepresentable')
 
         self._draft = draft
-        self._raw[key] = command.raw
         self._edit_seq = command.edit_seq
         self._revision += 1
         self._dirty = True
