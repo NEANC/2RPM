@@ -1,0 +1,115 @@
+{
+  "protocol_version": 1,
+  "actions": [
+    "cancel_test",
+    "cancel_transaction",
+    "close",
+    "confirm",
+    "hide_result",
+    "launch_cli",
+    "list_add",
+    "list_delete",
+    "list_move",
+    "list_windows",
+    "monitor_target_kind",
+    "new",
+    "open",
+    "open_external",
+    "open_log_dir",
+    "prepare_test",
+    "preview",
+    "retry_test",
+    "save",
+    "save_as",
+    "select_path",
+    "select_test",
+    "set_preferences",
+    "show_result",
+    "validate"
+  ],
+  "commands": {
+    "edit": {
+      "type": "edit",
+      "request_id": "string",
+      "document": "DocumentKey",
+      "edit_seq": "integer",
+      "field": "FieldRef",
+      "raw": "string|boolean"
+    },
+    "action": {
+      "type": "action",
+      "request_id": "string",
+      "document": "DocumentKey",
+      "acknowledged_seq": "integer",
+      "name": "ActionName",
+      "payload": "object"
+    },
+    "confirm": {
+      "type": "confirm",
+      "request_id": "string",
+      "transaction_id": "string",
+      "document": "DocumentKey",
+      "revision": "integer",
+      "choice": "string"
+    }
+  },
+  "objects": {
+    "DocumentKey": {
+      "document_id": "string",
+      "generation": "integer"
+    },
+    "FieldRef": {
+      "path": "array",
+      "item_id": "string|null"
+    },
+    "EditCommand": {
+      "request_id": "string",
+      "document": "DocumentKey",
+      "edit_seq": "integer",
+      "field": "FieldRef",
+      "raw": "string|boolean"
+    },
+    "ActionCommand": {
+      "request_id": "string",
+      "document": "DocumentKey",
+      "acknowledged_seq": "integer",
+      "name": "ActionName",
+      "payload": "object"
+    },
+    "ConfirmCommand": {
+      "request_id": "string",
+      "transaction_id": "string",
+      "document": "DocumentKey",
+      "revision": "integer",
+      "choice": "string"
+    },
+    "Reply": {
+      "request_id": "string",
+      "status": "string",
+      "code": "string",
+      "state": "StateView"
+    },
+    "StateView": {
+      "document": "DocumentKey",
+      "revision": "integer",
+      "acknowledged_seq": "integer",
+      "state_version": "integer",
+      "raw": "object",
+      "rows": "object",
+      "items": "object",
+      "sensitive": "array",
+      "dirty": "boolean",
+      "save_status": "string",
+      "conflict": "object|null",
+      "diagnostics": "array",
+      "transaction": "object|null",
+      "test": "object|null"
+    }
+  },
+  "reply": {
+    "request_id": "string",
+    "status": "string",
+    "code": "string",
+    "state": "StateView"
+  }
+}

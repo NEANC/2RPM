@@ -1,0 +1,251 @@
+import json
+import types
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import fields as dataclass_fields
+from pathlib import Path
+from typing import get_args
+from typing import get_origin
+
+from modules.webgui import contracts
+from modules.webgui.fields import item_key
+
+
+CONTRACT_PATH = Path(__file__).parent / 'fixtures' / 'bridge_contract.json'
+
+
+def _document(h):
+    key = h.state.document
+    return {'document_id': key.document_id, 'generation': key.generation}
+
+
+def _edit_command(h, seq, raw='1', path=('log', 'max_log_files')):
+    return {
+        'type': 'edit',
+        'request_id': f'raw-{seq}',
+        'document': _document(h),
+        'edit_seq': seq,
+        'field': {'path': list(path), 'item_id': None},
+        'raw': raw,
+    }
+
+
+def test_unknown_command_and_action_are_rejected(h):
+    before = h.state
+
+    reply = h.dispatch({'type': 'inspect', 'request_id': 'r1'})
+    assert reply['status'] == 'error'
+    assert reply['code'] == 'unknown_command'
+    assert set(reply) == {'request_id', 'status', 'code', 'state'}
+    assert reply['request_id'] == 'r1'
+    assert reply['state']['state_version'] == before.state_version
+
+    unknown = h.action('explode')
+    assert unknown.status == 'error'
+    assert unknown.code == 'unknown_action'
+    assert h.state.state_version == before.state_version
+    assert h.writes == 0
+
+
+def test_object_and_extra_key_injection_rejected(h):
+    before = h.state
+
+    extra = _edit_command(h, 1)
+    extra['__dict__'] = {}
+    assert h.submit(extra).code == 'invalid_command'
+    assert h.submit(object()).code == 'invalid_command'
+    assert h.submit([('type', 'edit')]).code == 'invalid_command'
+
+    nested = _edit_command(h, 1)
+    nested['document']['extra'] = True
+    assert h.submit(nested).code == 'invalid_command'
+
+    bad_field = _edit_command(h, 1)
+    bad_field['field']['index'] = 0
+    assert h.submit(bad_field).code == 'invalid_command'
+
+    bool_seq = _edit_command(h, True)
+    assert h.submit(bool_seq).code == 'invalid_command'
+
+    bad_raw = _edit_command(h, 1, raw={'value': 1})
+    assert h.submit(bad_raw).code == 'invalid_command'
+
+    assert h.state.state_version == before.state_version
+    assert h.state.revision == 0
+    assert h.writes == 0
+
+
+def test_invalid_item_and_hidden_field_rejected(h):
+    original = h.path.read_bytes()
+    channels = h.state.rows['push.push_channel_settings.channels']
+    assert channels
+
+    invalid = h.edit(
+        'push.push_channel_settings.channels.token', 'secret',
+        item_id='missing')
+    assert invalid.status == 'error'
+    assert invalid.code == 'unknown_item'
+
+    hidden = h.edit('push.templates.on_end.capture_screenshot', False)
+    assert hidden.code == 'unknown_field'
+    hidden_cwd = h.edit('monitor.launch.cwd', r'C:\tmp')
+    assert hidden_cwd.code == 'unknown_field'
+    unknown = h.edit('push.templates.on_end.nonsense', 'x')
+    assert unknown.code == 'unknown_field'
+    scalar_with_item = h.edit('log.max_log_files', '3', item_id=channels[0])
+    assert scalar_with_item.code == 'unknown_field'
+
+    assert 'push.templates.on_end.capture_screenshot' not in h.state.raw
+    assert 'monitor.launch.cwd' not in h.state.raw
+    assert h.state.revision == 0
+    assert h.writes == 0
+    assert h.path.read_bytes() == original
+
+
+def test_rows_are_session_identities_not_written_to_yaml(h):
+    rows = h.state.rows
+    assert rows['push.screenshot.targets'] == ()
+    assert len(rows['push.screenshot.image_host']) == 1
+    assert len(rows['push.push_channel_settings.channels']) == 5
+
+    text = h.path.read_text(encoding='utf-8')
+    for item_ids in rows.values():
+        for item_id in item_ids:
+            assert item_id not in text
+
+    assert h.state.rows == rows
+
+
+def test_credentials_marked_sensitive_and_not_echoed(h):
+    sensitive = h.state.sensitive
+    assert 'push.push_channel_settings.channels.token' in sensitive
+    assert 'push.push_channel_settings.channels.password' in sensitive
+    assert 'push.screenshot.image_host.token' in sensitive
+
+    channel = h.state.rows['push.push_channel_settings.channels'][0]
+    key = item_key(('push', 'push_channel_settings', 'channels'),
+                   channel, 'token')
+    accepted = h.edit(
+        'push.push_channel_settings.channels.token', 'plain-secret',
+        seq=1, item_id=channel)
+    assert accepted.status == 'ok'
+    assert h.state.raw[key] == 'plain-secret'
+
+    rejected = h.edit(
+        'push.push_channel_settings.channels.token', 'plain-secret',
+        seq=2, item_id='missing')
+    assert rejected.status == 'error'
+    assert rejected.code == 'unknown_item'
+    assert 'plain-secret' not in rejected.code
+    assert {field.name for field in dataclass_fields(type(rejected))} == {
+        'request_id', 'status', 'code', 'state'}
+
+
+def test_concurrent_submits_preserve_order_and_state(h):
+    total = 16
+
+    def submit(seq):
+        return seq, h.edit('log.max_log_files', f'v{seq}', seq=seq)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(submit, range(1, total + 1)))
+
+    request_ids = {reply.request_id for _, reply in results}
+    assert len(request_ids) == total
+    accepted = [seq for seq, reply in results if reply.status == 'ok']
+    assert accepted == list(range(1, len(accepted) + 1))
+    assert accepted
+
+    state = h.state
+    assert state.acknowledged_seq == len(accepted)
+    assert state.revision == len(accepted)
+    assert state.raw['log.max_log_files'] == f'v{len(accepted)}'
+    assert state.dirty is True
+    assert h.writes == 0
+
+
+def _tags(annotation):
+    if annotation is contracts.ActionName:
+        return {'ActionName'}
+    origin = get_origin(annotation)
+    if origin is types.UnionType:
+        merged = set()
+        for argument in get_args(annotation):
+            merged |= _tags(argument)
+        return merged
+    if origin in (tuple, list):
+        return {'array'}
+    if origin is dict:
+        return {'object'}
+    if annotation is str:
+        return {'string'}
+    if annotation is bool:
+        return {'boolean'}
+    if annotation is int:
+        return {'integer'}
+    if annotation is type(None):
+        return {'null'}
+    if isinstance(annotation, type):
+        return {annotation.__name__}
+    raise AssertionError(f'未识别注解: {annotation!r}')
+
+
+def test_bridge_contract_matches_contracts_module():
+    contract = json.loads(CONTRACT_PATH.read_text(encoding='utf-8'))
+    assert contract['protocol_version'] == 1
+    assert sorted(contract['actions']) == sorted(contracts.ACTION_NAMES)
+    assert set(contract['commands']) == {'edit', 'action', 'confirm'}
+
+    classes = {
+        'DocumentKey': contracts.DocumentKey,
+        'FieldRef': contracts.FieldRef,
+        'EditCommand': contracts.EditCommand,
+        'ActionCommand': contracts.ActionCommand,
+        'ConfirmCommand': contracts.ConfirmCommand,
+        'Reply': contracts.Reply,
+        'StateView': contracts.StateView,
+    }
+    assert set(contract['objects']) == set(classes)
+    for name, cls in classes.items():
+        declared = contract['objects'][name]
+        declared_fields = {field.name: field.type
+                           for field in dataclass_fields(cls)}
+        assert set(declared) == set(declared_fields)
+        for field_name, annotation in declared_fields.items():
+            assert (_tags(annotation)
+                    == set(declared[field_name].split('|'))), (name, field_name)
+
+    wire_types = {
+        'edit': contracts.EditCommand,
+        'action': contracts.ActionCommand,
+        'confirm': contracts.ConfirmCommand,
+    }
+    for command_type, cls in wire_types.items():
+        wire = contract['commands'][command_type]
+        assert set(wire) == {field.name for field in dataclass_fields(cls)} | {
+            'type'}
+        assert wire['type'] == command_type
+        for field in dataclass_fields(cls):
+            assert wire[field.name] == contract['objects'][cls.__name__][
+                field.name]
+
+    assert set(contract['reply']) == {'request_id', 'status', 'code', 'state'}
+
+
+def test_dispatch_reply_shape_matches_contract(h):
+    contract = json.loads(CONTRACT_PATH.read_text(encoding='utf-8'))
+    command = {
+        'type': 'action',
+        'request_id': 'shape-1',
+        'document': _document(h),
+        'acknowledged_seq': 0,
+        'name': 'validate',
+        'payload': {},
+    }
+    reply = h.dispatch(command)
+
+    assert set(reply) == set(contract['reply'])
+    assert set(reply['state']) == set(contract['objects']['StateView'])
+    assert isinstance(reply['state']['raw'], dict)
+    assert isinstance(reply['state']['rows'], dict)
+    assert isinstance(reply['state']['items'], dict)
+    assert isinstance(reply['state']['sensitive'], list)
