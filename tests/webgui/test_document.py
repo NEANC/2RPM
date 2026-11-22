@@ -1801,3 +1801,104 @@ def test_runtime_finished_value_keeps_deeper_following_comments(
     assert document.tree == original
     assert path.read_text(encoding='utf-8') == source
     assert not list(tmp_path.glob('*.tmp'))
+
+
+@pytest.mark.parametrize('merged', [
+    '    <<: [{max_wait: "5s"} # 保留说明\n    ]\n'
+    '    unknown: remove # 删除说明\n',
+    '    <<: [{max_wait: "5s"}\n      # 保留说明\n    ]\n'
+    '    unknown: remove # 删除说明\n',
+    '    <<: [{unknown: remove, max_wait: "5s"}\n      # 保留说明\n    ]\n',
+], ids=['item-eol', 'sequence-tail', 'inherited-tail'])
+def test_delete_merge_flow_source_sequence_keeps_surviving_comments(tmp_path, merged):
+    path = tmp_path / 'flow_source_sequence.yaml'
+    source = 'monitor:\n  target: ok.exe\n  common:\n' + merged
+    path.write_text(source, encoding='utf-8')
+    document = read_document(path)
+    original = copy.deepcopy(document.tree)
+    before = document.tree['monitor']['common']['unknown']
+    patched = patch_document(document, (
+        Change(('monitor', 'common', 'unknown'), before, None, 'delete'),
+    ))
+    destination = tmp_path / 'saved.yaml'
+    saved = save_document(patched, destination, expected_fingerprint=None)
+    reloaded = read_document(destination).tree
+
+    for tree in (patched.tree, saved.tree, reloaded):
+        common = tree['monitor']['common']
+        assert 'unknown' not in common
+        assert common['max_wait'] == '5s'
+        assert type(common['max_wait']) is type(document.tree['monitor']['common']['max_wait'])
+    text = destination.read_text(encoding='utf-8')
+    assert text.count('# 保留说明') == 1
+    assert '# 删除说明' not in text
+    assert 'remove' not in text
+    assert 'max_wait: "5s"' in text
+    assert document.tree == original
+    assert path.read_text(encoding='utf-8') == source
+    assert saved.fingerprint == hashlib.sha256(destination.read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize('style', ['|', '>'], ids=['literal', 'folded'])
+@pytest.mark.parametrize('replacement', [5, True, None], ids=['int', 'bool', 'null'])
+def test_block_scalar_edited_then_deleted_keeps_following_comment(
+        tmp_path, style, replacement):
+    path = tmp_path / 'edited_block_scalar.yaml'
+    source = (
+        'monitor:\n  target: ok.exe\n  common:\n'
+        f'    unknown: {style} # 删除说明\n      remove\n'
+        '    # 保留说明\n    check_interval: "1s"\n')
+    path.write_text(source, encoding='utf-8')
+    document = read_document(path)
+    original = copy.deepcopy(document.tree)
+    before = document.tree['monitor']['common']['unknown']
+    patched = patch_document(document, (
+        Change(('monitor', 'common', 'unknown'), before, replacement, 'set'),
+        Change(('monitor', 'common', 'unknown'), replacement, None, 'delete'),
+    ))
+    destination = tmp_path / 'saved.yaml'
+    saved = save_document(patched, destination, expected_fingerprint=None)
+    reloaded = read_document(destination).tree
+
+    for tree in (patched.tree, saved.tree, reloaded):
+        common = tree['monitor']['common']
+        assert 'unknown' not in common
+        assert common['check_interval'] == '1s'
+        assert type(common['check_interval']) is type(
+            document.tree['monitor']['common']['check_interval'])
+    text = destination.read_text(encoding='utf-8')
+    assert text.count('# 保留说明') == 1
+    assert '# 删除说明' not in text
+    assert 'remove' not in text
+    assert 'check_interval: "1s"' in text
+    assert document.tree == original
+    assert path.read_text(encoding='utf-8') == source
+
+
+def test_edited_block_scalar_from_saved_document_then_delete_keeps_comment(tmp_path):
+    path = tmp_path / 'saved_block_scalar.yaml'
+    source = (
+        'monitor:\n  target: ok.exe\n  common:\n'
+        '    unknown: | # 删除说明\n      remove\n'
+        '    # 保留说明\n    check_interval: "1s"\n')
+    path.write_text(source, encoding='utf-8')
+    destination = tmp_path / 'saved.yaml'
+    saved = save_document(read_document(path), destination, expected_fingerprint=None)
+    edited = patch_document(saved, (
+        Change(('monitor', 'common', 'unknown'),
+               saved.tree['monitor']['common']['unknown'], 7, 'set'),
+    ))
+    removed = patch_document(edited, (
+        Change(('monitor', 'common', 'unknown'), 7, None, 'delete'),
+    ))
+    result = save_document(removed, destination, expected_fingerprint=saved.fingerprint)
+    reloaded = read_document(destination).tree
+
+    for tree in (removed.tree, result.tree, reloaded):
+        assert 'unknown' not in tree['monitor']['common']
+        assert tree['monitor']['common']['check_interval'] == '1s'
+    text = destination.read_text(encoding='utf-8')
+    assert text.count('# 保留说明') == 1
+    assert '# 删除说明' not in text
+    assert 'remove' not in text
+    assert result.fingerprint == hashlib.sha256(destination.read_bytes()).hexdigest()

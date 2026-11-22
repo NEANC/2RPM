@@ -4,6 +4,7 @@ import os
 import stat
 import tempfile
 from dataclasses import dataclass
+from dataclasses import field
 from pathlib import Path
 
 from ruamel.yaml import YAML
@@ -33,6 +34,10 @@ class ConfigDocument:
     tree: dict
     path: Path | None
     fingerprint: str | None
+    # 不可变基线：读取/保存成功时的源文本，编辑与输出副作用不得原地改写
+    _source: str | None = field(default=None, repr=False, compare=False)
+    # 明确编辑记录：记录 set/delete 意图，删除归属另由基线源布局解析
+    _edits: tuple = field(default=(), repr=False, compare=False)
 
 
 def normalize_config_path(path: Path, *, program_dir: Path) -> Path:
@@ -56,17 +61,44 @@ def _check_path(path):
             raise OSError('配置路径不允许重解析点')
 
 
+def _parse_text(text: str) -> dict:
+    """从源文本解析出配置树。
+
+    Args:
+        text: 配置源文本。
+
+    Returns:
+        解析得到的根映射。
+    """
+    yaml = YAML()
+    yaml.preserve_quotes = True
+    tree = yaml.load(normalize_config_scalars(text))
+    if not isinstance(tree, dict):
+        raise ValueError('配置根节点必须是映射')
+    return tree
+
+
+def _normalize_newlines(text: str) -> str:
+    """把源文本的行尾统一为 LF，便于基线与再输出保持一致。
+
+    Args:
+        text: 源文本。
+
+    Returns:
+        str: 行尾为 LF 的文本。
+    """
+    return text.replace('\r\n', '\n')
+
+
 def read_document(path: Path) -> ConfigDocument:
     try:
         path = Path(os.path.abspath(path))
         _check_path(path)
         content = path.read_bytes()
-        yaml = YAML()
-        yaml.preserve_quotes = True
-        tree = yaml.load(normalize_config_scalars(content.decode('utf-8-sig')))
-        if not isinstance(tree, dict):
-            raise ValueError('配置根节点必须是映射')
-        return ConfigDocument(tree, path, hashlib.sha256(content).hexdigest())
+        text = _normalize_newlines(content.decode('utf-8-sig'))
+        tree = _parse_text(text)
+        return ConfigDocument(
+            tree, path, hashlib.sha256(content).hexdigest(), _source=text)
     except Exception:
         raise ConfigReadError('无法读取配置文档') from None
 
@@ -160,19 +192,20 @@ def _patch_value(previous, replacement, used_names, memo=None):
     return _copy_branch(replacement, used_names, memo)
 
 
-def _field_comment(parent, key, deleted_key):
+def _field_comment(parent, key, deleted_key, original=None):
     comment = parent.ca.items.get(key)
     fields = list(parent.lc.data or {})
     if key in fields:
         position = fields.index(key)
         if position and fields[position - 1] == deleted_key:
-            return comment, _tail_comments(parent, deleted_key), parent.lc.data[key]
+            return (comment, _tail_comments(parent, deleted_key, original),
+                    parent.lc.data[key])
         return comment, [], parent.lc.data[key]
     if comment is not None:
         return comment, [], None
     for source in getattr(parent, merge_attrib, ()):
         if key in source:
-            return _field_comment(source, key, deleted_key)
+            return _field_comment(source, key, deleted_key, original)
     return None, [], None
 
 
@@ -197,7 +230,23 @@ def _following_comment(token, *, column=None, line=None):
     return comment
 
 
-def _tail_comments(parent, key):
+def _block_layout(value):
+    """判断值在源布局中是否按块式结构占多行。
+
+    Args:
+        value: 原始值或当前值。
+
+    Returns:
+        bool: 块标量或非 flow 容器返回 True。
+    """
+    if getattr(value, 'style', None) in ('|', '>'):
+        return True
+    if isinstance(value, (dict, list)):
+        return not hasattr(value, 'fa') or not value.fa.flow_style()
+    return False
+
+
+def _tail_comments(parent, key, original=None):
     if key not in parent:
         return []
     position = (parent.lc.data or {}).get(key)
@@ -206,9 +255,8 @@ def _tail_comments(parent, key):
     field_token = item_comment[2] if item_comment is not None else None
     tokens = [field_token]
     value = parent[key]
-    block_value = (getattr(value, 'style', None) in ('|', '>')
-                   or (isinstance(value, (dict, list))
-                       and (not hasattr(value, 'fa') or not value.fa.flow_style())))
+    # 说明归属由源布局决定：改型后的当前值不能代表最初的行内/块式结构
+    block_value = _block_layout(value if original is None else original)
     while isinstance(value, (dict, list)) and value:
         if hasattr(value, 'ca'):
             tokens.extend(value.ca.end)
@@ -284,20 +332,53 @@ def _merge_comments(merged, tree, deleted_key):
                     for token in tokens:
                         if token is not None:
                             comments.setdefault(id(token), token)
+            for token in node.ca.end:
+                if token is not None:
+                    comments.setdefault(id(token), token)
             pending.extend(reversed(node))
     return copy.deepcopy(list(comments.values()))
 
 
-def _delete_key(parent, key, tree):
+def _merge_sequence_comments(merged):
+    """收集 flow 来源序列容器上会被输出跳过的尾说明。
+
+    块式序列与存活来源项自身的说明会由输出正常写出，只有 flow 序列容器的
+    尾说明需要显式取出并重新安置。
+
+    Args:
+        merged: 映射上的 MergeValue。
+
+    Returns:
+        list: 需要重新安置的说明 token 副本。
+    """
+    sequence = getattr(merged, 'sequence', None)
+    if sequence is None:
+        return []
+    comment = getattr(sequence, 'ca', None)
+    if comment is None:
+        return []
+    format_info = getattr(sequence, 'fa', None)
+    if format_info is None or not format_info.flow_style():
+        return []
+    tokens = [token for token in comment.end
+              if token is not None and hasattr(token, 'value')]
+    if not tokens:
+        return []
+    comment.end.clear()
+    return copy.deepcopy(tokens)
+
+
+def _delete_key(parent, key, tree, original=None):
     if not isinstance(parent, CommentedMap):
         del parent[key]
         return
     merged = getattr(parent, merge_attrib, ())
-    comments = _tail_comments(parent, key) if key in (parent.lc.data or {}) else []
+    comments = (_tail_comments(parent, key, original)
+                if key in (parent.lc.data or {}) else [])
     if any(key in source for source in merged):
         positions = {}
         for field, value in list(parent.items()):
-            comment, previous, position = _field_comment(parent, field, key)
+            comment, previous, position = _field_comment(parent, field, key, original)
             if comment is not None:
                 parent.ca.items[field] = copy.deepcopy(comment)
             if position is not None:
@@ -315,7 +396,9 @@ def _delete_key(parent, key, tree):
         parent.lc.data.pop(key, None)
     if not parent:
         parent.fa.set_flow_style()
+    sequence_comments = _merge_sequence_comments(merged)
     comments.extend(_merge_comments(merged, tree, key))
+    comments.extend(sequence_comments)
     if not comments:
         return
     if parent is tree:
@@ -349,29 +432,63 @@ def _delete_key(parent, key, tree):
                 return
 
 
+def _lookup(node, key):
+    """按路径段取值，缺失时返回 None。
+
+    Args:
+        node: 当前节点。
+        key: 路径段（映射键或序列下标）。
+
+    Returns:
+        object | None: 找到的值，缺失时为 None。
+    """
+    if isinstance(node, dict):
+        return node.get(key)
+    if isinstance(node, list) and isinstance(key, int) and -len(node) <= key < len(node):
+        return node[key]
+    return None
+
+
+def _apply_change(tree, change, baseline, names):
+    """在草稿树上应用一条明确编辑，删除归属由基线源布局解析。
+
+    Args:
+        tree: 草稿树（会被原地修改）。
+        change: 编辑意图。
+        baseline: 只读基线树，用于查询被删字段的原始布局。
+        names: 已占用的锚点名称集合。
+    """
+    if not change.path or change.operation not in ('set', 'delete'):
+        raise ValueError('配置补丁无效')
+    parent = tree
+    base = baseline
+    for key in change.path[:-1]:
+        if isinstance(parent, dict) and key not in parent:
+            parent[key] = CommentedMap()
+        child = parent[key]
+        if _shared(tree, child):
+            child = _copy_branch(child, names)
+            parent[key] = child
+        parent = child
+        base = _lookup(base, key)
+    key = change.path[-1]
+    if change.operation == 'delete':
+        _delete_key(parent, key, tree, _lookup(base, key))
+    else:
+        previous = parent.get(key) if isinstance(parent, dict) else parent[key]
+        parent[key] = _patch_value(previous, change.after, names)
+
+
 def patch_document(document, changes: tuple[Change, ...]) -> ConfigDocument:
     try:
         tree = copy.deepcopy(document.tree)
+        baseline = _parse_text(document._source) if document._source is not None else None
         names = _anchor_names(tree)
         for change in changes:
-            if not change.path or change.operation not in ('set', 'delete'):
-                raise ValueError('配置补丁无效')
-            parent = tree
-            for key in change.path[:-1]:
-                if isinstance(parent, dict) and key not in parent:
-                    parent[key] = CommentedMap()
-                child = parent[key]
-                if _shared(tree, child):
-                    child = _copy_branch(child, names)
-                    parent[key] = child
-                parent = child
-            key = change.path[-1]
-            if change.operation == 'delete':
-                _delete_key(parent, key, tree)
-            else:
-                previous = parent.get(key) if isinstance(parent, dict) else parent[key]
-                parent[key] = _patch_value(previous, change.after, names)
-        return ConfigDocument(tree, document.path, document.fingerprint)
+            _apply_change(tree, change, baseline, names)
+        return ConfigDocument(
+            tree, document.path, document.fingerprint,
+            _source=document._source, _edits=document._edits + tuple(changes))
     except Exception:
         raise ConfigSaveError('无法更新配置文档') from None
 
@@ -412,7 +529,9 @@ def save_document(document, destination: Path, *,
             finally:
                 if not raw_stream.closed:
                     raw_stream.close()
-        fingerprint = hashlib.sha256(Path(temporary).read_bytes()).hexdigest()
+        content = Path(temporary).read_bytes()
+        text = _normalize_newlines(content.decode('utf-8'))
+        fingerprint = hashlib.sha256(content).hexdigest()
         _check_fingerprint(destination, expected_fingerprint)
         if expected_fingerprint is None:
             try:
@@ -422,7 +541,8 @@ def save_document(document, destination: Path, *,
         else:
             os.replace(temporary, destination)
         temporary = None
-        return ConfigDocument(tree, destination, fingerprint)
+        # 新基线对应实际输出内容：后续编辑从该源布局解析说明归属
+        return ConfigDocument(tree, destination, fingerprint, _source=text)
     except ConfigConflictError:
         raise
     except Exception:
