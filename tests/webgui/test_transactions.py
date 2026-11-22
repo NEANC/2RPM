@@ -512,7 +512,7 @@ def test_reload_stops_original_operation(h):
     assert h.spawned == []
 
 
-def test_open_save_success_does_not_continue(h):
+def test_open_save_success_continues_to_picker(h, tmp_path):
     h.action('set_preferences', auto_save=False)
     h.edit('log.max_log_files', '16')
     old = h.state.document
@@ -522,15 +522,54 @@ def test_open_save_success_does_not_continue(h):
     reply = h.answer('save')
 
     assert reply.status == 'ok'
-    assert reply.code == 'saved'
-    assert h.transaction is None
-    assert h.dialogs.requests == []
+    assert reply.code == 'path_required'
+    assert h.transaction['kind'] == 'open'
+    assert h.transaction['phase'] == 'awaiting_path'
+    assert h.dialogs.requests == ['open']
     state = h.state
     assert state.document == old
     assert state.dirty is False
     assert h.writes == 1
     assert h.path.read_bytes() != original
     assert read_document(h.path).tree['log']['max_log_files'] == '16'
+
+    other = tmp_path / 'other.yaml'
+    other.write_text('monitor: {target: other.exe}\n', encoding='utf-8')
+    completed = h.pick(other)
+
+    assert completed.code == 'completed'
+    assert h.session.path == other
+    assert h.state.raw['monitor.target'] == 'other.exe'
+    assert h.state.dirty is False
+
+
+def test_new_save_success_continues_to_picker(h, tmp_path):
+    h.action('set_preferences', auto_save=False)
+    h.edit('log.max_log_files', '16')
+    old = h.state.document
+    original = h.path.read_bytes()
+
+    h.action('new')
+    reply = h.answer('save')
+
+    assert reply.status == 'ok'
+    assert reply.code == 'path_required'
+    assert h.transaction['kind'] == 'new'
+    assert h.transaction['phase'] == 'awaiting_path'
+    assert h.dialogs.requests == ['new']
+    assert h.state.document == old
+    assert h.state.dirty is False
+    assert h.writes == 1
+    assert h.path.read_bytes() != original
+
+    target = tmp_path / 'fresh.yaml'
+    completed = h.pick(target)
+
+    assert completed.code == 'completed'
+    assert h.state.document.document_id != old.document_id
+    assert h.session.path == target
+    assert read_document(target).tree['monitor']['target'] == 'notepad.exe'
+    assert h.state.raw['log.max_log_files'] == '15'
 
 
 def test_conflict_save_as_requires_different_path(h, tmp_path):

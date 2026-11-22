@@ -27,7 +27,6 @@ BLOCKED = 'blocked'
 RELOADED = 'reloaded'
 FAILED = 'failed'
 
-SAVED = 'saved'
 DEFERRED = 'deferred'
 CONFIRMATION_REQUIRED = 'confirmation_required'
 PATH_REQUIRED = 'path_required'
@@ -445,18 +444,22 @@ class Transactions:
         return self._error(request_id, 'unexpected_choice')
 
     def _save_before(self, request_id):
-        """在确认后同步保存当前草稿，保存成功不自动继续原动作。
+        """保存成功后继续打开或新建的路径选择。
 
         Args:
             request_id: 请求标识。
 
         Returns:
-            Reply: 保存结果或拒绝；失败时保留事务与原草稿。
+            Reply: 保存后的路径选择请求或失败结果；失败时保留原草稿。
         """
-        error = self._save_current(request_id)
-        if error is not None:
-            return error
-        return self._finish(SAVED, request_id)
+        reply = self._save_current(request_id)
+        if reply is not None:
+            return reply
+        session = self._session
+        active = self._active
+        active.document = session.document_key
+        active.revision = session.revision
+        return self._start_path(request_id, active.kind)
 
     def _save_current(self, request_id):
         """同步保存当前草稿，成功时返回 None。
@@ -702,7 +705,7 @@ class Transactions:
                 self.on_conflict()
         return self._reply(
             request_id, result,
-            ok=result in (COMPLETED, CANCELLED, RELOADED, SAVED, DEFERRED))
+            ok=result in (COMPLETED, CANCELLED, RELOADED, DEFERRED))
 
     def _current_fingerprint(self):
         path = self._session.path
