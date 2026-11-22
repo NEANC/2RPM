@@ -206,12 +206,31 @@ def _tail_comments(parent, key):
     tokens = [item_comment[2]] if item_comment is not None else []
     value = parent[key]
     while isinstance(value, (dict, list)) and value:
-        field = next(reversed(value)) if isinstance(value, dict) else len(value) - 1
+        if hasattr(value, 'ca'):
+            tokens.extend(value.ca.end)
+        if isinstance(value, CommentedMap):
+            positions = [(tuple(position[:2]), value, field)
+                         for field, position in (value.lc.data or {}).items()
+                         if field in value]
+            positions.extend(((source.lc.line, source.lc.col), source, None)
+                             for source in getattr(value, merge_attrib, ())
+                             if (source.lc.line, source.lc.col)
+                             > (value.lc.line, value.lc.col))
+            if positions:
+                _, owner, field = max(positions, key=lambda item: item[0])
+                if owner is not value:
+                    value = owner
+                    continue
+            elif getattr(value, merge_attrib, ()):
+                break
+            else:
+                field = next(reversed(value))
+        else:
+            field = next(reversed(value)) if isinstance(value, dict) else len(value) - 1
         if hasattr(value, 'ca'):
             item_comment = value.ca.items.get(field)
             if item_comment is not None:
                 tokens.append(item_comment[2 if isinstance(value, dict) else 0])
-            tokens.extend(value.ca.end)
         value = value[field]
     comments = []
     for token in tokens:

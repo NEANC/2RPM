@@ -1538,3 +1538,119 @@ def test_saved_return_tree_keeps_comments_across_repeated_edits(
         assert path.read_text(encoding='utf-8') == source
         assert not list(tmp_path.glob('*.tmp'))
         assert not any(isinstance(item.message, ReusedAnchorWarning) for item in caught)
+
+
+@pytest.mark.parametrize('value, layout, confirmed_candidate', [
+    ('\n  <<: {inherited: hidden}\n  child: remove # 删除块内说明\n'
+     '  # 删除块尾说明\n', 'plain', False),
+    ('\n  <<: {inherited: hidden}\n  child: remove # 删除块内说明\n'
+     '  # 删除块尾说明\n', 'merge', True),
+    ('\n  - <<: {inherited: hidden}\n    child: remove # 删除块内说明\n'
+     '    # 删除块尾说明\n', 'plain', True),
+    ('\n  - <<: {inherited: hidden}\n    child: remove # 删除块内说明\n'
+     '    # 删除块尾说明\n', 'public', False),
+    ('\n  <<: {inherited: hidden}\n  child: remove # 删除块内说明\n'
+     '  # 删除块尾说明\n', 'public-override', False),
+    ('\n  <<:\n    <<: {inherited: hidden}\n'
+     '    child: remove # 删除块内说明\n', 'merge', False),
+    ('\n  child: remove # 删除块内说明\n'
+     '  <<:\n    inherited: hidden # 删除块尾说明\n', 'plain', False),
+], ids=['mapping-delete', 'mapping-merge-candidate', 'sequence-candidate',
+        'sequence-public', 'mapping-public-override', 'merge-only', 'merge-last'])
+def test_delete_merged_block_keeps_physical_tail_comments(
+        tmp_path, value, layout, confirmed_candidate):
+    path = tmp_path / 'merged_block_tail.yaml'
+    fields = 'unknown:' + value + '# max_wait 的等待时限说明\nmax_wait: "5s"\n'
+    public = layout.startswith('public')
+    override = layout == 'public-override'
+    if public:
+        source = 'shared: &base\n' + ''.join(
+            '  ' + line for line in fields.splitlines(keepends=True))
+        source += 'other: *base\nmonitor:\n  target: ok.exe\n  common:\n    <<: *base\n'
+        if override:
+            source += '    max_wait: "7s" # 本地时限说明\n'
+    else:
+        source = 'monitor:\n  target: ok.exe\n  common:\n'
+        if layout == 'merge':
+            source += '    <<:\n'
+        source += ''.join(('      ' if layout == 'merge' else '    ') + line
+                          for line in fields.splitlines(keepends=True))
+    path.write_text(source, encoding='utf-8')
+    document = read_document(path)
+    original = copy.deepcopy(document.tree)
+    before = document.tree['monitor']['common']['unknown']
+    changes = (Change(('monitor', 'common', 'unknown'), before, None, 'delete'),)
+    if confirmed_candidate:
+        candidate = analyze_config(
+            document.tree, config_dir=tmp_path, defaults=get_default_config())
+        assert any(change.path == ('monitor', 'common', 'unknown')
+                   and change.operation == 'delete' for change in candidate.changes)
+        assert not any(change.path == ('monitor', 'common', 'max_wait')
+                       for change in candidate.changes)
+        changes = candidate.changes
+    patched = patch_document(document, changes)
+    draft = copy.deepcopy(patched.tree)
+    destination = tmp_path / 'saved.yaml'
+    saved = save_document(patched, destination, expected_fingerprint=None)
+    reloaded = read_document(destination)
+
+    for tree in (patched.tree, saved.tree, reloaded.tree):
+        common = tree['monitor']['common']
+        assert 'unknown' not in common
+        assert 'inherited' not in common
+        assert common['max_wait'] == ('7s' if override else '5s')
+        assert type(common['max_wait']) is type(document.tree['monitor']['common']['max_wait'])
+        if public:
+            assert tree['shared']['unknown'] == before
+            assert tree['shared']['max_wait'] == '5s'
+            assert tree['other'] is tree['shared']
+    text = destination.read_text(encoding='utf-8')
+    assert text.count('# max_wait 的等待时限说明') == (2 if public and not override else 1)
+    for marker in ('# 删除块内说明', '# 删除块尾说明'):
+        assert text.count(marker) == int(public and marker in source)
+    assert 'max_wait: "7s"' in text if override else 'max_wait: "5s"' in text
+    if override:
+        assert text.count('# 本地时限说明') == 1
+    assert document.tree == original
+    assert patched.tree == draft
+    assert path.read_text(encoding='utf-8') == source
+    assert saved.fingerprint == reloaded.fingerprint
+    again = save_document(saved, destination, expected_fingerprint=saved.fingerprint)
+    assert read_document(destination).tree == again.tree
+    assert destination.read_text(encoding='utf-8') == text
+    assert not list(tmp_path.glob('*.tmp'))
+
+
+@pytest.mark.parametrize('value, merged', [
+    ('\n  <<: {inherited: hidden}\n  child: remove # 删除块内说明\n', False),
+    ('\n  - <<: {inherited: hidden}\n    child: remove # 删除块内说明\n', True),
+    ('\n  <<:\n    <<: {inherited: hidden}\n'
+     '    child: remove # 删除块内说明\n', False),
+], ids=['mapping', 'sequence-outer-merge', 'merge-only'])
+def test_runtime_merged_block_keeps_physical_tail_comments(tmp_path, value, merged):
+    path = tmp_path / 'runtime_merged_tail.yaml'
+    fields = '_runtime:' + value + '# monitor 的设置说明\nmonitor:\n  target: "ok.exe"\n'
+    source = fields
+    if merged:
+        source = '<<:\n' + ''.join(
+            '  ' + line for line in fields.splitlines(keepends=True))
+    path.write_text(source, encoding='utf-8')
+    document = read_document(path)
+    original = copy.deepcopy(document.tree)
+    destination = tmp_path / 'saved.yaml'
+    saved = save_document(document, destination, expected_fingerprint=None)
+    reloaded = read_document(destination)
+
+    for tree in (saved.tree, reloaded.tree):
+        assert '_runtime' not in tree
+        assert tree['monitor']['target'] == 'ok.exe'
+        assert type(tree['monitor']['target']) is type(document.tree['monitor']['target'])
+    text = destination.read_text(encoding='utf-8')
+    assert text.count('# monitor 的设置说明') == 1
+    for removed in ('_runtime', 'inherited', 'hidden', 'remove', '# 删除块内说明'):
+        assert removed not in text
+    assert 'target: "ok.exe"' in text
+    assert document.tree == original
+    assert path.read_text(encoding='utf-8') == source
+    assert saved.fingerprint == reloaded.fingerprint
+    assert not list(tmp_path.glob('*.tmp'))
