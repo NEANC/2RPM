@@ -1,4 +1,5 @@
 import json
+import threading
 import types
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import fields as dataclass_fields
@@ -163,6 +164,41 @@ def test_concurrent_submits_preserve_order_and_state(h):
     assert h.writes == 0
 
 
+def test_dispatcher_keeps_running_after_session_failure(h, monkeypatch):
+    command = _edit_command(h, 1)
+    original_edit = h.session.apply_edit
+    original_view = h.session.state_view
+
+    def explode_edit(_command):
+        raise RuntimeError('编辑失败')
+
+    def explode_view():
+        raise RuntimeError('快照失败')
+
+    monkeypatch.setattr(h.session, 'apply_edit', explode_edit)
+    monkeypatch.setattr(h.session, 'state_view', explode_view)
+
+    results = []
+    worker = threading.Thread(
+        target=lambda: results.append(h.dispatcher.submit(command)),
+        daemon=True)
+    worker.start()
+    worker.join(timeout=3)
+    assert not worker.is_alive(), '会话异常后调度器不再响应'
+    assert results
+    assert results[0].status == 'error'
+    assert results[0].code == 'internal_error'
+    assert results[0].state.revision == 0
+
+    monkeypatch.setattr(h.session, 'apply_edit', original_edit)
+    monkeypatch.setattr(h.session, 'state_view', original_view)
+    follow_up = dict(_edit_command(h, 1))
+    follow_up['request_id'] = 'after-failure'
+    reply = h.dispatcher.submit(follow_up)
+    assert reply.status == 'ok'
+    assert reply.code == 'applied'
+
+
 def _tags(annotation):
     if annotation is contracts.ActionName:
         return {'ActionName'}
@@ -189,9 +225,16 @@ def _tags(annotation):
     raise AssertionError(f'未识别注解: {annotation!r}')
 
 
+def _leaf_tags(annotation):
+    origin = get_origin(annotation)
+    if origin is dict:
+        return _leaf_tags(get_args(annotation)[1])
+    return _tags(annotation)
+
+
 def test_bridge_contract_matches_contracts_module():
     contract = json.loads(CONTRACT_PATH.read_text(encoding='utf-8'))
-    assert contract['protocol_version'] == 1
+    assert contract['protocol_version'] == contracts.PROTOCOL_VERSION
     assert sorted(contract['actions']) == sorted(contracts.ACTION_NAMES)
     assert set(contract['commands']) == {'edit', 'action', 'confirm'}
 
@@ -229,6 +272,18 @@ def test_bridge_contract_matches_contracts_module():
                 field.name]
 
     assert set(contract['reply']) == {'request_id', 'status', 'code', 'state'}
+    assert contract['poll'] == {
+        'state_version': 'integer', 'state': 'StateView|null'}
+    assert contract['value_types'] == {
+        'StateView.raw': 'string|boolean|null',
+        'StateView.items': 'string|boolean|null',
+    }
+
+    state_fields = {field.name: field.type
+                    for field in dataclass_fields(contracts.StateView)}
+    for name, declared in contract['value_types'].items():
+        field_name = name.partition('.')[2]
+        assert _leaf_tags(state_fields[field_name]) == set(declared.split('|'))
 
 
 def test_dispatch_reply_shape_matches_contract(h):
@@ -249,3 +304,8 @@ def test_dispatch_reply_shape_matches_contract(h):
     assert isinstance(reply['state']['rows'], dict)
     assert isinstance(reply['state']['items'], dict)
     assert isinstance(reply['state']['sensitive'], list)
+
+    polled = h.dispatcher.poll(0)
+    assert set(polled) == set(contract['poll'])
+    assert set(polled['state']) == set(contract['objects']['StateView'])
+    assert h.dispatcher.poll(polled['state_version'])['state'] is None

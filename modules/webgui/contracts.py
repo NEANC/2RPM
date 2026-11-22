@@ -37,6 +37,8 @@ ActionName = Literal[
 
 ACTION_NAMES = frozenset(get_args(ActionName))
 
+PROTOCOL_VERSION = 1
+
 STATUS_OK = 'ok'
 STATUS_ERROR = 'error'
 

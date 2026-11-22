@@ -111,5 +111,13 @@
     "status": "string",
     "code": "string",
     "state": "StateView"
+  },
+  "poll": {
+    "state_version": "integer",
+    "state": "StateView|null"
+  },
+  "value_types": {
+    "StateView.raw": "string|boolean|null",
+    "StateView.items": "string|boolean|null"
   }
 }

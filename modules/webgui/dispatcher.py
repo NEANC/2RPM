@@ -36,6 +36,7 @@ class Dispatcher:
 
     def __init__(self, session):
         self._session = session
+        self._last_state = session.state_view()
         self._queue = queue.Queue()
         self._closed = False
         self._thread = threading.Thread(
@@ -49,11 +50,15 @@ class Dispatcher:
                 return
             try:
                 self._apply(job)
+                if isinstance(job.result, Reply):
+                    self._last_state = job.result.state
+                elif job.result is not None:
+                    self._last_state = job.result
             except Exception:
                 request_id = getattr(job.command, 'request_id', '')
                 job.result = Reply(
                     request_id, STATUS_ERROR, 'internal_error',
-                    self._session.state_view())
+                    self._last_state)
             finally:
                 job.done.set()
 
