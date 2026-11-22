@@ -544,25 +544,78 @@ def test_conflict_allows_field_edit_and_blocks_list_and_launch(h):
     assert h.writes == 0
 
 
-def test_conflict_defer_keeps_conflict(h):
+def test_conflict_defer_keeps_menu_and_allows_resolution(h):
     h.action('set_preferences', auto_save=False)
     h.edit('log.max_log_files', '16')
-    h.external_write(_changed_text(h))
+    changed = _changed_text(h)
+    h.external_write(changed)
     h.advance(1000)
 
     assert h.action('cancel_transaction').code == 'unexpected_choice'
-    assert h.transaction['kind'] == 'conflict'
 
     reply = h.answer('defer')
 
     assert reply.status == 'ok'
     assert reply.code == 'deferred'
-    assert h.transaction is None
+    assert h.transaction['kind'] == 'conflict'
+    assert h.transaction['choice'] is None
     assert h.state.conflict is not None
     assert h.state.save_status == 'conflict'
     assert h.edit('log.max_log_files', '17').status == 'ok'
     assert h.action('save').code == 'conflict'
     assert h.writes == 0
+
+    begun = h.answer('save_as')
+    assert begun.code == 'path_required'
+    assert h.transaction['kind'] == 'save_as'
+    assert h.cancel_picker().code == 'cancelled'
+    assert h.transaction['kind'] == 'conflict'
+    assert h.answer('reload').code == 'reloaded'
+    assert h.state.conflict is None
+    assert h.state.raw['log.max_log_files'] == '16'
+    assert h.path.read_text(encoding='utf-8') == changed
+    assert h.writes == 0
+
+
+def test_conflict_save_as_with_incomplete_input_keeps_menu(h):
+    h.action('set_preferences', auto_save=False)
+    h.edit('log.max_log_files', '16')
+    h.external_write(_changed_text(h))
+    h.advance(1000)
+    h.edit('log.max_log_files', '-')
+
+    reply = h.answer('save_as')
+
+    assert reply.status == 'error'
+    assert reply.code == 'incomplete'
+    assert h.transaction['kind'] == 'conflict'
+    assert h.transaction['options'] == ['reload', 'save_as', 'defer']
+    assert h.dialogs.requests == []
+    assert h.state.raw['log.max_log_files'] == '-'
+    assert h.writes == 0
+
+
+def test_conflict_menu_blocks_other_file_actions(h):
+    h.action('set_preferences', auto_save=False)
+    h.edit('log.max_log_files', '16')
+    changed = _changed_text(h)
+    h.external_write(changed)
+    h.advance(1000)
+    assert h.transaction['kind'] == 'conflict'
+    requested = list(h.dialogs.requests)
+
+    h.edit('log.max_log_files', '-')
+    for name in ('open', 'new', 'save_as', 'close'):
+        rejected = h.action(name)
+        assert rejected.status == 'error'
+        assert rejected.code == 'busy'
+
+    assert h.transaction['kind'] == 'conflict'
+    assert h.dialogs.requests == requested
+    assert h.state.raw['log.max_log_files'] == '-'
+    assert h.path.read_text(encoding='utf-8') == changed
+    assert h.writes == 0
+    assert h.spawned == []
 
 
 def test_new_write_failure_keeps_old_document(h, monkeypatch, tmp_path):
@@ -778,7 +831,7 @@ def test_test_active_blocks_file_switch_but_allows_save(h):
     assert h.transaction is None
 
 
-def test_close_during_conflict_can_discard_and_exit(h):
+def test_close_while_conflict_menu_active_is_rejected(h):
     h.action('set_preferences', auto_save=False)
     h.edit('log.max_log_files', '16')
     changed = _changed_text(h)
@@ -786,15 +839,12 @@ def test_close_during_conflict_can_discard_and_exit(h):
     h.advance(1000)
     assert h.transaction['kind'] == 'conflict'
 
-    begin = h.action('close')
+    reply = h.action('close')
 
-    assert begin.code == 'confirmation_required'
-    assert h.transaction['kind'] == 'close'
-
-    reply = h.answer('discard')
-
-    assert reply.code == 'completed'
-    assert h.session.exit_requested is True
+    assert reply.status == 'error'
+    assert reply.code == 'busy'
+    assert h.transaction['kind'] == 'conflict'
+    assert h.session.exit_requested is False
     assert h.writes == 0
     assert h.path.read_text(encoding='utf-8') == changed
 

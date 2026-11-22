@@ -166,11 +166,7 @@ class Transactions:
         """
         request_id = command.request_id
         if self._active is not None:
-            if (self.conflict_prompt
-                    and command.name in ('save_as', 'open', 'new', 'close')):
-                self._active = None
-            else:
-                return self._error(request_id, 'busy')
+            return self._error(request_id, 'busy')
         if self._session.persistence.is_saving():
             return self._error(request_id, 'busy')
         if command.name in ('save', 'save_as'):
@@ -294,6 +290,8 @@ class Transactions:
 
     def _begin_save_as(self, request_id):
         session = self._session
+        if session.persistence.is_saving():
+            return self._error(request_id, 'busy')
         if is_incomplete(session.draft_document.tree):
             return self._error(request_id, 'incomplete')
         session.forget(_FILE_NOTICES)
@@ -512,12 +510,10 @@ class Transactions:
     def _resolve_conflict(self, request_id):
         choice = self._active.choice
         if choice == 'defer':
-            self._active = None
+            self._active.choice = None
             self._session.touch()
             return self._ok(request_id, DEFERRED)
         if choice == 'save_as':
-            self._active = None
-            self._session.touch()
             return self._begin_save_as(request_id)
         if choice == 'reload':
             return self._reload(request_id)
