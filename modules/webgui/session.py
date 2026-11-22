@@ -404,6 +404,7 @@ class Session:
         self._save_failed = False
         self._add_notice(code, message)
         self._state_version += 1
+        self._transactions.on_conflict()
 
     def mark_unreadable(self):
         """记录磁盘不可读或不可解析，保留最后有效内容。"""
@@ -411,6 +412,7 @@ class Session:
         self._save_failed = False
         self._add_notice('unreadable', '磁盘配置无法读取，已保留最后有效内容')
         self._state_version += 1
+        self._transactions.on_conflict()
 
     def clear_disk_issues(self):
         """磁盘状态恢复为成功基线时清除冲突与失败标记。"""
@@ -422,6 +424,7 @@ class Session:
         self._save_failed = False
         self._drop_notices({'external_change', 'unreadable', 'save_failed'})
         self._state_version += 1
+        self._transactions.dismiss_conflict()
 
     def apply_save_result(self, event):
         """在消费者采用保存线程的结果，按文档身份与修订号双条件校验。
@@ -486,6 +489,7 @@ class Session:
         self._unreadable = False
         self._conflict = None
         self._test = None
+        self._transactions.dismiss_conflict()
         self._drop_notices({'save_failed', 'external_change', 'unreadable'})
         self._diagnostics = _diagnose(document.tree, document.path)
         self._seed()
@@ -513,6 +517,7 @@ class Session:
         self._unreadable = False
         self._conflict = None
         self._test = None
+        self._transactions.dismiss_conflict()
         self._drop_notices({
             'save_failed',
             'external_change',
@@ -618,13 +623,13 @@ class Session:
         if (self._transactions.locked
                 and command.name != 'cancel_transaction'):
             return self._error(command.request_id, 'locked')
+        if self.has_disk_block() and command.name in _DISK_BLOCKED_ACTIONS:
+            return self._error(command.request_id, 'conflict')
         if (self._transactions.active is not None
                 and command.name in _STRUCTURE_ACTIONS):
             return self._error(command.request_id, 'busy')
         if self.test_active and command.name in _FILE_ACTIONS:
             return self._error(command.request_id, 'test_active')
-        if self.has_disk_block() and command.name in _DISK_BLOCKED_ACTIONS:
-            return self._error(command.request_id, 'conflict')
         if command.name == 'save':
             if self.path is None:
                 return self._transactions.begin(command)

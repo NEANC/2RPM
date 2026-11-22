@@ -7,9 +7,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from modules.config_document import ConfigConflictError
+from modules.config_document import ConfigReadError
 from modules.config_document import ConfigSaveError
 from modules.config_document import new_document
 from modules.config_document import normalize_config_path
+from modules.config_document import read_document
 from modules.config_document import save_document
 from modules.webgui.contracts import Reply
 from modules.webgui.contracts import STATUS_ERROR
@@ -164,11 +166,18 @@ class Transactions:
         """
         request_id = command.request_id
         if self._active is not None:
-            return self._error(request_id, 'busy')
+            if self.conflict_prompt and command.name in ('save_as', 'open', 'new'):
+                self._active = None
+            else:
+                return self._error(request_id, 'busy')
         if self._session.persistence.is_saving():
             return self._error(request_id, 'busy')
         if command.name in ('save', 'save_as'):
-            return self._begin_save_as(command)
+            return self._begin_save_as(request_id)
+        if command.name == 'open':
+            return self._begin_open(request_id)
+        if command.name == 'new':
+            return self._begin_new(request_id)
         return self._error(request_id, 'unknown_action')
 
     def answer(self, command):
@@ -231,6 +240,30 @@ class Transactions:
             return self._ok(request_id, CONFIRMATION_REQUIRED)
         return self._prepare_target(request_id, target)
 
+    def on_conflict(self):
+        """登记或刷新冲突处理菜单；不替换正在处理的文档。"""
+        session = self._session
+        active = self._active
+        if active is not None:
+            if active.kind == 'conflict':
+                active.expected_fingerprint = self._current_fingerprint()
+            return
+        if not session.has_disk_block():
+            return
+        session.persistence.cancel_pending()
+        self._active = _Active(
+            _new_id(), 'conflict', session.document_key, session.revision,
+            AWAITING_CHOICE, None, self._current_fingerprint(),
+            options=('reload', 'save_as', 'defer'))
+        session.touch()
+
+    def dismiss_conflict(self):
+        """磁盘状态恢复后关闭冲突处理菜单。"""
+        if not self.conflict_prompt:
+            return
+        self._active = None
+        self._session.touch()
+
     def cancel(self, command):
         """取消当前事务，恢复可编辑状态。
 
@@ -253,10 +286,10 @@ class Transactions:
         if active is not None and not active.locked and active.kind != 'conflict':
             self._active = None
 
-    def _begin_save_as(self, command):
+    def _begin_save_as(self, request_id):
         session = self._session
         if is_incomplete(session.draft_document.tree):
-            return self._error(command.request_id, 'incomplete')
+            return self._error(request_id, 'incomplete')
         session.forget(_FILE_NOTICES)
         session.persistence.cancel_pending()
         self._active = _Active(
@@ -264,15 +297,115 @@ class Transactions:
             AWAITING_PATH, None, None, locked=True)
         session.touch()
         self._request('save_as')
-        return self._ok(command.request_id, PATH_REQUIRED)
+        return self._ok(request_id, PATH_REQUIRED)
+
+    def _begin_open(self, request_id):
+        session = self._session
+        session.forget(_FILE_NOTICES)
+        session.persistence.cancel_pending()
+        if session.dirty:
+            self._active = _Active(
+                _new_id(), 'open', session.document_key, session.revision,
+                AWAITING_CHOICE, None, None,
+                options=('save', 'discard', 'cancel'))
+            session.touch()
+            return self._ok(request_id, CONFIRMATION_REQUIRED)
+        return self._start_path(request_id, 'open')
+
+    def _begin_new(self, request_id):
+        session = self._session
+        session.forget(_FILE_NOTICES)
+        session.persistence.cancel_pending()
+        if session.dirty:
+            self._active = _Active(
+                _new_id(), 'new', session.document_key, session.revision,
+                AWAITING_CHOICE, None, None,
+                options=('save', 'discard', 'cancel'))
+            session.touch()
+            return self._ok(request_id, CONFIRMATION_REQUIRED)
+        return self._start_path(request_id, 'new')
+
+    def _start_path(self, request_id, kind):
+        """进入原生选择器阶段并锁定编辑、保存与文档切换。
+
+        Args:
+            request_id: 请求标识。
+            kind: 事务类型。
+
+        Returns:
+            Reply: 选择器已打开的结果。
+        """
+        session = self._session
+        active = self._active
+        if active is None:
+            active = _Active(
+                _new_id(), kind, session.document_key, session.revision,
+                AWAITING_PATH, None, None, locked=True)
+            self._active = active
+        else:
+            active.kind = kind
+            active.phase = AWAITING_PATH
+            active.choice = None
+            active.options = ()
+            active.locked = True
+        session.touch()
+        self._request(kind)
+        return self._ok(request_id, PATH_REQUIRED)
 
     def _advance(self, request_id):
         active = self._active
         if active.phase == AWAITING_OVERWRITE:
             return self._advance_overwrite(request_id)
         if active.phase == AWAITING_CHOICE:
-            return self._advance_path_choice(request_id)
+            if active.path is not None:
+                return self._advance_path_choice(request_id)
+            return self._advance_primary(request_id)
         return self._error(request_id, 'unexpected_choice')
+
+    def _advance_primary(self, request_id):
+        active = self._active
+        if active.kind == 'conflict':
+            return self._resolve_conflict(request_id)
+        if active.choice == 'cancel':
+            return self._finish(CANCELLED, request_id)
+        if active.choice == 'discard':
+            active.discard = True
+            return self._start_path(request_id, active.kind)
+        if active.choice == 'save':
+            return self._save_before(request_id)
+        return self._error(request_id, 'unexpected_choice')
+
+    def _save_before(self, request_id):
+        """在确认后同步保存当前草稿，保存成功不自动继续原动作。
+
+        Args:
+            request_id: 请求标识。
+
+        Returns:
+            Reply: 保存结果或拒绝；失败时保留事务与原草稿。
+        """
+        session = self._session
+        if is_incomplete(session.draft_document.tree):
+            return self._error(request_id, 'incomplete')
+        path = session.path
+        if path is None:
+            return self._error(request_id, 'needs_path')
+        if session.has_disk_block():
+            return self._error(request_id, 'conflict')
+        key = session.document_key
+        revision = session.revision
+        try:
+            saved = save_document(
+                session.draft_document, path,
+                expected_fingerprint=session.baseline_fingerprint)
+        except ConfigConflictError:
+            return self._error(request_id, 'conflict')
+        except (ConfigSaveError, OSError):
+            session.mark_save_failed()
+            return self._error(request_id, 'failed')
+        session.adopt_saved(saved, key, revision)
+        session.persistence.note_saved(saved.fingerprint)
+        return self._finish(SAVED, request_id)
 
     def _advance_path_choice(self, request_id):
         active = self._active
@@ -291,6 +424,47 @@ class Transactions:
         return self._install(
             request_id, active.path, active.expected_fingerprint)
 
+    def _resolve_conflict(self, request_id):
+        choice = self._active.choice
+        if choice == 'defer':
+            self._active = None
+            self._session.touch()
+            return self._ok(request_id, DEFERRED)
+        if choice == 'save_as':
+            self._active = None
+            self._session.touch()
+            return self._begin_save_as(request_id)
+        if choice == 'reload':
+            return self._reload(request_id)
+        return self._error(request_id, 'unexpected_choice')
+
+    def _reload(self, request_id):
+        """把磁盘版本作为独立读取结果采用，不写盘也不继续原动作。
+
+        Args:
+            request_id: 请求标识。
+
+        Returns:
+            Reply: reloaded、读取失败或拒绝。
+        """
+        session = self._session
+        if session.persistence.is_saving():
+            return self._error(request_id, 'busy')
+        path = session.path
+        self._active = None
+        session.touch()
+        if path is None:
+            return self._error(request_id, 'no_document')
+        try:
+            document = read_document(path)
+        except ConfigReadError:
+            session.notify('reload_failed', '磁盘版本无法读取，已保留当前草稿')
+            self.on_conflict()
+            return self._error(request_id, 'failed')
+        session.adopt_external(document)
+        session.persistence.note_saved(document.fingerprint)
+        return self._ok(request_id, RELOADED)
+
     def _prepare_target(self, request_id, target):
         """确定最终目标指纹，必要时先取得覆盖确认。
 
@@ -299,10 +473,12 @@ class Transactions:
             target: 规范化后的绝对目标路径。
 
         Returns:
-            Reply: 覆盖确认请求、写入结果或拒绝。
+            Reply: 覆盖确认请求、读取或写入结果、拒绝。
         """
         session = self._session
         active = self._active
+        if active.kind == 'open':
+            return self._read_target(request_id, target)
         if session.has_disk_block() and target == session.path:
             return self._error(request_id, 'same_path')
         current = fingerprint(target)
@@ -317,6 +493,17 @@ class Transactions:
         active.options = ('overwrite', 'cancel')
         session.touch()
         return self._ok(request_id, OVERWRITE_REQUIRED)
+
+    def _read_target(self, request_id, target):
+        session = self._session
+        try:
+            document = read_document(target)
+        except ConfigReadError:
+            session.notify('open_failed', '无法读取所选配置，已保留当前草稿')
+            return self._finish(FAILED, request_id)
+        session.adopt_switched(document, 'open')
+        session.persistence.note_saved(document.fingerprint)
+        return self._finish(COMPLETED, request_id)
 
     def _install(self, request_id, target, expected):
         """在保护期内同步写入目标并采用新基线。
@@ -337,10 +524,12 @@ class Transactions:
             saved = save_document(
                 document, target, expected_fingerprint=expected)
         except ConfigConflictError:
-            session.notify('save_as_conflict', '目标文件已变化，已保留当前草稿')
+            code = 'new_conflict' if kind == 'new' else 'save_as_conflict'
+            session.notify(code, '目标文件已变化，已保留当前草稿')
             return self._finish(BLOCKED, request_id)
         except (ConfigSaveError, OSError):
-            session.notify('save_as_failed', '另存为失败，已保留当前草稿')
+            code = 'new_failed' if kind == 'new' else 'save_as_failed'
+            session.notify(code, '写入目标文件失败，已保留当前草稿')
             return self._finish(FAILED, request_id)
         session.adopt_switched(saved, kind)
         session.persistence.note_saved(saved.fingerprint)
@@ -355,9 +544,17 @@ class Transactions:
         else:
             session.persistence.reschedule()
             session.persistence.check_external()
+            if session.has_disk_block():
+                self.on_conflict()
         return self._reply(
             request_id, result,
             ok=result in (COMPLETED, CANCELLED, RELOADED, SAVED, DEFERRED))
+
+    def _current_fingerprint(self):
+        path = self._session.path
+        if path is None:
+            return None
+        return fingerprint(path)
 
     def _request(self, purpose):
         if self._dialogs is not None:

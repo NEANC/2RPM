@@ -1,5 +1,7 @@
 from modules.config_document import ConfigSaveError
 from modules.config_document import new_document
+from modules.config_document import read_document
+from modules.webgui.contracts import DocumentKey
 from modules.webgui.contracts import document_key_to_dict
 from modules.webgui.dispatcher import Dispatcher
 from modules.webgui.session import Session
@@ -32,6 +34,13 @@ class _Selector:
 def _notice_codes(state):
     return [item['code'] for item in state.diagnostics
             if item.get('kind') == 'notice']
+
+
+def _changed_text(h):
+    text = h.path.read_text(encoding='utf-8')
+    changed = text.replace('max_log_files: 15', 'max_log_files: 16')
+    assert changed != text
+    return changed
 
 
 def test_save_as_locks_editing_saving_and_switching(h):
@@ -251,6 +260,334 @@ def test_incomplete_save_as_does_not_open_picker(h):
     assert reply.code == 'incomplete'
     assert h.transaction is None
     assert h.dialogs.requests == []
+    assert h.writes == 0
+
+
+def test_discard_then_picker_cancel_keeps_draft(h):
+    h.action('set_preferences', auto_save=False)
+    h.edit('log.max_log_files', '16')
+    old = h.state.document
+    original = h.path.read_bytes()
+
+    begin = h.action('open')
+
+    assert begin.code == 'confirmation_required'
+    assert h.transaction['kind'] == 'open'
+    assert h.transaction['options'] == ['save', 'discard', 'cancel']
+    assert h.dialogs.requests == []
+
+    advanced = h.answer('discard')
+
+    assert advanced.code == 'path_required'
+    assert h.transaction['phase'] == 'awaiting_path'
+    assert h.dialogs.requests == ['open']
+    assert h.edit('log.max_log_files', '17').code == 'locked'
+
+    cancelled = h.cancel_picker()
+
+    assert cancelled.code == 'cancelled'
+    assert h.transaction is None
+    state = h.state
+    assert state.document == old
+    assert state.dirty is True
+    assert state.raw['log.max_log_files'] == '16'
+    assert h.path.read_bytes() == original
+    assert h.writes == 0
+    assert h.spawned == []
+    assert h.edit('log.max_log_files', '17').status == 'ok'
+
+
+def test_discard_then_read_failure_keeps_draft(h, tmp_path):
+    h.action('set_preferences', auto_save=False)
+    h.edit('log.max_log_files', '16')
+    old = h.state.document
+    original = h.path.read_bytes()
+
+    h.action('open')
+    h.answer('discard')
+    reply = h.pick(tmp_path / 'missing.yaml')
+
+    assert reply.status == 'error'
+    assert reply.code == 'failed'
+    assert h.transaction is None
+    state = h.state
+    assert state.document == old
+    assert state.dirty is True
+    assert state.raw['log.max_log_files'] == '16'
+    assert h.path.read_bytes() == original
+    assert h.writes == 0
+    assert h.spawned == []
+    assert _notice_codes(state) == ['open_failed']
+    assert h.edit('log.max_log_files', '17').status == 'ok'
+
+
+def test_stale_or_duplicate_answer_rejected(h):
+    h.action('set_preferences', auto_save=False)
+    h.edit('log.max_log_files', '16')
+    old = h.state.document
+    original = h.path.read_bytes()
+
+    h.action('open')
+    active = h.transaction
+
+    stale = h.answer('discard', revision=active['revision'] + 1)
+    assert stale.code == 'stale_revision'
+    wrong_id = h.answer('discard', transaction_id='bogus')
+    assert wrong_id.code == 'stale_transaction'
+    wrong_key = h.answer(
+        'discard',
+        document=DocumentKey(old.document_id, old.generation - 1))
+    assert wrong_key.code == 'stale_document'
+    wrong_choice = h.answer('bogus')
+    assert wrong_choice.code == 'unexpected_choice'
+    assert h.transaction['phase'] == 'awaiting_choice'
+    assert h.dialogs.requests == []
+
+    assert h.answer('discard').code == 'path_required'
+    duplicate = h.answer('discard')
+    assert duplicate.code == 'unexpected_choice'
+    assert h.transaction['phase'] == 'awaiting_path'
+    assert h.dialogs.requests == ['open']
+
+    h.cancel_picker()
+    assert h.answer('discard').code == 'no_transaction'
+    assert h.state.document == old
+    assert h.state.dirty is True
+    assert h.state.raw['log.max_log_files'] == '16'
+    assert h.path.read_bytes() == original
+    assert h.writes == 0
+
+
+def test_external_change_during_picker_records_only(h):
+    h.action('set_preferences', auto_save=False)
+    h.edit('log.max_log_files', '16')
+    old = h.state.document
+
+    h.action('open')
+    h.answer('discard')
+    changed = _changed_text(h)
+    h.external_write(changed)
+    h.advance(1000)
+
+    during = h.state
+    assert during.document == old
+    assert during.dirty is True
+    assert during.conflict is None
+    assert during.raw['log.max_log_files'] == '16'
+    assert during.transaction['phase'] == 'awaiting_path'
+    assert h.path.read_text(encoding='utf-8') == changed
+    assert h.writes == 0
+
+    h.cancel_picker()
+
+    after = h.state
+    assert after.document == old
+    assert after.conflict is not None
+    assert after.save_status == 'conflict'
+    assert after.transaction['kind'] == 'conflict'
+    assert h.path.read_text(encoding='utf-8') == changed
+    assert h.writes == 0
+
+
+def test_reload_stops_original_operation(h):
+    h.action('set_preferences', auto_save=False)
+    h.edit('log.max_log_files', '16')
+    old = h.state.document
+
+    h.action('open')
+    h.answer('discard')
+    changed = _changed_text(h)
+    h.external_write(changed)
+    h.advance(1000)
+    h.cancel_picker()
+    assert h.transaction['kind'] == 'conflict'
+    requested = list(h.dialogs.requests)
+
+    reloaded = h.answer('reload')
+
+    assert reloaded.status == 'ok'
+    assert reloaded.code == 'reloaded'
+    assert h.transaction is None
+    state = h.state
+    assert state.document.document_id == old.document_id
+    assert state.document.generation == old.generation + 1
+    assert state.revision == 0
+    assert state.acknowledged_seq == 0
+    assert state.dirty is False
+    assert state.save_status == 'saved'
+    assert state.conflict is None
+    assert state.raw['log.max_log_files'] == '16'
+    assert h.dialogs.requests == requested
+    assert h.writes == 0
+    assert h.spawned == []
+
+
+def test_open_save_success_does_not_continue(h):
+    h.action('set_preferences', auto_save=False)
+    h.edit('log.max_log_files', '16')
+    old = h.state.document
+    original = h.path.read_bytes()
+
+    h.action('open')
+    reply = h.answer('save')
+
+    assert reply.status == 'ok'
+    assert reply.code == 'saved'
+    assert h.transaction is None
+    assert h.dialogs.requests == []
+    state = h.state
+    assert state.document == old
+    assert state.dirty is False
+    assert h.writes == 1
+    assert h.path.read_bytes() != original
+    assert read_document(h.path).tree['log']['max_log_files'] == '16'
+
+
+def test_conflict_save_as_requires_different_path(h, tmp_path):
+    h.action('set_preferences', auto_save=False)
+    h.edit('log.max_log_files', '16')
+    old = h.state.document
+
+    h.external_write(_changed_text(h))
+    h.advance(1000)
+    assert h.state.conflict is not None
+    assert h.transaction['kind'] == 'conflict'
+    assert h.transaction['options'] == ['reload', 'save_as', 'defer']
+
+    begun = h.answer('save_as')
+    assert begun.code == 'path_required'
+    assert h.transaction['kind'] == 'save_as'
+
+    same = h.pick(h.path)
+    assert same.status == 'error'
+    assert same.code == 'same_path'
+    assert h.transaction['phase'] == 'awaiting_path'
+    assert h.state.dirty is True
+    assert h.state.conflict is not None
+
+    target = tmp_path / 'resolved.yaml'
+    completed = h.pick(target)
+
+    assert completed.code == 'completed'
+    state = h.state
+    assert state.conflict is None
+    assert state.document.document_id == old.document_id
+    assert state.document.generation == old.generation + 1
+    assert h.session.path == target
+    assert target.exists()
+    assert h.writes == 0
+
+
+def test_unreadable_disk_rejects_save_as_to_same_path(h):
+    h.action('set_preferences', auto_save=False)
+    h.external_write('monitor: [')
+    h.advance(1000)
+
+    assert h.state.save_status == 'unreadable'
+    assert h.transaction['kind'] == 'conflict'
+    assert h.answer('save_as').code == 'path_required'
+
+    same = h.pick(h.path)
+
+    assert same.code == 'same_path'
+    assert h.path.read_text(encoding='utf-8') == 'monitor: ['
+    assert h.writes == 0
+
+
+def test_conflict_allows_field_edit_and_blocks_list_and_launch(h):
+    h.action('set_preferences', auto_save=False)
+    h.edit('log.max_log_files', '16')
+    h.external_write(_changed_text(h))
+    h.advance(1000)
+
+    assert h.edit('log.max_log_files', '17').status == 'ok'
+    assert h.transaction['kind'] == 'conflict'
+    assert h.action('list_add', payload={}).code == 'conflict'
+    assert h.action('list_delete', payload={}).code == 'conflict'
+    assert h.action('launch_cli', payload={}).code == 'conflict'
+    assert h.action('prepare_test', payload={}).code == 'conflict'
+    assert h.action('save').code == 'conflict'
+    assert h.writes == 0
+
+
+def test_conflict_defer_keeps_conflict(h):
+    h.action('set_preferences', auto_save=False)
+    h.edit('log.max_log_files', '16')
+    h.external_write(_changed_text(h))
+    h.advance(1000)
+
+    reply = h.answer('defer')
+
+    assert reply.status == 'ok'
+    assert reply.code == 'deferred'
+    assert h.transaction is None
+    assert h.state.conflict is not None
+    assert h.state.save_status == 'conflict'
+    assert h.edit('log.max_log_files', '17').status == 'ok'
+    assert h.action('save').code == 'conflict'
+    assert h.writes == 0
+
+
+def test_new_write_failure_keeps_old_document(h, monkeypatch, tmp_path):
+    import modules.webgui.transactions as transactions_module
+
+    def saver(document, destination, *, expected_fingerprint):
+        raise ConfigSaveError('磁盘已满')
+
+    monkeypatch.setattr(transactions_module, 'save_document', saver)
+    h.action('set_preferences', auto_save=False)
+    h.edit('log.max_log_files', '16')
+    h.set_test({'active': False, 'kind': 'capture', 'status': 'success'})
+    old = h.state.document
+    original = h.path.read_bytes()
+    target = tmp_path / 'fresh.yaml'
+
+    h.action('new')
+    assert h.answer('discard').code == 'path_required'
+    reply = h.pick(target)
+
+    assert reply.status == 'error'
+    assert reply.code == 'failed'
+    assert h.transaction is None
+    state = h.state
+    assert state.document == old
+    assert state.dirty is True
+    assert state.raw['log.max_log_files'] == '16'
+    assert state.test is not None
+    assert h.session.path == h.path
+    assert not target.exists()
+    assert h.path.read_bytes() == original
+    assert h.writes == 0
+    assert h.spawned == []
+    assert _notice_codes(state) == ['new_failed']
+
+
+def test_new_success_switches_and_clears_old_results(h, tmp_path):
+    h.action('set_preferences', auto_save=False)
+    h.edit('log.max_log_files', '16')
+    h.set_test({'active': False, 'kind': 'capture', 'status': 'success'})
+    old = h.state.document
+    original = h.path.read_bytes()
+    target = tmp_path / 'fresh.yaml'
+
+    h.action('new')
+    advanced = h.answer('discard')
+    assert advanced.code == 'path_required'
+    completed = h.pick(target)
+
+    assert completed.code == 'completed'
+    state = h.state
+    assert state.document.document_id != old.document_id
+    assert state.document.generation == 1
+    assert state.revision == 0
+    assert state.acknowledged_seq == 0
+    assert state.dirty is False
+    assert state.test is None
+    assert state.raw['log.max_log_files'] == '15'
+    assert h.session.path == target
+    assert target.exists()
+    assert read_document(target).tree['monitor']['target'] == 'notepad.exe'
+    assert h.path.read_bytes() == original
     assert h.writes == 0
 
 
