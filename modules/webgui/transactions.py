@@ -588,6 +588,7 @@ class Transactions:
         if active.kind == 'open':
             return self._read_target(request_id, target)
         if session.has_disk_block() and target == session.path:
+            self._request('save_as')
             return self._error(request_id, 'same_path')
         current = fingerprint(target)
         if target == session.path and current == session.baseline_fingerprint:

@@ -580,8 +580,41 @@ def test_unreadable_disk_rejects_save_as_to_same_path(h):
     same = h.pick(h.path)
 
     assert same.code == 'same_path'
+    assert h.dialogs.requests == ['save_as', 'save_as']
     assert h.path.read_text(encoding='utf-8') == 'monitor: ['
     assert h.writes == 0
+
+    assert h.cancel_picker().code == 'cancelled'
+    assert h.edit('log.max_log_files', '17').status == 'ok'
+
+
+def test_same_path_save_as_reopens_picker_and_cancel_unlocks(h):
+    h.action('set_preferences', auto_save=False)
+    h.edit('log.max_log_files', '16')
+    changed = _changed_text(h)
+    h.external_write(changed)
+    h.advance(1000)
+
+    begun = h.answer('save_as')
+    assert begun.code == 'path_required'
+
+    same = h.pick(h.path)
+
+    assert same.status == 'error'
+    assert same.code == 'same_path'
+    assert h.transaction['kind'] == 'save_as'
+    assert h.transaction['phase'] == 'awaiting_path'
+    assert h.dialogs.requests == ['save_as', 'save_as']
+
+    cancelled = h.cancel_picker()
+
+    assert cancelled.code == 'cancelled'
+    assert h.transaction['kind'] == 'conflict'
+    assert h.edit('log.max_log_files', '17').status == 'ok'
+    assert h.path.read_text(encoding='utf-8') == changed
+    assert h.writes == 0
+    assert h.answer('reload').code == 'reloaded'
+    assert h.state.conflict is None
 
 
 def test_conflict_allows_field_edit_and_blocks_list_and_launch(h):
