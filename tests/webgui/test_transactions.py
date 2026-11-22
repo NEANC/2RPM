@@ -1066,6 +1066,71 @@ def test_conflict_close_save_enters_save_as_with_new_path(h, tmp_path):
     assert h.session.path == target
 
 
+def test_conflict_close_edit_discards_conflict_backup(h):
+    h.action('set_preferences', auto_save=False)
+    h.edit('log.max_log_files', '16')
+    changed = _changed_text(h)
+    h.external_write(changed)
+    h.advance(1000)
+    stale_id = h.transaction['id']
+
+    h.action('close')
+    assert h.transaction['kind'] == 'close'
+
+    assert h.edit('log.max_log_files', '17').status == 'ok'
+    assert h.transaction is None
+    assert h.session.transactions._conflict_backup is None
+
+    assert h.action('close').code == 'confirmation_required'
+    cancelled = h.answer('cancel')
+
+    assert cancelled.code == 'cancelled'
+    assert h.session.exit_requested is False
+    assert h.session.transactions._conflict_backup is None
+    assert h.transaction['kind'] == 'conflict'
+    assert h.transaction['id'] != stale_id
+    assert h.transaction['revision'] == h.state.revision
+    assert h.state.dirty is True
+    assert h.path.read_text(encoding='utf-8') == changed
+    assert h.answer('reload').code == 'reloaded'
+    assert h.state.conflict is None
+
+
+def test_conflict_close_save_success_does_not_revive_menu(h, tmp_path):
+    h.action('set_preferences', auto_save=False)
+    h.edit('log.max_log_files', '16')
+    changed = _changed_text(h)
+    h.external_write(changed)
+    h.advance(1000)
+    h.set_test({'active': True, 'kind': 'capture', 'status': 'running'})
+
+    h.action('close')
+    assert h.answer('save').code == 'path_required'
+    target = tmp_path / 'exit.yaml'
+    asked = h.pick(target)
+
+    assert asked.code == 'test_required'
+    assert h.transaction['kind'] == 'close'
+    assert h.session.transactions._conflict_backup is None
+    assert read_document(target).tree['log']['max_log_files'] == '16'
+    assert h.state.conflict is None
+
+    cancelled = h.answer('cancel')
+
+    assert cancelled.status == 'ok'
+    assert cancelled.code == 'cancelled'
+    assert h.session.exit_requested is False
+    assert h.transaction is None
+    assert h.session.transactions._conflict_backup is None
+    assert h.state.conflict is None
+    blocked = h.action('save_as')
+    assert blocked.code == 'test_active'
+
+    h.session._test = None
+    assert h.action('save_as').code == 'path_required'
+    h.cancel_picker()
+
+
 def test_exit_waits_for_save_before_requesting_exit(h):
     observed = {}
     persistence = h.session.persistence

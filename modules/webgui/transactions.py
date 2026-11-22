@@ -286,7 +286,7 @@ class Transactions:
         return self._cancel_current(command.request_id)
 
     def _cancel_current(self, request_id):
-        """取消当前事务；源自冲突菜单时还原该菜单。
+        """取消当前事务；仅当冲突备份仍属于当前文档且冲突未解决时还原。
 
         Args:
             request_id: 请求标识。
@@ -295,21 +295,26 @@ class Transactions:
             Reply: 取消结果与还原后的冲突菜单。
         """
         backup = self._conflict_backup
-        if backup is not None:
-            self._active = backup
-            self._conflict_backup = None
-            self._session.touch()
-            return self._ok(request_id, CANCELLED)
-        return self._finish(CANCELLED, request_id)
+        self._conflict_backup = None
+        if backup is None:
+            return self._finish(CANCELLED, request_id)
+        session = self._session
+        if backup.document != session.document_key or not session.has_disk_block():
+            return self._finish(CANCELLED, request_id)
+        self._active = backup
+        session.touch()
+        return self._ok(request_id, CANCELLED)
 
     def invalidate_for_edit(self):
         """普通输入使尚未进入保护期的原动作失效。
 
         冲突处理菜单不因编辑关闭，编辑后仍可重载、另存为或暂不处理。
+        被编辑作废的事务不得再还原其冲突备份。
         """
         active = self._active
         if active is not None and not active.locked and active.kind != 'conflict':
             self._active = None
+            self._conflict_backup = None
 
     def _begin_save_as(self, request_id):
         session = self._session
@@ -601,6 +606,7 @@ class Transactions:
             return self._error(request_id, 'failed')
         session.adopt_external(document)
         session.persistence.note_saved(document.fingerprint)
+        self._conflict_backup = None
         return self._ok(request_id, RELOADED)
 
     def _prepare_target(self, request_id, target):
@@ -642,6 +648,7 @@ class Transactions:
             return self._finish(FAILED, request_id)
         session.adopt_switched(document, 'open')
         session.persistence.note_saved(document.fingerprint)
+        self._conflict_backup = None
         return self._finish(COMPLETED, request_id)
 
     def _install(self, request_id, target, expected):
@@ -673,6 +680,7 @@ class Transactions:
         resume = active.resume
         session.adopt_switched(saved, kind)
         session.persistence.note_saved(saved.fingerprint)
+        self._conflict_backup = None
         if resume is not None:
             active.resume = None
             active.kind = resume
