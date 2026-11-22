@@ -363,6 +363,51 @@ def test_channel_whitelist_accepts_quoted_provider():
     assert resolved.kind == 'text'
 
 
+def test_unrepresentable_edit_rejected_without_side_effects(h):
+    draft_before = copy.deepcopy(h.draft_tree)
+    file_before = h.path.read_bytes()
+
+    reply = h.edit('log.max_log_files', True, seq=1)
+
+    assert reply.status == 'error'
+    assert reply.code == 'unrepresentable'
+    assert h.state.revision == 0
+    assert h.state.acknowledged_seq == 0
+    assert h.draft_tree == draft_before
+    assert h.path.read_bytes() == file_before
+    assert h.writes == 0
+
+
+def test_confirm_reports_stale_revision_and_missing_transaction(h):
+    document = _document(h)
+
+    stale = h.submit({
+        'type': 'confirm',
+        'request_id': 'confirm-stale',
+        'transaction_id': 'transaction-1',
+        'document': document,
+        'revision': 1,
+        'choice': 'yes',
+    })
+    assert stale.status == 'error'
+    assert stale.code == 'stale_revision'
+
+    missing = h.submit({
+        'type': 'confirm',
+        'request_id': 'confirm-missing',
+        'transaction_id': 'transaction-1',
+        'document': document,
+        'revision': 0,
+        'choice': 'yes',
+    })
+    assert missing.status == 'error'
+    assert missing.code == 'no_transaction'
+
+    assert h.state.revision == 0
+    assert h.state.acknowledged_seq == 0
+    assert h.writes == 0
+
+
 def _tags(annotation):
     if annotation is contracts.ActionName:
         return {'ActionName'}
