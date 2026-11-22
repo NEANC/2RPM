@@ -628,7 +628,13 @@ class Session:
         if (self._transactions.active is not None
                 and command.name in _STRUCTURE_ACTIONS):
             return self._error(command.request_id, 'busy')
-        if self.test_active and command.name in _FILE_ACTIONS:
+        if (self._transactions.active is not None
+                and not self._transactions.conflict_prompt
+                and command.name == 'save'):
+            return self._error(command.request_id, 'busy')
+        if (self.test_active
+                and (command.name in _FILE_ACTIONS
+                     or (command.name == 'save' and self.path is None))):
             return self._error(command.request_id, 'test_active')
         if command.name == 'save':
             if self.path is None:

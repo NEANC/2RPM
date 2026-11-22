@@ -516,6 +516,9 @@ def test_conflict_defer_keeps_conflict(h):
     h.external_write(_changed_text(h))
     h.advance(1000)
 
+    assert h.action('cancel_transaction').code == 'unexpected_choice'
+    assert h.transaction['kind'] == 'conflict'
+
     reply = h.answer('defer')
 
     assert reply.status == 'ok'
@@ -589,6 +592,177 @@ def test_new_success_switches_and_clears_old_results(h, tmp_path):
     assert read_document(target).tree['monitor']['target'] == 'notepad.exe'
     assert h.path.read_bytes() == original
     assert h.writes == 0
+
+
+def test_close_discard_then_test_exit_cancel_keeps_both(h):
+    h.action('set_preferences', auto_save=False)
+    h.edit('log.max_log_files', '16')
+    h.set_test({'active': True, 'kind': 'capture', 'status': 'running'})
+    old = h.state.document
+
+    begin = h.action('close')
+
+    assert begin.code == 'confirmation_required'
+    assert h.transaction['kind'] == 'close'
+    assert h.transaction['options'] == ['save', 'discard', 'cancel']
+
+    advanced = h.answer('discard')
+
+    assert advanced.code == 'test_required'
+    assert h.transaction['phase'] == 'awaiting_test'
+    assert h.transaction['options'] == ['end_test', 'cancel']
+
+    cancelled = h.answer('cancel')
+
+    assert cancelled.code == 'cancelled'
+    assert h.transaction is None
+    state = h.state
+    assert state.document == old
+    assert state.dirty is True
+    assert state.raw['log.max_log_files'] == '16'
+    assert state.test is not None
+    assert state.test['active'] is True
+    assert h.session.exit_requested is False
+    assert h.writes == 0
+    assert h.spawned == []
+    assert h.edit('log.max_log_files', '17').status == 'ok'
+
+
+def test_close_clean_without_test_exits(h):
+    reply = h.action('close')
+
+    assert reply.status == 'ok'
+    assert reply.code == 'completed'
+    assert h.transaction is None
+    assert h.session.exit_requested is True
+    assert h.state.dirty is False
+    assert h.writes == 0
+    assert h.spawned == []
+
+
+def test_close_clean_with_test_requires_confirmation(h):
+    h.set_test({'active': True, 'kind': 'capture', 'status': 'running'})
+
+    begin = h.action('close')
+
+    assert begin.code == 'test_required'
+    assert h.transaction['kind'] == 'close'
+    assert h.transaction['phase'] == 'awaiting_test'
+
+    completed = h.answer('end_test')
+
+    assert completed.code == 'completed'
+    assert h.session.exit_requested is True
+    assert h.state.test is not None
+    assert h.writes == 0
+
+
+def test_close_save_success_proceeds_to_test_confirmation(h):
+    h.action('set_preferences', auto_save=False)
+    h.edit('log.max_log_files', '16')
+    h.set_test({'active': True, 'kind': 'capture', 'status': 'running'})
+    original = h.path.read_bytes()
+
+    h.action('close')
+    reply = h.answer('save')
+
+    assert reply.status == 'ok'
+    assert reply.code == 'test_required'
+    assert h.state.dirty is False
+    assert h.transaction['phase'] == 'awaiting_test'
+    assert h.writes == 1
+    assert h.path.read_bytes() != original
+    assert read_document(h.path).tree['log']['max_log_files'] == '16'
+    assert h.session.exit_requested is False
+
+
+def test_close_save_failure_keeps_confirmation(h, monkeypatch):
+    import modules.webgui.transactions as transactions_module
+
+    def saver(document, destination, *, expected_fingerprint):
+        raise ConfigSaveError('磁盘已满')
+
+    monkeypatch.setattr(transactions_module, 'save_document', saver)
+    h.action('set_preferences', auto_save=False)
+    h.edit('log.max_log_files', '16')
+    original = h.path.read_bytes()
+
+    h.action('close')
+    reply = h.answer('save')
+
+    assert reply.status == 'error'
+    assert reply.code == 'failed'
+    assert h.transaction['kind'] == 'close'
+    assert h.transaction['phase'] == 'awaiting_choice'
+    assert h.state.dirty is True
+    assert h.state.raw['log.max_log_files'] == '16'
+    assert h.path.read_bytes() == original
+    assert h.writes == 0
+    assert h.session.exit_requested is False
+
+    assert h.answer('cancel').code == 'cancelled'
+    assert h.transaction is None
+    assert h.session.exit_requested is False
+
+
+def test_edit_invalidates_close_confirmation(h):
+    h.action('set_preferences', auto_save=False)
+    h.edit('log.max_log_files', '16')
+    h.action('close')
+    assert h.transaction['kind'] == 'close'
+
+    accepted = h.edit('log.max_log_files', '17')
+
+    assert accepted.status == 'ok'
+    assert h.transaction is None
+    assert h.answer('discard').code == 'no_transaction'
+    assert h.state.dirty is True
+    assert h.state.raw['log.max_log_files'] == '17'
+    assert h.session.exit_requested is False
+
+
+def test_test_active_blocks_file_switch_but_allows_save(h):
+    h.action('set_preferences', auto_save=False)
+    h.set_test({'active': True, 'kind': 'capture', 'status': 'running'})
+    h.edit('log.max_log_files', '16')
+    h.edit('log.max_log_files', '17')
+
+    assert h.action('new').code == 'test_active'
+    assert h.action('open').code == 'test_active'
+    assert h.action('save_as').code == 'test_active'
+    assert h.dialogs.requests == []
+    assert h.writes == 0
+
+    assert h.action('save').code == 'saving'
+    h.wait_save()
+    assert h.writes == 1
+    assert h.state.dirty is False
+    assert h.state.test['active'] is True
+
+    assert h.action('open').code == 'test_active'
+    assert h.action('new').code == 'test_active'
+    assert h.transaction is None
+
+
+def test_close_during_conflict_can_discard_and_exit(h):
+    h.action('set_preferences', auto_save=False)
+    h.edit('log.max_log_files', '16')
+    changed = _changed_text(h)
+    h.external_write(changed)
+    h.advance(1000)
+    assert h.transaction['kind'] == 'conflict'
+
+    begin = h.action('close')
+
+    assert begin.code == 'confirmation_required'
+    assert h.transaction['kind'] == 'close'
+
+    reply = h.answer('discard')
+
+    assert reply.code == 'completed'
+    assert h.session.exit_requested is True
+    assert h.writes == 0
+    assert h.path.read_text(encoding='utf-8') == changed
 
 
 def test_save_without_path_enters_save_as_transaction(tmp_path):

@@ -86,7 +86,6 @@ class _Active:
     options: tuple[str, ...] = ()
     path: Path | None = None
     locked: bool = False
-    discard: bool = False
 
 
 def _new_id():
@@ -143,14 +142,15 @@ class Transactions:
         active = self._active
         if active is None:
             return None
+        view = self.view()
         return {
-            'id': active.id,
-            'kind': active.kind,
-            'document': document_key_to_dict(active.document),
-            'revision': active.revision,
-            'phase': active.phase,
-            'choice': active.choice,
-            'expected_fingerprint': active.expected_fingerprint,
+            'id': view.id,
+            'kind': view.kind,
+            'document': document_key_to_dict(view.document),
+            'revision': view.revision,
+            'phase': view.phase,
+            'choice': view.choice,
+            'expected_fingerprint': view.expected_fingerprint,
             'options': list(active.options),
             'path': None if active.path is None else str(active.path),
         }
@@ -166,7 +166,8 @@ class Transactions:
         """
         request_id = command.request_id
         if self._active is not None:
-            if self.conflict_prompt and command.name in ('save_as', 'open', 'new'):
+            if (self.conflict_prompt
+                    and command.name in ('save_as', 'open', 'new', 'close')):
                 self._active = None
             else:
                 return self._error(request_id, 'busy')
@@ -178,6 +179,8 @@ class Transactions:
             return self._begin_open(request_id)
         if command.name == 'new':
             return self._begin_new(request_id)
+        if command.name == 'close':
+            return self._begin_close(request_id)
         return self._error(request_id, 'unknown_action')
 
     def answer(self, command):
@@ -271,10 +274,13 @@ class Transactions:
             command: 取消事务动作命令。
 
         Returns:
-            Reply: 取消结果；没有事务时拒绝。
+            Reply: 取消结果；冲突菜单与无事务时拒绝。
         """
-        if self._active is None:
+        active = self._active
+        if active is None:
             return self._error(command.request_id, 'no_transaction')
+        if active.kind == 'conflict':
+            return self._error(command.request_id, 'unexpected_choice')
         return self._finish(CANCELLED, command.request_id)
 
     def invalidate_for_edit(self):
@@ -325,6 +331,45 @@ class Transactions:
             return self._ok(request_id, CONFIRMATION_REQUIRED)
         return self._start_path(request_id, 'new')
 
+    def _begin_close(self, request_id):
+        session = self._session
+        session.forget(_FILE_NOTICES)
+        session.persistence.cancel_pending()
+        if session.dirty:
+            self._active = _Active(
+                _new_id(), 'close', session.document_key, session.revision,
+                AWAITING_CHOICE, None, None,
+                options=('save', 'discard', 'cancel'))
+            session.touch()
+            return self._ok(request_id, CONFIRMATION_REQUIRED)
+        return self._after_close(request_id)
+
+    def _after_close(self, request_id):
+        """脏草稿确认后转入活动测试确认，无活动测试时完成退出。
+
+        Args:
+            request_id: 请求标识。
+
+        Returns:
+            Reply: 活动测试确认请求或退出完成结果。
+        """
+        session = self._session
+        if not session.test_active:
+            return self._finish(COMPLETED, request_id, exiting=True)
+        active = self._active
+        if active is None:
+            active = _Active(
+                _new_id(), 'close', session.document_key, session.revision,
+                AWAITING_TEST, None, None, options=('end_test', 'cancel'))
+            self._active = active
+        else:
+            active.phase = AWAITING_TEST
+            active.choice = None
+            active.options = ('end_test', 'cancel')
+            active.revision = session.revision
+        session.touch()
+        return self._ok(request_id, TEST_REQUIRED)
+
     def _start_path(self, request_id, kind):
         """进入原生选择器阶段并锁定编辑、保存与文档切换。
 
@@ -356,6 +401,8 @@ class Transactions:
         active = self._active
         if active.phase == AWAITING_OVERWRITE:
             return self._advance_overwrite(request_id)
+        if active.phase == AWAITING_TEST:
+            return self._advance_test(request_id)
         if active.phase == AWAITING_CHOICE:
             if active.path is not None:
                 return self._advance_path_choice(request_id)
@@ -366,13 +413,35 @@ class Transactions:
         active = self._active
         if active.kind == 'conflict':
             return self._resolve_conflict(request_id)
+        if active.kind == 'close':
+            return self._advance_close(request_id)
         if active.choice == 'cancel':
             return self._finish(CANCELLED, request_id)
         if active.choice == 'discard':
-            active.discard = True
             return self._start_path(request_id, active.kind)
         if active.choice == 'save':
             return self._save_before(request_id)
+        return self._error(request_id, 'unexpected_choice')
+
+    def _advance_close(self, request_id):
+        active = self._active
+        if active.choice == 'cancel':
+            return self._finish(CANCELLED, request_id)
+        if active.choice == 'discard':
+            return self._after_close(request_id)
+        if active.choice == 'save':
+            error = self._save_current(request_id)
+            if error is not None:
+                return error
+            return self._after_close(request_id)
+        return self._error(request_id, 'unexpected_choice')
+
+    def _advance_test(self, request_id):
+        choice = self._active.choice
+        if choice == 'cancel':
+            return self._finish(CANCELLED, request_id)
+        if choice == 'end_test':
+            return self._finish(COMPLETED, request_id, exiting=True)
         return self._error(request_id, 'unexpected_choice')
 
     def _save_before(self, request_id):
@@ -384,6 +453,20 @@ class Transactions:
         Returns:
             Reply: 保存结果或拒绝；失败时保留事务与原草稿。
         """
+        error = self._save_current(request_id)
+        if error is not None:
+            return error
+        return self._finish(SAVED, request_id)
+
+    def _save_current(self, request_id):
+        """同步保存当前草稿，成功时返回 None。
+
+        Args:
+            request_id: 请求标识。
+
+        Returns:
+            Reply | None: 保存失败或不允许时的错误回复。
+        """
         session = self._session
         if is_incomplete(session.draft_document.tree):
             return self._error(request_id, 'incomplete')
@@ -392,6 +475,8 @@ class Transactions:
             return self._error(request_id, 'needs_path')
         if session.has_disk_block():
             return self._error(request_id, 'conflict')
+        if session.persistence.is_saving():
+            return self._error(request_id, 'busy')
         key = session.document_key
         revision = session.revision
         try:
@@ -405,7 +490,7 @@ class Transactions:
             return self._error(request_id, 'failed')
         session.adopt_saved(saved, key, revision)
         session.persistence.note_saved(saved.fingerprint)
-        return self._finish(SAVED, request_id)
+        return None
 
     def _advance_path_choice(self, request_id):
         active = self._active
