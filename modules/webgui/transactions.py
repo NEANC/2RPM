@@ -697,6 +697,7 @@ class Transactions:
         session = self._session
         session.touch()
         if exiting:
+            session.persistence.wait_for_save()
             session.request_exit()
         else:
             session.persistence.reschedule()

@@ -977,6 +977,28 @@ def test_close_while_conflict_menu_active_is_rejected(h):
     assert h.path.read_text(encoding='utf-8') == changed
 
 
+def test_exit_waits_for_save_before_requesting_exit(h):
+    observed = {}
+    persistence = h.session.persistence
+    original = persistence.wait_for_save
+
+    def tracked(timeout=5.0):
+        observed['exit_before_wait'] = h.session.exit_requested
+        return original(timeout)
+
+    persistence.wait_for_save = tracked
+    try:
+        reply = h.action('close')
+    finally:
+        persistence.wait_for_save = original
+
+    assert reply.status == 'ok'
+    assert reply.code == 'completed'
+    assert observed['exit_before_wait'] is False
+    assert h.session.exit_requested is True
+    assert h.writes == 0
+
+
 def test_save_without_path_enters_save_as_transaction(tmp_path):
     selector = _Selector()
     session = Session(
