@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+# -_- coding: utf-8 -_-
+"""冻结 worker 门槛：无控制台、专用 IPC、8 MiB 取消与不额外开窗。"""
+
+import ctypes
+import struct
+import threading
+import time
+from ctypes import wintypes
+from pathlib import Path
+
+import psutil
+import pytest
+
+from modules.webgui.contracts import PROTOCOL_VERSION
+from modules.webgui.contracts import DocumentKey
+from modules.webgui.test_service import TestRequest as Request
+from modules.webgui.worker import INTERNAL_MODE_PROBLEM
+from modules.webgui.worker_transport import WorkerTransport
+
+REQUEST_ID = 'test-' + 'f' * 16
+DOCUMENT = DocumentKey('a' * 32, 6)
+LARGE_BYTES = 8 * 1024 * 1024
+WINDOW_TITLE = '2RPM 配置'
+
+_IMAGE_SUBSYSTEM_WINDOWS_GUI = 2
+
+_USER32 = ctypes.WinDLL('user32', use_last_error=True)
+_ENUM_PROC = ctypes.WINFUNCTYPE(
+    wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+_USER32.EnumWindows.argtypes = [_ENUM_PROC, wintypes.LPARAM]
+_USER32.EnumWindows.restype = wintypes.BOOL
+_USER32.GetWindowThreadProcessId.argtypes = [
+    wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+_USER32.GetWindowThreadProcessId.restype = wintypes.DWORD
+_USER32.IsWindowVisible.argtypes = [wintypes.HWND]
+_USER32.IsWindowVisible.restype = wintypes.BOOL
+
+
+def _request(config=None):
+    """构造固定身份的冻结 worker 请求。
+
+    Args:
+        config: 配置快照。
+
+    Returns:
+        Request: 测试请求。
+    """
+    return Request(
+        PROTOCOL_VERSION, REQUEST_ID, DOCUMENT, 2,
+        {'push': {'channels': []}} if config is None else config,
+        r'C:\configs', r'C:\previews', 'capture', {})
+
+
+def _pe_subsystem(path):
+    """读取 PE 可选头的子系统。
+
+    Args:
+        path: 可执行文件路径。
+
+    Returns:
+        int: IMAGE_SUBSYSTEM_* 值。
+    """
+    data = Path(path).read_bytes()
+    offset = struct.unpack_from('<I', data, 0x3C)[0]
+    assert data[offset:offset + 4] == b'PE\0\0'
+    optional = offset + 24
+    magic = struct.unpack_from('<H', data, optional)[0]
+    assert magic in (0x10B, 0x20B)
+    return struct.unpack_from('<H', data, optional + 68)[0]
+
+
+def _visible_windows(pid):
+    """返回进程可见顶层窗口数量。
+
+    Args:
+        pid: 目标进程号。
+
+    Returns:
+        int: 可见顶层窗口数。
+    """
+    found = []
+
+    def callback(hwnd, _):
+        owner = wintypes.DWORD()
+        _USER32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if owner.value == pid and _USER32.IsWindowVisible(hwnd):
+            found.append(hwnd)
+            return False
+        return True
+
+    _USER32.EnumWindows(_ENUM_PROC(callback), 0)
+    return len(found)
+
+
+def _webview_children(pid):
+    """返回进程树中 WebView2 渲染进程名。
+
+    Args:
+        pid: 目标进程号。
+
+    Returns:
+        list[str]: 名称含 msedgewebview2 的子进程名。
+    """
+    try:
+        children = psutil.Process(pid).children(recursive=True)
+    except psutil.Error:
+        return []
+    return [
+        child.name() for child in children
+        if 'msedgewebview2' in child.name().lower()]
+
+
+def _wait_reaped(done, results, timeout=20.0):
+    """等待唯一终态。
+
+    Args:
+        done: 终态事件。
+        results: 结果记录。
+        timeout: 最长等待秒数。
+
+    Returns:
+        object: 唯一终态结果。
+    """
+    assert done.wait(timeout), '冻结 worker 未在超时内回收'
+    assert len(results) == 1, results
+    return results[0]
+
+
+def test_worker_smoke_exe_is_windowed_gui(worker_smoke_exe):
+    assert _pe_subsystem(worker_smoke_exe) == _IMAGE_SUBSYSTEM_WINDOWS_GUI
+
+
+def test_worker_mode_delivers_single_result_without_window(
+        worker_smoke_exe):
+    results = []
+    done = threading.Event()
+
+    def on_reaped(result):
+        results.append(result)
+        done.set()
+
+    transport = WorkerTransport(
+        on_reaped=on_reaped, command=[str(worker_smoke_exe)])
+    windows = []
+    children = []
+    try:
+        transport.start(_request(config={'blob': 'x' * LARGE_BYTES}))
+        deadline = time.monotonic() + 15.0
+        while transport.active and time.monotonic() < deadline:
+            pid = transport.pid
+            if pid is not None:
+                windows.append(_visible_windows(pid))
+                children.extend(_webview_children(pid))
+            time.sleep(0.01)
+        result = _wait_reaped(done, results)
+    finally:
+        transport.close()
+
+    assert result.request_id == REQUEST_ID
+    assert result.document == DOCUMENT
+    assert result.revision == 2
+    assert result.status == 'failure'
+    # 业务适配在后续任务接入前，只有真实 worker 读请求后才会返回该占位文案；
+    # 沿用旧宿主包时这里拿到的是传输层的通用失败文案。
+    assert result.problem == INTERNAL_MODE_PROBLEM
+    assert not any(windows), '内部 worker 不应创建可见窗口'
+    assert children == [], '内部 worker 不应启动 WebView2 进程'
+    assert transport.active is False
+    assert not [
+        thread for thread in threading.enumerate()
+        if thread.name.startswith('webgui-worker')]
+
+
+def test_large_request_cancel_keeps_parent_responsive(worker_smoke_exe):
+    results = []
+    done = threading.Event()
+    ticks = []
+    stop = threading.Event()
+
+    def heartbeat():
+        while not stop.is_set():
+            ticks.append(time.monotonic())
+            time.sleep(0.02)
+
+    transport = WorkerTransport(
+        on_reaped=lambda result: (results.append(result), done.set()),
+        command=[str(worker_smoke_exe)])
+    beater = threading.Thread(target=heartbeat, name='desktop-heartbeat')
+    beater.start()
+    try:
+        transport.start(_request(config={'blob': 'x' * LARGE_BYTES}))
+        transport.cancel(REQUEST_ID)
+        _wait_reaped(done, results)
+    finally:
+        stop.set()
+        beater.join()
+        transport.close()
+
+    result = results[0]
+    assert result.status == 'cancelled'
+    assert len(ticks) >= 5, '取消与回收期间父进程心跳不足'
+    gaps = [later - earlier for earlier, later in zip(ticks, ticks[1:])]
+    assert max(gaps) < 0.5, '父进程在取消或回收期间被阻塞'
+    assert transport.active is False
+    assert not [
+        thread for thread in threading.enumerate()
+        if thread.name.startswith('webgui-worker')]
