@@ -206,10 +206,7 @@ def screenshot_conditions(config: dict, template_key: str) -> dict[str, bool]:
     title = template.get('title', '')
     content = template.get('content', '')
     fields = _collect_template_fields(values, names, title, content)
-    section = push.get('screenshot')
-    if section is not None and not isinstance(section, Mapping):
-        raise ValueError(_SCREENSHOT_MESSAGE)
-    section = section or {}
+    section = push.get('screenshot') or {}
     targets, _ = allocate_targets(section.get('targets'), set(values))
     settings = push.get('push_channel_settings')
     channels = settings.get('channels') if isinstance(settings, Mapping) else None
