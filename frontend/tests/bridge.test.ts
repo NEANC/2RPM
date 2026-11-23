@@ -278,4 +278,67 @@ describe('桥接客户端', () => {
       .map((call) => (call as { edit_seq: number }).edit_seq)
     expect(sequences).toEqual([1, 1, 2])
   })
+
+  it('编辑被拒后下一笔仍使用后端已确认序号', async () => {
+    const calls: BridgeCommand[] = []
+    let acknowledged = 0
+    let version = 1
+    const api = {
+      dispatch: async (command: BridgeCommand) => {
+        calls.push(command)
+        const edit = command as { edit_seq: number; raw: string }
+        if (edit.edit_seq !== acknowledged + 1) {
+          version += 1
+          return {
+            request_id: command.request_id,
+            status: 'error',
+            code: 'out_of_order',
+            state: state({
+              acknowledged_seq: acknowledged,
+              state_version: version,
+            }),
+          }
+        }
+        if (edit.raw === '2') {
+          version += 1
+          return {
+            request_id: command.request_id,
+            status: 'error',
+            code: 'locked',
+            state: state({
+              acknowledged_seq: acknowledged,
+              state_version: version,
+            }),
+          }
+        }
+        acknowledged = edit.edit_seq
+        version += 1
+        return replyFor(command, state({
+          acknowledged_seq: acknowledged,
+          state_version: version,
+          dirty: true,
+          save_status: 'dirty',
+        }))
+      },
+      poll: async () => ({
+        state_version: version,
+        state: state({
+          acknowledged_seq: acknowledged,
+          state_version: version,
+        }),
+      }),
+    }
+    const client = createClient(api)
+
+    await client.pollOnce()
+    await client.sendEdit(FIELD, '1')
+    const rejected = await client.sendEdit(FIELD, '2')
+    await client.sendEdit(FIELD, '3')
+
+    expect(rejected.status).toBe('error')
+    expect(rejected.code).toBe('locked')
+    const sequences = calls.map(
+      (call) => (call as { edit_seq: number }).edit_seq)
+    expect(sequences).toEqual([1, 2, 2])
+  })
 })

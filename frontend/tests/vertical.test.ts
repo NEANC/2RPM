@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
+import { nextTick } from 'vue'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import App from '../src/App.vue'
@@ -74,6 +75,19 @@ async function mountApp(api: {
   return wrapper
 }
 
+async function mountAppWithTimers(api: {
+  dispatch: (command: BridgeCommand) => Promise<unknown>
+  poll: (afterVersion: number) => Promise<unknown>
+}) {
+  vi.useFakeTimers()
+  window.pywebview = { api }
+  const wrapper = mount(App)
+  wrappers.push(wrapper)
+  await vi.advanceTimersByTimeAsync(0)
+  await nextTick()
+  return wrapper
+}
+
 function statusText(wrapper: VueWrapper) {
   return wrapper.find('.status-state').text()
 }
@@ -87,6 +101,10 @@ afterEach(() => {
     wrappers.pop()?.unmount()
   }
   delete window.pywebview
+  Object.defineProperty(document, 'hidden', {
+    configurable: true,
+    value: false,
+  })
   vi.useRealTimers()
   vi.restoreAllMocks()
 })
@@ -309,7 +327,7 @@ describe('最小纵向链路', () => {
       }),
     ]
     let index = 0
-    const wrapper = await mountApp({
+    const wrapper = await mountAppWithTimers({
       dispatch: async (command) => replyFor(command, scripts[0]),
       poll: async () => {
         const next = scripts[Math.min(index, scripts.length - 1)]
@@ -320,11 +338,74 @@ describe('最小纵向链路', () => {
 
     expect(wrapper.find('.status-file').text()).toBe('first.yaml')
 
-    await (wrapper.vm as unknown as { refresh: () => Promise<void> }).refresh()
-    await flushPromises()
+    await vi.advanceTimersByTimeAsync(220)
+    await nextTick()
     expect(wrapper.find('.status-file').text()).toBe('second.yaml')
     expect(wrapper.find('.status-file').attributes('title'))
       .toBe('D:\\Configs\\2RPM\\second.yaml')
+  })
+
+  it('轮询版本推进后状态栏随之变化', async () => {
+    let current = state({ state_version: 1, save_status: 'saved' })
+    const wrapper = await mountAppWithTimers({
+      dispatch: async (command) => replyFor(command, current),
+      poll: async () => ({
+        state_version: current.state_version,
+        state: current,
+      }),
+    })
+
+    expect(statusText(wrapper)).toBe('已保存')
+
+    current = state({ state_version: 2, dirty: true, save_status: 'dirty' })
+    await vi.advanceTimersByTimeAsync(220)
+    await nextTick()
+
+    expect(statusText(wrapper)).toBe('未保存')
+  })
+
+  it('窗口隐藏时跳过轮询', async () => {
+    Object.defineProperty(document, 'hidden', {
+      configurable: true,
+      value: true,
+    })
+    const poll = vi.fn(async () => ({
+      state_version: 1,
+      state: state(),
+    }))
+    const wrapper = await mountAppWithTimers({
+      dispatch: async (command) => replyFor(command, state()),
+      poll,
+    })
+    await nextTick()
+    const initialCalls = poll.mock.calls.length
+
+    await vi.advanceTimersByTimeAsync(600)
+    await nextTick()
+
+    expect(poll).toHaveBeenCalledTimes(initialCalls)
+    expect(wrapper.find('.status-state').exists()).toBe(true)
+  })
+
+  it('轮询请求未完成时不重叠发送', async () => {
+    let calls = 0
+    const poll = vi.fn(async () => {
+      calls += 1
+      if (calls === 1) {
+        return { state_version: 1, state: state() }
+      }
+      return new Promise(() => {})
+    })
+    const wrapper = await mountAppWithTimers({
+      dispatch: async (command) => replyFor(command, state()),
+      poll,
+    })
+
+    await vi.advanceTimersByTimeAsync(600)
+    await nextTick()
+
+    expect(poll).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('.status-state').exists()).toBe(true)
   })
 
   it('桥接缺失时显示可见提示', async () => {

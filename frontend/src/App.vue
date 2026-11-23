@@ -7,8 +7,8 @@ import {
   waitForBridge,
   type BridgeClient,
 } from './bridge/client'
+import { isDocumentKey } from './bridge/contracts'
 import type {
-  DocumentKey,
   StateView,
   TransactionView,
 } from './bridge/contracts'
@@ -52,12 +52,6 @@ function resolveTheme(): 'dark' | 'light' {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-function isDocumentKey(value: unknown): value is DocumentKey {
-  return isRecord(value)
-    && typeof value.document_id === 'string'
-    && typeof value.generation === 'number'
 }
 
 function asTransaction(
@@ -144,12 +138,6 @@ async function onConfirm(choice: string): Promise<void> {
   }
   await client.value.confirm(active, choice)
 }
-
-async function refresh(): Promise<void> {
-  await client.value?.pollOnce()
-}
-
-defineExpose({ refresh })
 </script>
 
 <template>

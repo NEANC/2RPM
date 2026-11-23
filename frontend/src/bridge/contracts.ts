@@ -60,6 +60,15 @@ export interface DocumentKey {
   generation: number
 }
 
+export function isDocumentKey(value: unknown): value is DocumentKey {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false
+  }
+  const candidate = value as Record<string, unknown>
+  return typeof candidate.document_id === 'string'
+    && typeof candidate.generation === 'number'
+}
+
 export interface FieldRef {
   path: string[]
   item_id: string | null

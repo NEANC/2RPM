@@ -1,5 +1,6 @@
 import { computed, ref, type ComputedRef, type Ref } from 'vue'
 
+import { isDocumentKey } from './contracts'
 import type {
   ActionName,
   ActionPayload,
@@ -75,12 +76,6 @@ function isInteger(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value)
 }
 
-function isDocumentKey(value: unknown): value is DocumentKey {
-  return isRecord(value)
-    && typeof value.document_id === 'string'
-    && isInteger(value.generation)
-}
-
 function isStateView(value: unknown): value is StateView {
   if (!isRecord(value)) {
     return false
@@ -138,6 +133,7 @@ export function createClient(api: BridgeApi): BridgeClient {
   let editDocument: DocumentKey | null = null
   let queue: Promise<unknown> = Promise.resolve()
   let timer: ReturnType<typeof setInterval> | null = null
+  let pollInFlight = false
 
   function enqueue<T>(job: () => Promise<T>): Promise<T> {
     const run = queue.then(job, job)
@@ -155,6 +151,12 @@ export function createClient(api: BridgeApi): BridgeClient {
     }
     editSeq += 1
     return editSeq
+  }
+
+  function syncEditCursor(snapshot: StateView): void {
+    // 后端只在成功编辑后推进 acknowledged_seq；被拒后必须回退到该序号。
+    editDocument = snapshot.document
+    editSeq = snapshot.acknowledged_seq
   }
 
   function applyState(next: StateView): void {
@@ -191,9 +193,17 @@ export function createClient(api: BridgeApi): BridgeClient {
         field,
         raw,
       }
-      const reply = parseReply(await api.dispatch(command))
-      applyState(reply.state)
-      return reply
+      try {
+        const reply = parseReply(await api.dispatch(command))
+        syncEditCursor(reply.state)
+        applyState(reply.state)
+        return reply
+      } catch (error) {
+        if (state.value !== null) {
+          syncEditCursor(state.value)
+        }
+        throw error
+      }
     })
     return job.finally(() => {
       pendingEdits.value = Math.max(0, pendingEdits.value - 1)
@@ -263,6 +273,10 @@ export function createClient(api: BridgeApi): BridgeClient {
   }
 
   async function pollOnce(): Promise<StateView | null> {
+    if (pollInFlight) {
+      return null
+    }
+    pollInFlight = true
     try {
       const afterVersion = state.value?.state_version ?? 0
       const result = parsePoll(await api.poll(afterVersion))
@@ -275,6 +289,8 @@ export function createClient(api: BridgeApi): BridgeClient {
       return result.state
     } catch {
       return null
+    } finally {
+      pollInFlight = false
     }
   }
 
@@ -283,6 +299,9 @@ export function createClient(api: BridgeApi): BridgeClient {
       return
     }
     timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) {
+        return
+      }
       void pollOnce()
     }, intervalMs)
   }
