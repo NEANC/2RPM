@@ -8,6 +8,7 @@ import threading
 from modules.config import _make_write_yaml
 from modules.config import get_default_config
 from modules.config_document import ConfigSaveError
+from modules.config_document import read_document
 from modules.config_document import save_document
 from modules.webgui.launcher import CliLocationError
 
@@ -223,6 +224,21 @@ def test_edit_before_confirm_is_stale(h):
     assert _counters(h) == before
 
 
+def test_edit_before_confirm_with_pending_revision_is_stale(h):
+    _add_unknown(h)
+    assert h.action('launch_cli').code == 'normalize_required'
+    pending_revision = h.state.launch['revision']
+    h.edit('log.max_log_files', '17')
+    before = _counters(h)
+
+    reply = h.answer('confirm', revision=pending_revision)
+
+    assert reply.status == 'error'
+    assert reply.code == 'launch_stale'
+    assert h.state.launch is None
+    assert _counters(h) == before
+
+
 def test_uppercase_suffix_saved_to_normalized_target(make_harness, tmp_path):
     path = tmp_path / 'config.YAML'
     _write_default_yaml(path)
@@ -239,6 +255,63 @@ def test_uppercase_suffix_saved_to_normalized_target(make_harness, tmp_path):
     assert h.cli.spawned[0][1] == target
     assert h.writes == 0
     assert h.total_writes == 1
+
+
+def test_existing_normalized_target_is_conflict(make_harness, tmp_path):
+    path = tmp_path / 'config.YAML'
+    _write_default_yaml(path)
+    target = tmp_path / 'config.YAML.yaml'
+    target.write_text(
+        'monitor:\n  mode: watch\n  target: existing.exe\n', encoding='utf-8')
+    original = target.read_bytes()
+    h = make_harness(path)
+
+    reply = h.action('launch_cli')
+
+    assert reply.status == 'error'
+    assert reply.code == 'conflict'
+    assert h.state.launch is None
+    assert h.cli.spawned == []
+    assert h.resolver.calls == []
+    assert target.read_bytes() == original
+
+
+def test_normalize_rebuilds_row_identity(make_harness, tmp_path):
+    path = tmp_path / 'config.yaml'
+    path.write_text('monitor:\n  target: ok.exe\n', encoding='utf-8')
+    h = make_harness(path)
+    channels_key = 'push.push_channel_settings.channels'
+    assert h.state.rows[channels_key] == ()
+
+    assert h.action('launch_cli').code == 'normalize_required'
+    reply = h.answer('confirm')
+
+    assert reply.code == 'launched'
+    disk = read_document(path)
+    channels = disk.tree['push']['push_channel_settings']['channels']
+    assert len(channels) > 0
+    assert len(h.state.rows[channels_key]) == len(channels)
+
+
+def test_unexpected_launcher_failure_clears_pending(h, monkeypatch):
+    def broken(_command, _path, *, environment=None):
+        raise RuntimeError('private-detail')
+
+    monkeypatch.setattr(
+        h.session.launch_service, '_process_launcher', broken)
+
+    reply = h.action('launch_cli')
+
+    assert reply.status == 'error'
+    assert reply.code == 'launch_failed'
+    assert h.state.launch is None
+    assert 'private-detail' not in repr(reply.state.diagnostics)
+
+    monkeypatch.setattr(
+        h.session.launch_service, '_process_launcher', h.cli)
+    again = h.action('launch_cli')
+
+    assert again.code == 'launched'
 
 
 def test_external_reload_clears_launch(h):

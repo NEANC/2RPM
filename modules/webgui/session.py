@@ -628,13 +628,16 @@ class Session:
         self._test_service.on_document_changed()
         self._launch_service.on_document_changed()
 
-    def adopt_switched(self, document, kind):
+    def adopt_switched(self, document, kind, *, reseed=None):
         """事务成功切换文档身份，重置修订、编辑序号与旧测试资源。
 
         Args:
             document: 成功读取或写入的文档。
             kind: 事务类型；另存为保留文档 ID 并只增长代次。
+            reseed: 是否重建列表行身份；None 时除另存为外都重建。
         """
+        if reseed is None:
+            reseed = kind != 'save_as'
         if kind == 'save_as':
             self._key = DocumentKey(
                 self._key.document_id, self._key.generation + 1)
@@ -667,7 +670,7 @@ class Session:
         self._preview = None
         self._diagnostics = _diagnose(
             document.tree, document.path, self._program_dir, self._rows)
-        if kind != 'save_as':
+        if reseed:
             self._seed()
         self._state_version += 1
         self._test_service.on_document_changed()

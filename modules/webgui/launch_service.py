@@ -260,7 +260,8 @@ class LaunchService:
             return self._error(request_id, 'no_transaction')
         if (command.transaction_id != pending.id
                 or command.document != session.document_key
-                or command.revision != pending.revision):
+                or command.revision != session.revision
+                or session.dirty):
             self._clear()
             return self._error(request_id, 'launch_stale')
         if command.choice not in pending.options:
@@ -356,8 +357,11 @@ class LaunchService:
         """
         session = self._session
         pending = self._pending
-        _decision, expected = classify_save_target(
+        decision, expected = classify_save_target(
             target, session.path, session.baseline_fingerprint)
+        if decision != 'install':
+            self._clear()
+            return self._error(request_id, 'conflict')
         try:
             saved = session.persistence.saver(
                 session.draft_document, target,
@@ -369,9 +373,12 @@ class LaunchService:
             session.mark_save_failed()
             self._clear()
             return self._error(request_id, 'save_failed')
+        except Exception:
+            self._clear()
+            return self._error(request_id, 'save_failed')
         self._internal_switch = True
         try:
-            session.adopt_switched(saved, 'save_as')
+            session.adopt_switched(saved, 'save_as', reseed=True)
         finally:
             self._internal_switch = False
         session.persistence.note_saved(saved.fingerprint)
@@ -459,7 +466,7 @@ class LaunchService:
             return self._error(request_id, 'launch_stale')
         self._internal_switch = True
         try:
-            session.adopt_switched(saved, 'save_as')
+            session.adopt_switched(saved, 'save_as', reseed=True)
         finally:
             self._internal_switch = False
         session.persistence.note_saved(saved.fingerprint)
@@ -489,7 +496,11 @@ class LaunchService:
             Reply: 已启动或安全拒绝结果。
         """
         session = self._session
-        identity = self._identity_provider()
+        try:
+            identity = self._identity_provider()
+        except Exception:
+            self._clear()
+            return self._error(request_id, 'launch_failed')
         if identity is None:
             self._clear()
             return self._error(request_id, 'identity_unavailable')
@@ -505,11 +516,18 @@ class LaunchService:
         except CliLocationError:
             self._clear()
             return self._error(request_id, 'cli_not_found')
+        except Exception:
+            self._clear()
+            return self._error(request_id, 'launch_failed')
         environment = None
         if getattr(sys, 'frozen', False) and identity.tool == 'PyInstaller':
             environment = {**os.environ, 'PYINSTALLER_RESET_ENVIRONMENT': '1'}
-        result = self._process_launcher(
-            command, Path(path), environment=environment)
+        try:
+            result = self._process_launcher(
+                command, Path(path), environment=environment)
+        except Exception:
+            self._clear()
+            return self._error(request_id, 'launch_failed')
         self._clear()
         if result.created:
             return self._ok(request_id, 'launched')
