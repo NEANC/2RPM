@@ -24,6 +24,11 @@ PROBE = Path(__file__).parent / 'fixtures' / 'worker_probe.py'
 REQUEST_ID = 'test-' + 'd' * 16
 DOCUMENT = DocumentKey('e' * 32, 2)
 LARGE_BYTES = 8 * 1024 * 1024
+_GRANDCHILD_HOLDER = (
+    "import subprocess, sys\n"
+    "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(3)'],"
+    " close_fds=False)\n"
+)
 
 _KERNEL32 = ctypes.WinDLL('kernel32', use_last_error=True)
 _KERNEL32.GetCurrentProcess.restype = wintypes.HANDLE
@@ -414,20 +419,19 @@ def test_cancel_sends_terminate_then_kill(make_transport, monkeypatch):
 
 def test_start_failure_after_spawn_allows_restart(
         make_transport, monkeypatch):
-    real_handle_of = transport_module._handle_of
+    real_start = threading.Thread.start
     calls = []
 
-    def flaky_handle_of(fd):
-        calls.append(fd)
-        if len(calls) == 1:
-            raise OSError('模拟句柄查询失败')
-        return real_handle_of(fd)
+    def failing_start(thread):
+        if thread.name == 'webgui-worker-io' and not calls:
+            calls.append(thread.name)
+            raise RuntimeError('模拟线程启动失败')
+        return real_start(thread)
 
-    monkeypatch.setattr(
-        transport_module, '_handle_of', flaky_handle_of)
+    monkeypatch.setattr(threading.Thread, 'start', failing_start)
     transport, results, done = make_transport('echo')
 
-    with pytest.raises(OSError):
+    with pytest.raises(RuntimeError):
         transport.start(_request())
 
     assert transport.active is False
@@ -445,15 +449,9 @@ def test_io_join_timeout_commits_failure(make_transport, monkeypatch):
     monkeypatch.setattr(transport_module, 'IO_JOIN_TIMEOUT', 0.2)
 
     def stalled_io_owner(self, generation, payload, request_fd, result_fd):
-        with self._handles_lock:
-            if self._generation == generation:
-                self._request_handle = None
         os.close(request_fd)
         release.wait(10)
-        with self._handles_lock:
-            os.close(result_fd)
-            if self._generation == generation:
-                self._result_handle = None
+        os.close(result_fd)
 
     monkeypatch.setattr(
         WorkerTransport, '_io_owner', stalled_io_owner)
@@ -483,19 +481,10 @@ def _install_stalling_io(monkeypatch, release, stall_generation=1):
         if generation != stall_generation:
             return real_io_owner(
                 self, generation, payload, request_fd, result_fd)
-        with self._handles_lock:
-            if self._generation == generation:
-                self._request_handle = None
         os.close(request_fd)
         release.wait(10)
-        with self._handles_lock:
-            os.close(result_fd)
-            if self._generation == generation:
-                self._result_handle = None
-        with self._lock:
-            if self._generation == generation:
-                self._frames = []
-                self._io_failed = True
+        os.close(result_fd)
+        self._store_io_result(generation, [], True)
 
     monkeypatch.setattr(WorkerTransport, '_io_owner', stalling_io_owner)
 
@@ -515,12 +504,68 @@ def test_retired_io_owner_does_not_touch_new_generation(
     transport.start(_request())
     release.set()
     time.sleep(0.2)
-    assert transport._result_handle is not None, '旧代际清空了新一轮结果句柄'
+    state = transport._io_thread_state
+    assert state is not None, '旧代际清除了新一轮 I/O 线程登记'
+    assert state[0] == transport._generation
 
     transport.cancel(REQUEST_ID)
 
     assert _reaped(results, done, timeout=5.0).status == 'cancelled'
     assert transport.active is False
+
+
+def test_cancel_aborts_blocked_synchronous_read(make_transport, monkeypatch):
+    monkeypatch.setattr(transport_module, 'IO_JOIN_TIMEOUT', 2.0)
+    transport, results, done = make_transport(
+        command=[sys.executable, '-c', _GRANDCHILD_HOLDER])
+
+    transport.start(_request())
+    time.sleep(0.5)
+    started = time.monotonic()
+    transport.cancel(REQUEST_ID)
+    result = _reaped(results, done, timeout=8.0)
+    elapsed = time.monotonic() - started
+
+    assert result.status == 'cancelled'
+    assert elapsed < 1.5, '取消没有解除同步读取阻塞'
+
+
+def test_cancel_targets_io_thread_synchronous_cancellation(
+        make_transport, monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        transport_module, '_cancel_thread_io', calls.append)
+    transport, results, done = make_transport('linger')
+
+    transport.start(_request())
+    assert _wait_until(lambda: transport._io_thread_state is not None)
+    thread_id = transport._io_thread_state[1]
+
+    transport.cancel(REQUEST_ID)
+
+    assert calls == [thread_id]
+    assert _reaped(results, done, timeout=5.0).status in (
+        'success', 'cancelled')
+
+
+def test_close_returns_when_io_never_finishes(make_transport, monkeypatch):
+    release = threading.Event()
+    monkeypatch.setattr(transport_module, 'IO_JOIN_TIMEOUT', 0.2)
+    monkeypatch.setattr(transport_module, 'CLOSE_TIMEOUT', 0.2)
+    _install_stalling_io(monkeypatch, release)
+    transport, results, done = make_transport('echo')
+
+    transport.start(_request())
+    assert _reaped(results, done, timeout=5.0).status == 'failure'
+
+    started = time.monotonic()
+    transport.close()
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 2.0, 'close 未在有限时间内返回'
+    assert _worker_threads(), '退役线程应仍未回收'
+    release.set()
+    assert _wait_no_worker_threads(timeout=5.0)
 
 
 def test_close_waits_for_retired_io_thread(make_transport, monkeypatch):

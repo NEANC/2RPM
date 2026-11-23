@@ -31,6 +31,7 @@ STALLED_SOLUTION = '请重启界面后再试'
 
 _CREATE_NO_WINDOW = 0x08000000
 _HANDLE_FLAG_INHERIT = 0x1
+_THREAD_TERMINATE = 0x0001
 
 _KERNEL32 = ctypes.WinDLL('kernel32', use_last_error=True)
 
@@ -54,8 +55,11 @@ _KERNEL32.SetHandleInformation.argtypes = [
 _KERNEL32.SetHandleInformation.restype = wintypes.BOOL
 _KERNEL32.CloseHandle.argtypes = [wintypes.HANDLE]
 _KERNEL32.CloseHandle.restype = wintypes.BOOL
-_KERNEL32.CancelIoEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
-_KERNEL32.CancelIoEx.restype = wintypes.BOOL
+_KERNEL32.OpenThread.argtypes = [
+    wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+_KERNEL32.OpenThread.restype = wintypes.HANDLE
+_KERNEL32.CancelSynchronousIo.argtypes = [wintypes.HANDLE]
+_KERNEL32.CancelSynchronousIo.restype = wintypes.BOOL
 
 
 def _close_handle(handle):
@@ -118,16 +122,20 @@ def _parent_fd(handle, flags):
     return msvcrt.open_osfhandle(handle, flags | os.O_BINARY)
 
 
-def _handle_of(fd):
-    """返回文件描述符对应的原始句柄。
+def _cancel_thread_io(native_id):
+    """按线程取消其阻塞中的同步管道读写。
 
     Args:
-        fd: 已打开的文件描述符。
-
-    Returns:
-        int: OS 句柄值。
+        native_id: 目标线程的原生线程号。
     """
-    return msvcrt.get_osfhandle(fd)
+    thread_handle = _KERNEL32.OpenThread(
+        _THREAD_TERMINATE, False, native_id)
+    if not thread_handle:
+        return
+    try:
+        _KERNEL32.CancelSynchronousIo(thread_handle)
+    finally:
+        _KERNEL32.CloseHandle(thread_handle)
 
 
 def _write_all(fd, data):
@@ -247,8 +255,7 @@ class WorkerTransport:
         self._closed = False
         self._frames = []
         self._io_failed = False
-        self._request_handle = None
-        self._result_handle = None
+        self._io_thread_state = None
         self._generation = 0
 
     @property
@@ -325,9 +332,6 @@ class WorkerTransport:
             name='webgui-worker-supervisor', daemon=False)
         started = []
         try:
-            with self._handles_lock:
-                self._request_handle = _handle_of(request_fd)
-                self._result_handle = _handle_of(result_fd)
             io_thread.start()
             started.append(io_thread)
             supervisor.start()
@@ -355,9 +359,6 @@ class WorkerTransport:
             for thread in started:
                 thread.join(timeout=IO_JOIN_TIMEOUT)
         else:
-            with self._handles_lock:
-                self._request_handle = None
-                self._result_handle = None
             os.close(request_fd)
             os.close(result_fd)
         with self._lock:
@@ -462,7 +463,7 @@ class WorkerTransport:
             creationflags=_CREATE_NO_WINDOW, startupinfo=startup)
 
     def _io_owner(self, generation, payload, request_fd, result_fd):
-        """唯一的写入、读取与关闭者；只在代际匹配时改写共享状态。
+        """唯一的写入、读取与关闭者；登记线程供同步 I/O 取消。
 
         Args:
             generation: 本轮启动的代际号。
@@ -470,6 +471,10 @@ class WorkerTransport:
             request_fd: 父端请求写描述符。
             result_fd: 父端结果读描述符。
         """
+        tid = threading.get_native_id()
+        with self._handles_lock:
+            if self._generation == generation:
+                self._io_thread_state = (generation, tid)
         failed = False
         frames = []
         try:
@@ -477,7 +482,7 @@ class WorkerTransport:
         except OSError:
             failed = True
         finally:
-            self._release_handle('_request_handle', request_fd, generation)
+            os.close(request_fd)
         try:
             while True:
                 message = worker_protocol.read_message(
@@ -488,31 +493,36 @@ class WorkerTransport:
         except (OSError, worker_protocol.ProtocolError):
             failed = True
         finally:
-            self._release_handle('_result_handle', result_fd, generation)
+            os.close(result_fd)
+            with self._handles_lock:
+                if self._io_thread_state == (generation, tid):
+                    self._io_thread_state = None
+        self._store_io_result(generation, frames, failed)
+
+    def _store_io_result(self, generation, frames, failed):
+        """仅当前代际可写入本轮帧与 I/O 失败标志。
+
+        Args:
+            generation: 产出结果的代际号。
+            frames: 读到的全部结果消息。
+            failed: 读写是否失败。
+        """
         with self._lock:
             if self._generation == generation:
                 self._frames = frames
                 self._io_failed = failed
 
-    def _release_handle(self, attribute, fd, generation):
-        """由所有者关闭描述符；仅当前代际清空可取消句柄登记。
+    def _cancel_io(self):
+        """中止 I/O 线程上仍在阻塞的同步读写。
 
-        Args:
-            attribute: 需要清空的原始句柄属性名。
-            fd: 待关闭的文件描述符。
-            generation: 本线程所属的代际号。
+        `CancelIoEx` 只对重叠 I/O 有效，这里按线程调用
+        `CancelSynchronousIo`，避免子进程后代持有管道写端时永久阻塞。
         """
         with self._handles_lock:
-            os.close(fd)
-            if self._generation == generation:
-                setattr(self, attribute, None)
-
-    def _cancel_io(self):
-        """中止仍在阻塞的管道读写，使 I/O 所有者可以收尾。"""
-        with self._handles_lock:
-            for handle in (self._request_handle, self._result_handle):
-                if handle:
-                    _KERNEL32.CancelIoEx(handle, None)
+            state = self._io_thread_state
+        if state is None:
+            return
+        _cancel_thread_io(state[1])
 
     def _terminate(self, process):
         """先 terminate，宽限期内未退出再 kill。
