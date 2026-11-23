@@ -129,7 +129,7 @@ def _load_identity(root):
     path = Path(root).joinpath(*BUILD_PARTS) / 'identity.json'
     try:
         text = path.read_text(encoding='utf-8')
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         raise StageError('身份文件缺失或不可读') from None
     identity = identity_from_json(text)
     if identity is None:
@@ -150,11 +150,14 @@ def _copy(source, target):
     Raises:
         StageError: 复制后摘要与源文件不一致。
     """
-    target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(source, target)
-    digest = _sha256(target)
-    if digest != _sha256(source):
-        raise StageError(f'复制后校验失败：{target.name}')
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+        digest = _sha256(target)
+        if digest != _sha256(source):
+            raise StageError(f'复制后校验失败：{target.name}')
+    except OSError:
+        raise StageError(f'无法复制构建产物：{target.name}') from None
     return {
         'name': target.name,
         'sha256': digest,
@@ -162,7 +165,28 @@ def _copy(source, target):
     }
 
 
-def _stage_directory(directory, sources, targets, record):
+def _clear_release(directory):
+    """清理 release 中可能残留的旧版本产物与清单。
+
+    Args:
+        directory: release 目录。
+    """
+    if not directory.is_dir():
+        return
+    patterns = (
+        '2RPM-GUI-PyInstaller-*.exe',
+        '2RPM-PyInstaller-*.exe',
+        'manifest.json',
+        'SHA256SUMS.txt',
+    )
+    for pattern in patterns:
+        for path in directory.glob(pattern):
+            if path.is_file():
+                path.unlink()
+
+
+def _stage_directory(directory, sources, targets, record, *,
+                     clear=False):
     """把一对产物复制到目录并写入清单与摘要表。
 
     Args:
@@ -170,10 +194,13 @@ def _stage_directory(directory, sources, targets, record):
         sources: 依次为 GUI 与 CLI 的源文件。
         targets: 依次为 GUI 与 CLI 的目标文件名。
         record: 六字段构建记录。
+        clear: 写入前是否清理旧版本产物。
 
     Returns:
         dict: 写入的清单。
     """
+    if clear:
+        _clear_release(directory)
     files = [
         _copy(source, directory / name)
         for source, name in zip(sources, targets)
@@ -234,7 +261,8 @@ def stage(root, version, *, resource_reader=None):
     if record['dirty']:
         return manifest
     _stage_directory(
-        release, sources, release_names(TOOL, record['version']), record)
+        release, sources, release_names(TOOL, record['version']), record,
+        clear=True)
     return manifest
 
 

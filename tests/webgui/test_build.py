@@ -6,6 +6,8 @@ import ast
 import hashlib
 import json
 import platform
+import shutil
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -181,6 +183,22 @@ def test_build_lock_installs_adbutils_from_source():
     assert 'adbutils==2.12.0' in lines
 
 
+def test_version_resource_round_trip_through_real_pe(tmp_path):
+    versioninfo = pytest.importorskip(
+        'PyInstaller.utils.win32.versioninfo')
+    identity = _identity(_VERSION)
+    text = build_webgui.version_resource_text(
+        identity.version, identity_to_json(identity))
+    source = tmp_path / 'version.txt'
+    source.write_text(text, encoding='utf-8')
+    info = versioninfo.load_version_info_from_text_file(str(source))
+    target = tmp_path / 'candidate.exe'
+    shutil.copyfile(sys.executable, target)
+    versioninfo.write_version_info_to_executable(str(target), info)
+
+    assert build_identity.read_identity_resource(target) == identity
+
+
 def test_read_identity_resource_reads_version_string(monkeypatch, tmp_path):
     identity = _identity(_VERSION)
     monkeypatch.setattr(build_identity, '_read_resource_bytes', lambda _path: None)
@@ -204,7 +222,7 @@ def _prepare_root(root, version, *, dirty=False):
         BuildIdentity: 与构建记录一致的身份。
     """
     build = root / 'build' / 'webgui'
-    build.mkdir(parents=True)
+    build.mkdir(parents=True, exist_ok=True)
     identity = _identity(version)
     (build / 'identity.json').write_text(
         identity_to_json(identity), encoding='utf-8')
@@ -219,7 +237,7 @@ def _prepare_root(root, version, *, dirty=False):
     (build / 'build-record.json').write_text(
         json.dumps(record), encoding='utf-8')
     dist = root / 'dist'
-    dist.mkdir()
+    dist.mkdir(exist_ok=True)
     (dist / '2RPM-GUI.exe').write_bytes(b'gui-binary')
     (dist / '2RPM.exe').write_bytes(b'cli-binary')
     return identity
@@ -273,6 +291,31 @@ def test_dirty_pair_only_stages_local(tmp_path):
     assert (base / 'local' / 'manifest.json').is_file()
     assert (base / 'local' / 'SHA256SUMS.txt').is_file()
     assert not (base / 'release').exists()
+
+
+def test_clean_stage_replaces_previous_release(tmp_path):
+    _prepare_root(tmp_path, 'v4.0.0')
+    stage_webgui.stage(
+        tmp_path, 'v4.0.0',
+        resource_reader=lambda _path: _identity('v4.0.0'))
+    identity = _prepare_root(tmp_path, 'v4.0.1')
+
+    stage_webgui.stage(
+        tmp_path, 'v4.0.1', resource_reader=lambda _path: identity)
+
+    release = tmp_path / 'staging' / 'PyInstaller' / 'release'
+    assert sorted(path.name for path in release.glob('*.exe')) == [
+        '2RPM-GUI-PyInstaller-v4.0.1.exe',
+        '2RPM-PyInstaller-v4.0.1.exe',
+    ]
+
+
+def test_stage_rejects_damaged_identity_file(tmp_path):
+    _prepare_root(tmp_path, _VERSION)
+    (tmp_path / 'build' / 'webgui' / 'identity.json').write_bytes(b'\xff')
+
+    with pytest.raises(stage_webgui.StageError):
+        stage_webgui.stage(tmp_path, _VERSION)
 
 
 def test_stage_rejects_version_mismatch(tmp_path):
@@ -453,7 +496,8 @@ def test_worker_dispatch_precedes_webview():
         for call in ast.walk(functions['_main'])
         if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
     }
-    assert ordered['_worker_entry'] < ordered['_run_gui']
+    assert (ordered['_worker_mode'] < ordered['_worker_entry']
+            < ordered['_run_gui'])
 
     run_gui_imports = {
         node.module for node in ast.walk(functions['_run_gui'])
