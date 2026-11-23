@@ -11,8 +11,6 @@ from modules.webgui import worker_protocol
 
 _HANDLE_FLAG_INHERIT = 0x1
 
-INTERNAL_MODE_PROBLEM = '测试业务尚未接入'
-INTERNAL_MODE_SOLUTION = '请稍后重试'
 INTERNAL_ERROR_PROBLEM = '测试进程内部错误'
 INTERNAL_ERROR_SOLUTION = '请重试；若问题持续，请重启界面后再试'
 
@@ -81,17 +79,29 @@ def parse_handles(argv):
 
 
 def _default_runner(request):
-    """返回尚未接入业务时的安全失败结果。
+    """把协议请求转交真实测试业务，并输出协议结果载荷。
 
     Args:
-        request: 已校验的请求。
+        request: worker_protocol.parse_request 归一化后的请求。
 
     Returns:
-        dict: 失败结果载荷。
+        dict: 与请求三元身份一致的协议结果。
     """
+    from modules.webgui import test_actions
+    from modules.webgui.contracts import DocumentKey
+    from modules.webgui.test_service import TestRequest
+
+    document = request['document']
+    test_request = TestRequest(
+        request['protocol_version'], request['request_id'],
+        DocumentKey(document['document_id'], document['generation']),
+        request['revision'], request['config'], request['config_dir'],
+        request['session_dir'], request['kind'], request['parameters'])
+    result = test_actions.run_test(test_request)
     return worker_protocol.build_result(
-        request, 'failure',
-        problem=INTERNAL_MODE_PROBLEM, solution=INTERNAL_MODE_SOLUTION)
+        request, result.status, problem=result.problem,
+        solution=result.solution, preview_id=result.preview_id,
+        upload_url=result.upload_url, channels=result.channels)
 
 
 def _close_stream(stream):
@@ -109,7 +119,7 @@ def main(request_handle, result_handle, *, runner=None):
     Args:
         request_handle: 请求管道读端句柄号。
         result_handle: 结果管道写端句柄号。
-        runner: 测试注入的请求处理器；默认返回业务未接入的失败结果。
+        runner: 测试注入的请求处理器；默认转交真实测试业务。
 
     Returns:
         int: 0 表示写出结果，非 0 表示协议或 I/O 失败。
