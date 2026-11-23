@@ -440,14 +440,16 @@ def test_io_join_timeout_commits_failure(make_transport, monkeypatch):
     release = threading.Event()
     monkeypatch.setattr(transport_module, 'IO_JOIN_TIMEOUT', 0.2)
 
-    def stalled_io_owner(self, payload, request_fd, result_fd):
+    def stalled_io_owner(self, generation, payload, request_fd, result_fd):
         with self._handles_lock:
-            self._request_handle = None
+            if self._generation == generation:
+                self._request_handle = None
         os.close(request_fd)
         release.wait(10)
         with self._handles_lock:
-            self._result_handle = None
-        os.close(result_fd)
+            os.close(result_fd)
+            if self._generation == generation:
+                self._result_handle = None
 
     monkeypatch.setattr(
         WorkerTransport, '_io_owner', stalled_io_owner)
@@ -461,6 +463,79 @@ def test_io_join_timeout_commits_failure(make_transport, monkeypatch):
     assert transport.active is False
     release.set()
     assert _wait_until(lambda: not _worker_threads(), timeout=5.0)
+
+
+def _install_stalling_io(monkeypatch, release, stall_generation=1):
+    """让指定代际的 I/O 所有者卡住，其余代际走真实实现。
+
+    Args:
+        monkeypatch: pytest 的猴子补丁对象。
+        release: 测试用来放行卡住线程的事件。
+        stall_generation: 需要卡住的代际号。
+    """
+    real_io_owner = WorkerTransport._io_owner
+
+    def stalling_io_owner(self, generation, payload, request_fd, result_fd):
+        if generation != stall_generation:
+            return real_io_owner(
+                self, generation, payload, request_fd, result_fd)
+        with self._handles_lock:
+            if self._generation == generation:
+                self._request_handle = None
+        os.close(request_fd)
+        release.wait(10)
+        with self._handles_lock:
+            os.close(result_fd)
+            if self._generation == generation:
+                self._result_handle = None
+        with self._lock:
+            if self._generation == generation:
+                self._frames = []
+                self._io_failed = True
+
+    monkeypatch.setattr(WorkerTransport, '_io_owner', stalling_io_owner)
+
+
+def test_retired_io_owner_does_not_touch_new_generation(
+        make_transport, monkeypatch):
+    release = threading.Event()
+    monkeypatch.setattr(transport_module, 'IO_JOIN_TIMEOUT', 0.2)
+    _install_stalling_io(monkeypatch, release)
+    transport, results, done = make_transport('delay')
+
+    transport.start(_request())
+    assert _reaped(results, done, timeout=5.0).status == 'failure'
+    results.clear()
+    done.clear()
+
+    transport.start(_request())
+    release.set()
+    time.sleep(0.2)
+    assert transport._result_handle is not None, '旧代际清空了新一轮结果句柄'
+
+    transport.cancel(REQUEST_ID)
+
+    assert _reaped(results, done, timeout=5.0).status == 'cancelled'
+    assert transport.active is False
+
+
+def test_close_waits_for_retired_io_thread(make_transport, monkeypatch):
+    release = threading.Event()
+    monkeypatch.setattr(transport_module, 'IO_JOIN_TIMEOUT', 0.2)
+    _install_stalling_io(monkeypatch, release)
+    transport, results, done = make_transport('echo')
+
+    transport.start(_request())
+    assert _reaped(results, done, timeout=5.0).status == 'failure'
+
+    closer = threading.Thread(target=transport.close, name='closer')
+    closer.start()
+    time.sleep(0.3)
+    assert closer.is_alive(), 'close 未等待退役的 I/O 线程'
+
+    release.set()
+    closer.join(5.0)
+    assert not closer.is_alive()
 
 
 def test_pipe_inheritance_failure_releases_parent_handles(

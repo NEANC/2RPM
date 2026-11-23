@@ -249,6 +249,7 @@ class WorkerTransport:
         self._io_failed = False
         self._request_handle = None
         self._result_handle = None
+        self._generation = 0
 
     @property
     def active(self):
@@ -290,7 +291,10 @@ class WorkerTransport:
             self._delivered = False
             self._frames = []
             self._io_failed = False
-            self._threads = []
+            self._threads = [thread for thread in self._threads
+                             if thread.is_alive()]
+            self._generation += 1
+            generation = self._generation
         try:
             payload = worker_protocol.encode_message(
                 worker_protocol.build_request(request))
@@ -312,10 +316,12 @@ class WorkerTransport:
         for handle in child_handles:
             _close_handle(handle)
         io_thread = threading.Thread(
-            target=self._io_owner, args=(payload, request_fd, result_fd),
+            target=self._io_owner,
+            args=(generation, payload, request_fd, result_fd),
             name='webgui-worker-io', daemon=False)
         supervisor = threading.Thread(
-            target=self._supervise, args=(request, process, io_thread),
+            target=self._supervise,
+            args=(request, process, io_thread, generation),
             name='webgui-worker-supervisor', daemon=False)
         started = []
         try:
@@ -331,7 +337,7 @@ class WorkerTransport:
             raise
         with self._lock:
             self._process = process
-            self._threads = [io_thread, supervisor]
+            self._threads.extend([io_thread, supervisor])
 
     def _abort_start(self, process, request_fd, result_fd, started):
         """启动后段失败时杀死进程、收尾 I/O 并复位为可再次启动。
@@ -357,7 +363,6 @@ class WorkerTransport:
         with self._lock:
             self._request = None
             self._process = None
-            self._threads = []
             self._frames = []
             self._io_failed = False
 
@@ -456,10 +461,11 @@ class WorkerTransport:
             stderr=subprocess.DEVNULL, close_fds=True,
             creationflags=_CREATE_NO_WINDOW, startupinfo=startup)
 
-    def _io_owner(self, payload, request_fd, result_fd):
-        """唯一的写入、读取与关闭者；不投递终态。
+    def _io_owner(self, generation, payload, request_fd, result_fd):
+        """唯一的写入、读取与关闭者；只在代际匹配时改写共享状态。
 
         Args:
+            generation: 本轮启动的代际号。
             payload: 已编码的请求帧。
             request_fd: 父端请求写描述符。
             result_fd: 父端结果读描述符。
@@ -471,7 +477,7 @@ class WorkerTransport:
         except OSError:
             failed = True
         finally:
-            self._release_handle('_request_handle', request_fd)
+            self._release_handle('_request_handle', request_fd, generation)
         try:
             while True:
                 message = worker_protocol.read_message(
@@ -482,21 +488,24 @@ class WorkerTransport:
         except (OSError, worker_protocol.ProtocolError):
             failed = True
         finally:
-            self._release_handle('_result_handle', result_fd)
+            self._release_handle('_result_handle', result_fd, generation)
         with self._lock:
-            self._frames = frames
-            self._io_failed = failed
+            if self._generation == generation:
+                self._frames = frames
+                self._io_failed = failed
 
-    def _release_handle(self, attribute, fd):
-        """由所有者关闭描述符并清除可取消句柄登记。
+    def _release_handle(self, attribute, fd, generation):
+        """由所有者关闭描述符；仅当前代际清空可取消句柄登记。
 
         Args:
             attribute: 需要清空的原始句柄属性名。
             fd: 待关闭的文件描述符。
+            generation: 本线程所属的代际号。
         """
         with self._handles_lock:
             os.close(fd)
-            setattr(self, attribute, None)
+            if self._generation == generation:
+                setattr(self, attribute, None)
 
     def _cancel_io(self):
         """中止仍在阻塞的管道读写，使 I/O 所有者可以收尾。"""
@@ -524,13 +533,14 @@ class WorkerTransport:
                 pass
             process.wait()
 
-    def _supervise(self, request, process, io_thread):
+    def _supervise(self, request, process, io_thread, generation):
         """等待取消或自然退出，再完成 I/O 收尾并提交唯一终态。
 
         Args:
             request: 已固定的测试请求。
             process: worker 进程。
             io_thread: I/O 所有者线程。
+            generation: 本轮启动的代际号。
         """
         while True:
             with self._lock:
@@ -550,9 +560,12 @@ class WorkerTransport:
             io_failed = self._io_failed
         exit_code = process.returncode
         process = None
-        self._commit(request, frames, io_failed or stalled, exit_code, stalled)
+        self._commit(
+            request, frames, io_failed or stalled, exit_code, stalled,
+            generation)
 
-    def _commit(self, request, frames, io_failed, exit_code, stalled=False):
+    def _commit(self, request, frames, io_failed, exit_code, stalled=False,
+                generation=None):
         """在进程退出与 I/O 收尾后投递唯一终态。
 
         Args:
@@ -561,15 +574,15 @@ class WorkerTransport:
             io_failed: 读写是否失败。
             exit_code: 子进程退出码。
             stalled: I/O 所有者是否在超时后仍未收尾。
+            generation: 本轮启动的代际号；不匹配时不再提交。
         """
         with self._lock:
-            if self._delivered:
+            if self._delivered or self._generation != generation:
                 return
             self._delivered = True
             cancelled = self._cancel_requested
             self._request = None
             self._process = None
-            self._threads = []
             callback = self.on_reaped
         result = _terminal_result(
             request, frames, io_failed, exit_code, cancelled, stalled)
