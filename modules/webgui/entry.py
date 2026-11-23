@@ -128,7 +128,7 @@ def _worker_entry(argv, worker_runner):
         worker_runner: 测试注入的 worker 入口。
 
     Returns:
-        int: worker 返回码；实现缺失时返回非零。
+        int: worker 返回码；实现缺失或参数无效时返回非零。
     """
     if worker_runner is not None:
         return worker_runner(list(argv))
@@ -141,7 +141,12 @@ def _worker_entry(argv, worker_runner):
     if main is None:
         _write_stderr('内部 worker 模式尚未就绪\n')
         return _EXIT_WORKER_PENDING
-    return int(main(list(argv)))
+    try:
+        request_handle, result_handle = worker.parse_handles(list(argv))
+    except ValueError:
+        _write_stderr('内部 worker 参数无效\n')
+        return _EXIT_USAGE
+    return int(main(request_handle, result_handle))
 
 
 def _open_document(config_path):
@@ -187,23 +192,24 @@ def _build_resources():
     return Resources(preview_root=_preview_root())
 
 
-def _create_session(document, resources):
+def _create_session(document, resources, test_worker=None):
     """用与资源登记相同的会话目录创建图形会话。
 
     Args:
         document: 初始配置文档。
         resources: 已绑定预览根目录的资源对象。
+        test_worker: 真实 worker 传输；测试可注入替身。
 
     Returns:
         Session: 测试服务与预览登记共用同一会话目录。
     """
     return Session(
         document, program_dir=get_program_directory(),
-        session_dir=resources.preview_root)
+        session_dir=resources.preview_root, test_worker=test_worker)
 
 
 def _run_gui(config_path):
-    """组装会话、调度器、桥接与宿主，并在退出后回收调度器。
+    """组装会话、调度器、桥接与宿主，并在退出后回收 worker 与调度器。
 
     Args:
         config_path: 用户指定的配置路径。
@@ -212,6 +218,7 @@ def _run_gui(config_path):
         int: 进程返回码。
     """
     from modules.webgui.host import Host
+    from modules.webgui.worker_transport import WorkerTransport
 
     try:
         document = _open_document(config_path)
@@ -219,13 +226,16 @@ def _run_gui(config_path):
         _write_stderr('无法读取配置文件，请检查路径与内容\n')
         return _EXIT_FAILED
     resources = _build_resources()
+    transport = WorkerTransport()
     try:
-        session = _create_session(document, resources)
+        session = _create_session(document, resources, transport)
         dispatcher = Dispatcher(session)
+        transport.on_reaped = dispatcher.post
         bridge = Bridge(dispatcher, resources)
         try:
             Host(session, resources).run(bridge)
         finally:
+            transport.close()
             dispatcher.close()
     finally:
         shutil.rmtree(resources.preview_root, ignore_errors=True)
