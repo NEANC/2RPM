@@ -33,6 +33,26 @@ const items = computed<
 const targetIds = computed(() => rows.value[TARGET_KEY] ?? [])
 const imageHostIds = computed(() => rows.value[IMAGE_HOST_KEY] ?? [])
 
+const test = computed(() => state.value?.test ?? null)
+const testInProgress = computed(() => {
+  const stage = test.value?.stage
+  return stage === 'preparing'
+    || stage === 'running'
+    || stage === 'reaping'
+})
+
+/** 判断测试入口是否因其他测试占用而禁用；同类结果可恢复时保留可用。 */
+function testEntryDisabled(kind: 'capture' | 'upload'): boolean {
+  const current = test.value
+  if (current === null || !testInProgress.value) {
+    return false
+  }
+  if (current.kind !== kind) {
+    return true
+  }
+  return !(current.active || current.result !== null)
+}
+
 const imageHostProviders = computed<string[]>(() => {
   const pageData = props.client.state.value?.page_data ?? {}
   const list = pageData.image_host_providers
@@ -140,6 +160,7 @@ useFieldFocus({ page: 'screenshot', root })
           class="button button-secondary"
           type="button"
           data-action="capture_test"
+          :disabled="testEntryDisabled('capture')"
           @click="openTest('capture')"
         >
           截图测试
@@ -148,6 +169,7 @@ useFieldFocus({ page: 'screenshot', root })
           class="button button-secondary"
           type="button"
           data-action="upload_test"
+          :disabled="testEntryDisabled('upload')"
           @click="openTest('upload')"
         >
           上传测试

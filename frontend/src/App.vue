@@ -248,6 +248,7 @@ const testConfirming = computed<TestView | null>(() => {
   if (current === null
       || current.stage !== 'preparing'
       || current.phase === null
+      || current.options.length === 0
       || !TEST_CONFIRM_PHASES.includes(current.phase)) {
     return null
   }
@@ -337,7 +338,8 @@ watch(notifySuccessId, (requestId) => {
 watch(
   () => requestedKind.value !== null
     || testTransaction.value !== null
-    || resultOpen.value,
+    || resultOpen.value
+    || launch.value !== null,
   (open) => {
     pageModalOpen.value = open
   },

@@ -185,6 +185,63 @@ describe('测试选择弹窗', () => {
     expect(dialog.find('[data-test-start]').exists()).toBe(false)
   })
 
+  it('补存等待不渲染空选项确认框，仍可取消', async () => {
+    const onAction: FakeActionOverride = (command) => {
+      if (command.type === 'action' && command.name === 'prepare_test') {
+        return {
+          test: preparing('capture', 'awaiting_save', { options: [] }),
+        }
+      }
+      if (command.type === 'action' && command.name === 'cancel_test') {
+        return { test: null }
+      }
+      return null
+    }
+    const mounted = await mountApp({ state: makeState(), onAction })
+    await openPage(mounted, 'screenshot')
+    await mounted.wrapper.find('button[data-action="capture_test"]')
+      .trigger('click')
+    await settle()
+
+    const dialog = mounted.wrapper.find('[data-test-dialog="capture"]')
+    expect(dialog.exists()).toBe(true)
+    expect(dialog.text()).toContain('正在保存配置')
+    expect(mounted.wrapper.text()).not.toContain('测试确认')
+
+    await dialog.find('[data-test-cancel]').trigger('click')
+    await settle()
+
+    expect(namedActions(mounted.calls, 'cancel_test')).toHaveLength(1)
+    expect(mounted.wrapper.find('[data-test-dialog="capture"]').exists())
+      .toBe(false)
+  })
+
+  it('取消选择图片保持未选择且不提示失败', async () => {
+    const onAction: FakeActionOverride = (command) => {
+      if (command.type === 'action' && command.name === 'prepare_test') {
+        return { test: preparing('upload', 'awaiting_parameters') }
+      }
+      return null
+    }
+    const mounted = await mountApp({
+      state: makeState(),
+      onAction,
+      chooseImage: async () => null,
+    })
+    await openPage(mounted, 'screenshot')
+    await mounted.wrapper.find('button[data-action="upload_test"]')
+      .trigger('click')
+    await settle()
+
+    const dialog = mounted.wrapper.find('[data-test-dialog="upload"]')
+    await dialog.find('[data-test-image-button]').trigger('click')
+    await settle()
+
+    expect(mounted.wrapper.text()).not.toContain('无法选择图片')
+    expect(dialog.find('[data-test-start]').attributes('disabled'))
+      .toBeDefined()
+  })
+
   it('上传按顺序列出图床，校验图片并发送精确参数', async () => {
     const onAction: FakeActionOverride = (command) => {
       if (command.type !== 'action') {
@@ -351,6 +408,50 @@ describe('测试结果弹窗', () => {
 
   it('运行中关闭只隐藏，再次点击页顶按钮恢复且不重复执行', async () => {
     let view = makeTestView({
+      active: true,
+      stage: 'running',
+      kind: 'capture',
+      request_id: 'req-1',
+    })
+    const onAction: FakeActionOverride = (command) => {
+      if (command.type !== 'action') {
+        return null
+      }
+      if (command.name === 'hide_result') {
+        view = { ...view, visible: false }
+        return { test: view }
+      }
+      if (command.name === 'show_result') {
+        view = { ...view, visible: true }
+        return { test: view }
+      }
+      return null
+    }
+    const mounted = await mountApp({
+      state: makeState({ test: view }),
+      onAction,
+    })
+    expect(mounted.wrapper.find('[data-test-result]').exists()).toBe(true)
+    expect(mounted.wrapper.find('[data-test-status]').text())
+      .toContain('测试运行中')
+
+    await mounted.wrapper.find('[data-test-close]').trigger('click')
+    await settle()
+    expect(namedActions(mounted.calls, 'hide_result')).toHaveLength(1)
+    expect(namedActions(mounted.calls, 'cancel_test')).toHaveLength(0)
+    expect(mounted.wrapper.find('[data-test-result]').exists()).toBe(false)
+
+    await openPage(mounted, 'screenshot')
+    await mounted.wrapper.find('button[data-action="capture_test"]')
+      .trigger('click')
+    await settle()
+
+    expect(namedActions(mounted.calls, 'prepare_test')).toHaveLength(0)
+    expect(mounted.wrapper.find('[data-test-result]').exists()).toBe(true)
+  })
+
+  it('结果弹窗关闭只隐藏，重开后仍显示同一结果', async () => {
+    let view = makeTestView({
       stage: 'idle',
       kind: 'capture',
       visible: true,
@@ -394,6 +495,73 @@ describe('测试结果弹窗', () => {
     expect(namedActions(mounted.calls, 'prepare_test')).toHaveLength(0)
     expect(namedActions(mounted.calls, 'show_result')).toHaveLength(1)
     expect(mounted.wrapper.find('[data-test-result]').exists()).toBe(true)
+  })
+
+  it('文档切换后结果弹窗与测试状态清除', async () => {
+    const onAction: FakeActionOverride = (command) => {
+      if (command.type === 'action' && command.name === 'launch_cli') {
+        return {
+          test: null,
+          document: { document_id: 'doc-1', generation: 2 },
+        }
+      }
+      return null
+    }
+    const mounted = await mountApp({
+      state: makeState({
+        test: makeTestView({
+          stage: 'idle',
+          kind: 'capture',
+          visible: true,
+          result: makeTestResult({ kind: 'capture', status: 'success' }),
+        }),
+      }),
+      onAction,
+    })
+    expect(mounted.wrapper.find('[data-test-result]').exists()).toBe(true)
+
+    await mounted.wrapper.find('button[data-action="launch_cli"]')
+      .trigger('click')
+    await settle()
+
+    expect(mounted.wrapper.find('[data-test-result]').exists()).toBe(false)
+    expect(mounted.wrapper.find('[data-test-dialog]').exists()).toBe(false)
+  })
+
+  it('测试进行中禁用其他测试入口', async () => {
+    const mounted = await mountApp({
+      state: makeState(running('capture')),
+    })
+    await openPage(mounted, 'screenshot')
+
+    const capture = mounted.wrapper.find('button[data-action="capture_test"]')
+    const upload = mounted.wrapper.find('button[data-action="upload_test"]')
+    expect(capture.attributes('disabled')).toBeUndefined()
+    expect(upload.attributes('disabled')).toBeDefined()
+
+    await openPage(mounted, 'push')
+    expect(mounted.wrapper.find('button[data-action="notify_test"]')
+      .attributes('disabled')).toBeDefined()
+  })
+
+  it('结果弹窗期间 Ctrl+S 不保存', async () => {
+    const mounted = await mountApp({
+      state: makeState({
+        test: makeTestView({
+          stage: 'idle',
+          kind: 'capture',
+          visible: true,
+          result: makeTestResult({ kind: 'capture', status: 'failure' }),
+        }),
+      }),
+    })
+    expect(mounted.wrapper.find('[data-test-result]').exists()).toBe(true)
+
+    pressCtrlS()
+    await settle()
+
+    expect(namedActions(mounted.calls, 'save')).toHaveLength(0)
+    expect(mounted.wrapper.text()).toContain('请先处理当前对话框')
   })
 
   it('重试回到选择弹窗并清空旧参数', async () => {

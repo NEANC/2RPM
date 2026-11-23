@@ -65,14 +65,20 @@ const items = computed<
 
 const channelIds = computed(() => rows.value[CHANNEL_KEY] ?? [])
 
-const notifyBusy = computed(() => {
+const testInProgress = computed(() => {
   const test = state.value?.test
-  if (test === null || test === undefined || test.kind !== 'notify') {
+  if (test === null || test === undefined) {
     return false
   }
   return test.stage === 'preparing'
     || test.stage === 'running'
     || test.stage === 'reaping'
+})
+
+const notifyBusy = computed(() => {
+  const test = state.value?.test
+  return test !== null && test !== undefined
+    && test.kind === 'notify' && testInProgress.value
 })
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -205,9 +211,9 @@ function deleteChannel(itemId: string): void {
   void runList('list_delete', { list: 'channels', item_id: itemId })
 }
 
-/** 无通道时只提示，不发起通知测试。 */
+/** 无通道或其他测试占用时只提示，不发起通知测试。 */
 function startNotifyTest(): void {
-  if (notifyBusy.value) {
+  if (testInProgress.value) {
     return
   }
   if (channelIds.value.length === 0) {
@@ -300,7 +306,7 @@ onBeforeUnmount(() => {
           class="button button-secondary"
           type="button"
           data-action="notify_test"
-          :disabled="notifyBusy"
+          :disabled="testInProgress"
           @click="startNotifyTest"
         >
           {{ notifyBusy ? '发送中…' : '通知测试' }}

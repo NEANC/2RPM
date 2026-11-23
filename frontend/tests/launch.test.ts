@@ -27,6 +27,16 @@ function confirmCalls(calls: BridgeCommand[]): ConfirmCommand[] {
     (command): command is ConfirmCommand => command.type === 'confirm')
 }
 
+function pressCtrlS(): KeyboardEvent {
+  const event = new KeyboardEvent('keydown', {
+    key: 's',
+    ctrlKey: true,
+    cancelable: true,
+  })
+  window.dispatchEvent(event)
+  return event
+}
+
 const CODE_MESSAGES: ReadonlyArray<[string, string]> = [
   ['launched', '已创建 CLI 进程'],
   ['launch_failed', '无法创建 CLI 进程'],
@@ -133,6 +143,27 @@ describe('启动 CLI', () => {
     expect(confirms[0].choice).toBe('confirm')
     expect(mounted.wrapper.find('[data-launch-dialog]').exists()).toBe(false)
     expect(mounted.wrapper.text()).toContain('已创建 CLI 进程')
+  })
+
+  it('规范化确认期间 Ctrl+S 不保存', async () => {
+    const mounted = await mountApp({
+      state: makeState({
+        launch: makeLaunchView({
+          phase: 'awaiting_normalize',
+          transaction_id: 'launch-tx',
+          options: ['confirm', 'cancel'],
+          changes: [],
+        }),
+      }),
+    })
+    await settle()
+    expect(mounted.wrapper.find('[data-launch-dialog]').exists()).toBe(true)
+
+    pressCtrlS()
+    await settle()
+
+    expect(namedActions(mounted.calls, 'save')).toHaveLength(0)
+    expect(mounted.wrapper.text()).toContain('请先处理当前对话框')
   })
 
   it('规范化取消发送 cancel 且不提示启动成功', async () => {

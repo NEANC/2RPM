@@ -193,7 +193,6 @@ async function chooseImage(): Promise<void> {
   const picked = await props.client.chooseImage()
   if (picked === null) {
     imagePath.value = ''
-    message.value = '无法选择图片'
     return
   }
   if (!IMAGE_PATTERN.test(picked)) {
