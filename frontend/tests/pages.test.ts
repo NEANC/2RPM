@@ -1,0 +1,483 @@
+import { afterEach, describe, expect, it } from 'vitest'
+
+import type { BridgeCommand } from '../src/bridge/contracts'
+import { fieldKey } from '../src/composables/useDraft'
+import { activePage } from '../src/shell'
+import {
+  cleanupApps,
+  makePageData,
+  makeState,
+  makeSummary,
+  mountApp,
+  settle,
+} from './fixtures'
+
+type ActionCommand = Extract<BridgeCommand, { type: 'action' }>
+
+function actionCalls(calls: BridgeCommand[]): ActionCommand[] {
+  return calls.filter(
+    (command): command is ActionCommand => command.type === 'action')
+}
+
+function namedActions(
+  calls: BridgeCommand[],
+  name: string,
+): ActionCommand[] {
+  return actionCalls(calls).filter((command) => command.name === name)
+}
+
+function pressCtrlS(): KeyboardEvent {
+  const event = new KeyboardEvent('keydown', {
+    key: 's',
+    ctrlKey: true,
+    cancelable: true,
+  })
+  window.dispatchEvent(event)
+  return event
+}
+
+afterEach(() => {
+  cleanupApps()
+})
+
+describe('七页外壳', () => {
+  it('侧栏七页、设置固定在底部、配置组可展开并切换页面可见性', async () => {
+    const { wrapper } = await mountApp({ state: makeState() })
+
+    const pages = wrapper.findAll('button[data-page]')
+    expect(pages.map((button) => button.attributes('data-page'))).toEqual([
+      'home',
+      'monitor',
+      'screenshot',
+      'push',
+      'external',
+      'logs',
+      'settings',
+    ])
+    expect(wrapper.find('button[data-page="settings"]').classes())
+      .toContain('nav-bottom')
+
+    const group = wrapper.find('[data-config-group]')
+    expect(group.findAll('button[data-page]').map(
+      (button) => button.attributes('data-page'),
+    )).toEqual(['monitor', 'screenshot', 'push', 'external', 'logs'])
+
+    expect(wrapper.find('[data-page-root="home"]').isVisible()).toBe(true)
+    await wrapper.find('button[data-page="logs"]').trigger('click')
+    await settle()
+    expect(wrapper.find('[data-page-root="home"]').isVisible()).toBe(false)
+    expect(wrapper.find('[data-page-root="logs"]').isVisible()).toBe(true)
+
+    await group.find('button').trigger('click')
+    await settle()
+    expect(group.find('button[data-page="monitor"]').isVisible()).toBe(false)
+  })
+
+  it('切页保留未提交的输入', async () => {
+    const { wrapper } = await mountApp({ state: makeState() })
+
+    const input = wrapper.find('input[data-field="monitor.common.max_wait"]')
+    await input.setValue('42')
+    await settle()
+
+    await wrapper.find('button[data-page="home"]').trigger('click')
+    await settle()
+    await wrapper.find('button[data-page="monitor"]').trigger('click')
+    await settle()
+
+    expect((input.element as HTMLInputElement).value).toBe('42')
+  })
+})
+
+describe('设置页', () => {
+  it('深色模式与自动保存通过 set_preferences 提交且无材质下拉', async () => {
+    const { wrapper, calls } = await mountApp({
+      state: makeState(),
+      onAction: (command) => {
+        if (command.type !== 'action' || command.name !== 'set_preferences') {
+          return null
+        }
+        const payload = command.payload as {
+          theme: 'dark' | 'light'
+          auto_save: boolean
+        }
+        return {
+          page_data: makePageData({
+            preferences: {
+              theme: payload.theme,
+              auto_save: payload.auto_save,
+            },
+          }),
+        }
+      },
+    })
+
+    await wrapper.find('button[data-page="settings"]').trigger('click')
+    await settle()
+    const page = wrapper.find('[data-page-root="settings"]')
+
+    const themeSwitch = page.find('[data-preference="theme"]')
+    expect((themeSwitch.element as HTMLInputElement).checked).toBe(true)
+    await themeSwitch.setValue(false)
+    await settle()
+
+    const themeCall = namedActions(calls, 'set_preferences').at(-1)
+    expect(themeCall?.payload).toEqual({ theme: 'light', auto_save: false })
+    expect(wrapper.find('.app').attributes('data-theme')).toBe('light')
+
+    const autoSwitch = page.find('[data-preference="auto_save"]')
+    await autoSwitch.setValue(true)
+    await settle()
+
+    const autoCall = namedActions(calls, 'set_preferences').at(-1)
+    expect(autoCall?.payload).toEqual({ theme: 'light', auto_save: true })
+    expect(page.find('select').exists()).toBe(false)
+  })
+
+  it.each(['dark', 'light'] as const)(
+    '主题来自页面偏好的 %s 值',
+    async (theme) => {
+      const { wrapper } = await mountApp({
+        state: makeState({
+          page_data: makePageData({
+            preferences: { theme, auto_save: false },
+          }),
+        }),
+      })
+      expect(wrapper.find('.app').attributes('data-theme')).toBe(theme)
+    },
+  )
+})
+
+describe('日志页', () => {
+  it('三个字段、目录提示、打开目录与目录选择器', async () => {
+    const { wrapper, calls } = await mountApp({ state: makeState() })
+    await wrapper.find('button[data-page="logs"]').trigger('click')
+    await settle()
+    const page = wrapper.find('[data-page-root="logs"]')
+
+    expect(page.find('input[data-field="log.log_directory"]').exists())
+      .toBe(true)
+    expect(page.find('input[data-field="log.max_log_files"]').exists())
+      .toBe(true)
+    expect(page.find('input[data-field="log.retention_days"]').exists())
+      .toBe(true)
+    expect(page.text()).toContain('相对路径以程序目录为起点')
+
+    await page.find('button[data-action="open_log_dir"]').trigger('click')
+    await settle()
+    expect(namedActions(calls, 'open_log_dir')).toHaveLength(1)
+
+    await page.find('button[data-action="select_path"]').trigger('click')
+    await settle()
+    const select = namedActions(calls, 'select_path').at(-1)
+    expect(select?.payload).toEqual({
+      purpose: 'directory',
+      field: { path: ['log', 'log_directory'], item_id: null },
+    })
+  })
+})
+
+describe('外部程序页', () => {
+  it('三个文件字段、阈值字段与文件选择器，且不含旧字段', async () => {
+    const { wrapper, calls } = await mountApp({ state: makeState() })
+    await wrapper.find('button[data-page="external"]').trigger('click')
+    await settle()
+    const page = wrapper.find('[data-page-root="external"]')
+
+    expect(page.find('input[data-field="external.on_end"]').exists()).toBe(true)
+    expect(page.find('input[data-field="external.on_timeout"]').exists())
+      .toBe(true)
+    expect(page.find('input[data-field="external.on_wait_timeout"]').exists())
+      .toBe(true)
+    expect(page.find('input[data-field="monitor.common.timeout_threshold"]')
+      .exists()).toBe(true)
+    expect(page.find('input[data-field="external.timeout_threshold"]').exists())
+      .toBe(false)
+
+    await page.find('button[data-action="select_path"]').trigger('click')
+    await settle()
+    const select = namedActions(calls, 'select_path').at(-1)
+    expect(select?.payload).toEqual({
+      purpose: 'file',
+      field: { path: ['external', 'on_end'], item_id: null },
+    })
+  })
+})
+
+describe('监视页', () => {
+  it('分段控件写入运行方式，目标类型切换发出动作', async () => {
+    const { wrapper, calls } = await mountApp({
+      state: makeState(),
+      onAction: (command) => {
+        if (command.type !== 'action'
+            || command.name !== 'monitor_target_kind') {
+          return null
+        }
+        const payload = command.payload as { kind: 'file' | 'task' }
+        return {
+          page_data: makePageData({
+            summary: makeSummary({
+              monitor: {
+                mode: '等待目标运行',
+                kind: payload.kind,
+                target: '已配置',
+                max_wait: '已配置',
+              },
+            }),
+          }),
+        }
+      },
+    })
+    await wrapper.find('button[data-page="monitor"]').trigger('click')
+    await settle()
+    const page = wrapper.find('[data-page-root="monitor"]')
+
+    await page.find('button[data-mode="launch"]').trigger('click')
+    await settle()
+    const modeEdit = calls.find(
+      (command): command is Extract<BridgeCommand, { type: 'edit' }> =>
+        command.type === 'edit'
+        && fieldKey(command.field) === 'monitor.mode')
+    expect(modeEdit?.raw).toBe('launch')
+
+    await page.find(
+      'button[data-action="monitor_target_kind"][data-kind="task"]',
+    ).trigger('click')
+    await settle()
+
+    const kindCall = namedActions(calls, 'monitor_target_kind').at(-1)
+    expect(kindCall?.payload).toEqual({ kind: 'task' })
+    expect(page.text()).toContain('计划任务完整路径')
+    expect(page.find('input[data-field="monitor.target"]').exists()).toBe(true)
+  })
+
+  it('程序文件目标放大镜发出文件选择请求', async () => {
+    const { wrapper, calls } = await mountApp({ state: makeState() })
+    await wrapper.find('button[data-page="monitor"]').trigger('click')
+    await settle()
+    const page = wrapper.find('[data-page-root="monitor"]')
+
+    await page.find('button[data-action="select_path"]').trigger('click')
+    await settle()
+    const select = namedActions(calls, 'select_path').at(-1)
+    expect(select?.payload).toEqual({
+      purpose: 'file',
+      field: { path: ['monitor', 'target'], item_id: null },
+    })
+  })
+
+  it('隐藏字段不渲染控件，只提示在 YAML 中编辑', async () => {
+    const diagnostics = [
+      {
+        kind: 'issue',
+        path: ['monitor', 'launch', 'cwd'],
+        code: 'cwd',
+        severity: 'warning',
+        message: '启动工作目录',
+        page: 'monitor',
+        item_id: null,
+        hidden: true,
+      },
+      {
+        kind: 'issue',
+        path: ['push', 'templates', 'on_end', 'capture_screenshot'],
+        code: 'capture',
+        severity: 'warning',
+        message: '截图控制',
+        page: 'push',
+        item_id: null,
+        hidden: true,
+      },
+    ]
+    const { wrapper } = await mountApp({ state: makeState({ diagnostics }) })
+    await wrapper.find('button[data-page="monitor"]').trigger('click')
+    await settle()
+    const page = wrapper.find('[data-page-root="monitor"]')
+
+    expect(page.find('input[data-field="monitor.launch.cwd"]').exists())
+      .toBe(false)
+    expect(
+      wrapper.find(
+        'input[data-field="push.templates.on_end.capture_screenshot"]',
+      ).exists(),
+    ).toBe(false)
+    expect(page.text()).toContain('该字段需在 YAML 中编辑')
+  })
+
+  it('裸进程名目标显示 YAML 编辑提示', async () => {
+    const { wrapper } = await mountApp({
+      state: makeState({
+        page_data: makePageData({
+          summary: makeSummary({
+            monitor: {
+              mode: '等待目标运行',
+              kind: 'process',
+              target: '已配置',
+              max_wait: '已配置',
+            },
+          }),
+        }),
+      }),
+    })
+    await wrapper.find('button[data-page="monitor"]').trigger('click')
+    await settle()
+    const page = wrapper.find('[data-page-root="monitor"]')
+
+    expect(page.text()).toContain('此目标需在 YAML 中编辑')
+  })
+})
+
+describe('主页', () => {
+  it('摘要来自页面数据并渲染动作与禁用的 CLI 按钮', async () => {
+    const { wrapper } = await mountApp({ state: makeState() })
+    const page = wrapper.find('[data-page-root="home"]')
+
+    expect(page.find('[data-summary="path"]').text())
+      .toContain('configs\\2RPM\\default.yaml')
+    expect(page.find('[data-summary="monitor"]').text()).toContain('程序文件')
+    expect(page.find('[data-summary="channels"]').text()).toContain('2 个')
+    expect(page.find('[data-summary="targets"]').text()).toContain('1 个')
+
+    const events = page.find('[data-summary="events"]')
+    expect(events.text()).toContain('条件未满足')
+    expect(events.text()).toContain('未配置有效截图目标')
+    expect(page.find('[data-summary="external"]').text()).toContain('已配置')
+    expect(page.find('[data-summary="counts"]').text()).toContain('启用事件')
+
+    for (const action of ['new', 'open', 'save', 'save_as', 'validate']) {
+      expect(page.find(`button[data-action="${action}"]`).exists()).toBe(true)
+    }
+
+    const cli = page.findAll('button').find(
+      (button) => button.text() === '启动 CLI')
+    expect(cli).toBeDefined()
+    expect(cli?.attributes('disabled')).toBeDefined()
+    expect(cli?.attributes('title')).toBe('后续版本提供')
+    expect(page.text()).toContain('后续版本提供')
+  })
+
+  it('未保存配置显示未保存的新配置', async () => {
+    const { wrapper } = await mountApp({
+      state: makeState({
+        page_data: makePageData({
+          summary: makeSummary({
+            path: { text: '未保存的新配置', full: '', saved: false },
+          }),
+        }),
+      }),
+    })
+    expect(wrapper.find('[data-summary="path"]').text())
+      .toContain('未保存的新配置')
+  })
+
+  it('诊断按页面分组，隐藏项只显示 YAML 提示，点击前往切页并聚焦', async () => {
+    const diagnostics = [
+      {
+        kind: 'issue',
+        path: ['monitor', 'target'],
+        code: 'target_missing',
+        severity: 'error',
+        message: '目标位置未填写',
+        page: 'monitor',
+        item_id: null,
+        hidden: false,
+      },
+      {
+        kind: 'issue',
+        path: ['monitor', 'launch', 'cwd'],
+        code: 'cwd',
+        severity: 'warning',
+        message: '启动工作目录',
+        page: 'monitor',
+        item_id: null,
+        hidden: true,
+      },
+      {
+        kind: 'notice',
+        path: [],
+        code: 'auto_save_enabled',
+        severity: 'info',
+        message: '自动保存已启用',
+        page: 'home',
+        item_id: null,
+        hidden: false,
+      },
+    ]
+    const { wrapper } = await mountApp({ state: makeState({ diagnostics }) })
+    const home = wrapper.find('[data-page-root="home"]')
+
+    const items = home.findAll('[data-diagnostic-index]')
+    expect(items).toHaveLength(2)
+    expect(items[0].attributes('data-page-target')).toBe('monitor')
+    expect(items[0].attributes('data-field-target')).toBe('monitor.target')
+    expect(items[0].attributes('data-hidden')).toBe('false')
+    expect(items[1].attributes('data-hidden')).toBe('true')
+    expect(items[1].text()).toContain('需在 YAML 中编辑')
+    expect(items[1].find('button').exists()).toBe(false)
+    expect(home.text()).toContain('自动保存已启用')
+
+    const monitor = wrapper.find('[data-page-root="monitor"]')
+    await monitor.find('.collapse-toggle').trigger('click')
+    await settle()
+    expect(monitor.find('input[data-field="monitor.target"]').isVisible())
+      .toBe(false)
+
+    await items[0].find('button').trigger('click')
+    await settle()
+
+    expect(activePage.value).toBe('monitor')
+    expect(wrapper.find('[data-page-root="monitor"]').isVisible()).toBe(true)
+    const targetInput = monitor.find('input[data-field="monitor.target"]')
+    expect(targetInput.isVisible()).toBe(true)
+    expect(document.activeElement).toBe(targetInput.element)
+  })
+})
+
+describe('Ctrl+S', () => {
+  it('普通状态发出保存动作', async () => {
+    const { calls } = await mountApp({ state: makeState() })
+    const event = pressCtrlS()
+    await settle()
+
+    expect(event.defaultPrevented).toBe(true)
+    expect(namedActions(calls, 'save')).toHaveLength(1)
+  })
+
+  it('输入法组合期间不保存并提示先完成输入', async () => {
+    const { wrapper, calls } = await mountApp({ state: makeState() })
+    await wrapper.find('input[data-field="log.log_directory"]')
+      .trigger('compositionstart')
+    await settle()
+
+    pressCtrlS()
+    await settle()
+
+    expect(namedActions(calls, 'save')).toHaveLength(0)
+    expect(wrapper.text()).toContain('请先完成输入')
+  })
+
+  it('确认弹窗期间不保存并提示先处理对话框', async () => {
+    const { wrapper, calls } = await mountApp({
+      state: makeState({
+        transaction: {
+          id: 'tx-1',
+          kind: 'close',
+          document: { document_id: 'doc-1', generation: 1 },
+          revision: 1,
+          phase: 'awaiting_choice',
+          choice: null,
+          expected_fingerprint: null,
+          options: ['save', 'discard', 'cancel'],
+          path: null,
+        },
+      }),
+    })
+
+    pressCtrlS()
+    await settle()
+
+    expect(namedActions(calls, 'save')).toHaveLength(0)
+    expect(wrapper.text()).toContain('请先处理当前对话框')
+  })
+})
