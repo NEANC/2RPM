@@ -253,6 +253,55 @@ def test_document_switch_clears_previews(tmp_path):
         resource.stop()
 
 
+def test_register_preview_id_accepts_only_known_images(tmp_path):
+    """按预览标识登记会话目录内的已知图片，不提供任意路径入口。"""
+    resource = _build(tmp_path)
+    shots = tmp_path / 'shots'
+    preview_id = 'a1b2c3d4e5f60718'
+    (shots / f'{preview_id}.png').write_bytes(PNG_BYTES)
+    try:
+        assert resource.register_preview_id(preview_id) == preview_id
+        assert resource.register_preview_id(preview_id) == preview_id
+        assert resource.preview(preview_id).startswith('data:image/png;base64,')
+        for invalid in ('A1B2C3D4E5F60718', 'a1b2c3d4e5f6071',
+                        f'{preview_id}.png', f'../{preview_id}', 123, None,
+                        'g' * 16):
+            assert resource.register_preview_id(invalid) is None
+        assert resource.register_preview_id('f' * 16) is None
+        (shots / ('b' * 16 + '.png')).mkdir()
+        assert resource.register_preview_id('b' * 16) is None
+    finally:
+        resource.stop()
+
+
+def test_bridge_registers_preview_and_document_switch_clears(tmp_path):
+    """桥接从测试结果登记预览，文档切换后同一标识不可再取。"""
+    resource = _build(tmp_path)
+    preview_id = 'e1f2a3b4c5d60789'
+    (tmp_path / 'shots' / f'{preview_id}.jpg').write_bytes(PNG_BYTES)
+
+    class Dispatcher:
+        """返回带测试预览标识的固定状态。"""
+
+        def poll(self, after_version):
+            return {
+                'state_version': 1,
+                'state': {
+                    'document': {'document_id': 'a', 'generation': 1},
+                    'test': {'result': {'preview_id': preview_id}},
+                },
+            }
+
+    bridge = Bridge(Dispatcher(), resource)
+    try:
+        bridge.poll(0)
+        assert bridge.preview(preview_id).startswith('data:image/jpeg;base64,')
+        resource.observe_document({'document_id': 'b', 'generation': 1})
+        assert bridge.preview(preview_id) is None
+    finally:
+        resource.stop()
+
+
 def test_external_url_scheme_limited(tmp_path):
     opened = []
     resource = _build(tmp_path, opener=opened.append)

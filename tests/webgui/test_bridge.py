@@ -58,10 +58,16 @@ class FakeResources:
 
     def __init__(self):
         self.documents = []
+        self.registered = []
         self.previews = {}
 
     def observe_document(self, document):
         self.documents.append(document)
+
+    def register_preview_id(self, preview_id):
+        self.registered.append(preview_id)
+        self.previews.setdefault(preview_id, 'data:image/png;base64,AA==')
+        return preview_id
 
     def preview(self, preview_id):
         return self.previews.get(preview_id)
@@ -271,3 +277,55 @@ def test_document_switch_notifies_resources():
 
     assert resources.documents == [DOCUMENT, DOCUMENT,
                                    {'document_id': 'b' * 32, 'generation': 2}]
+
+
+def test_dispatch_registers_test_preview_id():
+    """命令回复中的测试结果预览按标识交给资源登记。"""
+    dispatcher = FakeDispatcher()
+    resources = FakeResources()
+    preview_id = 'c' * 16
+    dispatcher.state['test'] = {'result': {'preview_id': preview_id}}
+    bridge = Bridge(dispatcher, resources)
+
+    reply = bridge.dispatch(_command())
+
+    assert reply['status'] == 'ok'
+    assert resources.registered == [preview_id]
+    assert bridge.preview(preview_id).startswith('data:image/png;base64,')
+
+
+def test_poll_registers_test_preview_id():
+    """轮询观察到带预览的测试结果时同样登记。"""
+    dispatcher = FakeDispatcher()
+    resources = FakeResources()
+    preview_id = 'd' * 16
+    dispatcher.state['test'] = {'result': {'preview_id': preview_id}}
+    bridge = Bridge(dispatcher, resources)
+
+    result = bridge.poll(0)
+
+    assert result['state'] is not None
+    assert resources.registered == [preview_id]
+
+
+def test_observe_ignores_missing_or_malformed_preview():
+    """没有测试结果或预览标识不合法时不登记，也不抛错。"""
+    cases = (
+        None,
+        {},
+        {'result': None},
+        {'result': {}},
+        {'result': {'preview_id': None}},
+        {'result': {'preview_id': 3}},
+        {'result': {'preview_id': ''}},
+    )
+    for test in cases:
+        dispatcher = FakeDispatcher()
+        resources = FakeResources()
+        dispatcher.state['test'] = test
+        bridge = Bridge(dispatcher, resources)
+
+        reply = bridge.dispatch(_command())
+
+        assert reply['status'] == 'ok'
+        assert resources.registered == []

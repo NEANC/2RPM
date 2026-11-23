@@ -32,6 +32,27 @@ def _contains_oversized_string(payload):
     return False
 
 
+def _test_preview_id(state):
+    """从状态快照提取测试结果中的预览标识。
+
+    Args:
+        state: 回复或轮询中的状态字典。
+
+    Returns:
+        str | None: 合法预览标识；缺失或类型不符时为 None。
+    """
+    test = state.get('test')
+    if not isinstance(test, dict):
+        return None
+    result = test.get('result')
+    if not isinstance(result, dict):
+        return None
+    preview_id = result.get('preview_id')
+    if type(preview_id) is not str or not preview_id:
+        return None
+    return preview_id
+
+
 class Bridge:
     """网页唯一可见的 Python 能力，不提供窗口、路径或通用执行。"""
 
@@ -106,7 +127,7 @@ class Bridge:
             return None
 
     def _observe(self, state):
-        """把状态中的文档身份交给资源登记表，切换时清理预览。
+        """把状态中的文档身份交给资源登记表，并登记测试预览。
 
         Args:
             state: 回复或轮询中的状态字典。
@@ -114,6 +135,14 @@ class Bridge:
         if self._resources is None or not isinstance(state, dict):
             return
         self._resources.observe_document(state.get('document'))
+        register = getattr(self._resources, 'register_preview_id', None)
+        preview_id = _test_preview_id(state)
+        if register is None or preview_id is None:
+            return
+        try:
+            register(preview_id)
+        except Exception:
+            return
 
     def _latest_state(self):
         """读取最近状态用于构造错误回复，不影响任何队列。

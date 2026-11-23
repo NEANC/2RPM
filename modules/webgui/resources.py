@@ -276,6 +276,29 @@ class Resources:
             if candidate not in self._previews:
                 return candidate
 
+    def register_preview_id(self, preview_id):
+        """按后端生成的预览标识登记会话目录内的已知图片。
+
+        Args:
+            preview_id: 十六位小写十六进制标识。
+
+        Returns:
+            str | None: 登记成功的同一标识；非法、越界或缺失时为 None。
+        """
+        if type(preview_id) is not str or not _PREVIEW_ID.match(preview_id):
+            return None
+        root = self._preview_root.resolve()
+        for suffix in _IMAGE_TYPES:
+            try:
+                candidate = (root / f'{preview_id}{suffix}').resolve()
+            except OSError:
+                continue
+            if candidate.parent != root or not candidate.is_file():
+                continue
+            self._previews[preview_id] = candidate
+            return preview_id
+        return None
+
     def preview(self, preview_id):
         """把已登记图像转为 data URL，未登记或越界一律拒绝。
 
