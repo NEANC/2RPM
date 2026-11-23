@@ -327,6 +327,55 @@ def test_non_edgechromium_renderer_prompts_and_destroys():
     assert host._on_closing() is True
 
 
+def test_edgechromium_renderer_attaches_navigation_guard():
+    fake = FakeWebview()
+    messages = []
+    host = _host(
+        fake, message_box=lambda text, caption, style: messages.append(text))
+
+    host.run(FakeBridge())
+    fake.window.events.loaded.handlers[0](fake.window)
+
+    assert messages == []
+    assert fake.window.destroyed == 0
+    assert host._navigation_guarded is True
+    core = fake.window.native.webview.CoreWebView2
+    assert len(core.NavigationStarting.handlers) == 1
+
+
+def test_navigation_guard_fails_closed_without_native():
+    fake = FakeWebview(native=None)
+    messages = []
+    host = _host(
+        fake, message_box=lambda text, caption, style: messages.append(text))
+
+    host.run(FakeBridge())
+    fake.window.events.loaded.handlers[0](fake.window)
+
+    assert len(messages) == 1
+    assert fake.window.destroyed == 1
+    assert host._window is None
+    assert host._navigation_guarded is False
+    assert host._on_closing() is True
+
+
+def test_navigation_guard_fails_closed_on_subscribe_error():
+    fake = FakeWebview(
+        native=FakeNative(failure=RuntimeError('subscribe failed')))
+    messages = []
+    host = _host(
+        fake, message_box=lambda text, caption, style: messages.append(text))
+
+    host.run(FakeBridge())
+    fake.window.events.loaded.handlers[0](fake.window)
+
+    assert len(messages) == 1
+    assert fake.window.destroyed == 1
+    assert host._window is None
+    assert host._navigation_guarded is False
+    assert host._on_closing() is True
+
+
 def test_native_window_decorations():
     fake = FakeWebview()
     dispatcher = FakeDispatcher()

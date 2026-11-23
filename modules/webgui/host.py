@@ -54,6 +54,11 @@ _RENDERER_TEXT = (
     '请安装或修复 Microsoft Edge WebView2 运行时后重试。'
 )
 
+_NAVIGATION_TEXT = (
+    '无法建立本地导航保护，界面已停止启动。\n\n'
+    '请检查系统环境后重试。'
+)
+
 
 def _is_new_version(current_version, new_version):
     """按 pywebview 6.2.1 的逐段比较语义判断版本是否达到门槛。
@@ -354,8 +359,10 @@ class Host:
         if not self._renderer_is_edgechromium():
             self._abort_startup(target, _RENDERER_TEXT)
             return
+        if not self._guard_navigation(target):
+            self._abort_startup(target, _NAVIGATION_TEXT)
+            return
         self._apply_title_theme(target)
-        self._guard_navigation(target)
 
     def _renderer_is_edgechromium(self):
         """确认 pywebview 实际选择的是 EdgeChromium 渲染器。
@@ -385,22 +392,27 @@ class Host:
         self._window = None
 
     def _guard_navigation(self, window):
-        """尝试订阅 WebView2 导航事件，只允许停留在本地资源地址。
+        """订阅 WebView2 导航事件；无法建立时返回 False。
 
         pywebview 6.2.1 没有公开可取消的导航事件；这里通过锁定版本的
-        原生控件附加处理器，失败时保持 pywebview 默认行为。
+        原生控件附加处理器。订阅失败必须失败关闭，避免远程页面带着
+        桥接导航。
 
         Args:
             window: 原生窗口对象。
+
+        Returns:
+            bool: 成功建立本地导航守卫时为 True。
         """
         if self._navigation_guarded:
-            return
+            return True
         try:
             core = window.native.webview.CoreWebView2
             core.NavigationStarting += self._on_navigation_starting
         except Exception:
-            return
+            return False
         self._navigation_guarded = True
+        return True
 
     def _on_navigation_starting(self, sender, args):
         """取消离开本地入口的顶层导航，http/https 外链交给系统浏览器。
