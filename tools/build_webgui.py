@@ -219,7 +219,7 @@ def version_resource_text(version, identity_json):
         'mask=0x3f, flags=0x0, OS=0x40004, fileType=0x1, subtype=0x0, '
         'date=(0,0)),\n'
         '  kids=[\n'
-        '    StringFileInfo([StringTable(\'040904B0\', [\n'
+        f'    StringFileInfo([StringTable({IDENTITY_TABLE!r}, [\n'
         f'            {strings}\n'
         '        ])]),\n'
         '    VarFileInfo([VarStruct(\'Translation\', [1033, 1200])])\n'
@@ -281,15 +281,18 @@ def write_inputs(root, version, commit, *, allow_dirty=False,
         'source_digest': digest_resolver(root),
     }
     output = root.joinpath(*OUTPUT_PARTS)
-    output.mkdir(parents=True, exist_ok=True)
     identity_json = identity_to_json(identity)
-    _write_text(output / 'identity.json', identity_json)
-    _write_text(
-        output / 'identity_version.txt',
-        version_resource_text(clean_version, identity_json))
-    _write_text(
-        output / 'build-record.json',
-        json.dumps(record, ensure_ascii=False, indent=2, sort_keys=True))
+    try:
+        output.mkdir(parents=True, exist_ok=True)
+        _write_text(output / 'identity.json', identity_json)
+        _write_text(
+            output / 'identity_version.txt',
+            version_resource_text(clean_version, identity_json))
+        _write_text(
+            output / 'build-record.json',
+            json.dumps(record, ensure_ascii=False, indent=2, sort_keys=True))
+    except OSError:
+        raise BuildError('无法写入构建身份输入') from None
     return record
 
 
