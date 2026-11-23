@@ -13,6 +13,7 @@ from typing import Literal
 from modules.config_document import ConfigConflictError
 from modules.config_document import ConfigSaveError
 from modules.config_document import normalize_config_path
+from modules.webgui import fields
 from modules.webgui.contracts import PROTOCOL_VERSION
 from modules.webgui.contracts import STATUS_ERROR
 from modules.webgui.contracts import STATUS_OK
@@ -30,6 +31,12 @@ KINDS = ('capture', 'upload', 'notify')
 SEND_KINDS = frozenset({'upload', 'notify'})
 RESULT_STATUSES = ('success', 'failure', 'partial', 'cancelled')
 RESTORE_KINDS = frozenset({'capture', 'upload'})
+
+_STABLE_ITEM_PARAMETERS = {
+    'target_item_id': ('push', 'screenshot', 'targets'),
+    'host_item_id': ('push', 'screenshot', 'image_host'),
+    'channel_item_id': fields.CHANNEL_LIST_PATH,
+}
 
 STALE_NOTICE = 'test_stale'
 STALE_MESSAGE = '文档已变化，测试准备已取消，请重新选择参数'
@@ -542,21 +549,56 @@ class TestService:
             return self._ok(request_id, 'confirmation_required')
         return self._accept(request_id)
 
-    @staticmethod
-    def _parameters_valid(kind, parameters):
-        """按测试类型检查必需参数。
+    def _parameters_valid(self, kind, parameters):
+        """按测试类型检查必需参数、绝对图片路径与稳定项身份。
 
         Args:
             kind: 测试类型。
             parameters: 前端提交的参数。
 
         Returns:
-            bool: 上传必须提供非空 image_path，其余类型接受空字典。
+            bool: 参数合法且所选稳定项仍属于当前列表时为 True。
         """
         if kind == 'upload':
             image_path = parameters.get('image_path')
-            return type(image_path) is str and bool(image_path)
+            if type(image_path) is not str or not image_path:
+                return False
+            if not Path(image_path).is_absolute():
+                return False
+        return self._stable_items_valid(parameters)
+
+    def _stable_items_valid(self, parameters):
+        """校验参数携带的稳定项身份仍存在于对应列表。
+
+        Args:
+            parameters: 已确定的测试参数。
+
+        Returns:
+            bool: 全部稳定项仍存在时为 True。
+        """
+        for name, list_path in _STABLE_ITEM_PARAMETERS.items():
+            if name not in parameters:
+                continue
+            item_id = parameters[name]
+            if type(item_id) is not str or not item_id:
+                return False
+            if not self._session.has_stable_item(list_path, item_id):
+                return False
         return True
+
+    def _image_available(self, parameters):
+        """判断上传参数中的图片仍为存在的绝对文件。
+
+        Args:
+            parameters: 已确定的测试参数。
+
+        Returns:
+            bool: 上传图片仍可读取时为 True。
+        """
+        image_path = parameters.get('image_path')
+        if image_path is None:
+            return True
+        return Path(image_path).is_absolute() and Path(image_path).is_file()
 
     def _accept(self, request_id):
         """复验文档、修订、磁盘与参数后原子占用活动名额。
@@ -582,6 +624,9 @@ class TestService:
             return self._abort(request_id, 'test_stale', notice=True)
         if is_incomplete(session.draft_document.tree):
             return self._abort(request_id, 'incomplete')
+        if (not self._stable_items_valid(prep.parameters)
+                or not self._image_available(prep.parameters)):
+            return self._abort(request_id, 'test_stale', notice=True)
         request = TestRequest(
             PROTOCOL_VERSION, _new_id('test'), session.document_key,
             session.revision, copy.deepcopy(session.draft_document.tree),

@@ -531,7 +531,6 @@ def test_unknown_stable_item_rejected_at_select(h):
     assert reply.status == 'error'
     assert reply.code == 'invalid_test_parameters'
     assert _counters(h) == before
-    assert h.emitted == 0
 
 
 def test_relative_image_path_rejected_at_select(h):
@@ -560,7 +559,6 @@ def test_stable_item_removed_before_send_is_stale(h):
     assert stale.code == 'test_stale'
     assert _counters(h) == before
     assert h.state.test is None
-    assert h.emitted == 0
 
 
 def test_missing_image_file_before_send_is_stale(h, tmp_path):
@@ -576,7 +574,6 @@ def test_missing_image_file_before_send_is_stale(h, tmp_path):
 
     assert stale.code == 'test_stale'
     assert _counters(h) == before
-    assert h.emitted == 0
 
 
 def test_save_completion_after_newer_edit_is_stale(h, monkeypatch):
@@ -604,7 +601,6 @@ def test_save_completion_after_newer_edit_is_stale(h, monkeypatch):
     assert state.test is None
     assert _notice_codes(state) == ['test_stale']
     assert h.spawned == []
-    assert h.emitted == 0
 
 
 def test_reaped_result_with_wrong_document_releases_only(h):

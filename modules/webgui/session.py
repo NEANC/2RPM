@@ -226,6 +226,19 @@ class Session:
         """
         return self._conflict is not None or self._unreadable
 
+    def has_stable_item(self, list_path, item_id):
+        """判断列表内是否仍存在指定稳定项。
+
+        Args:
+            list_path: 列表真实路径。
+            item_id: 会话分配的稳定行身份。
+
+        Returns:
+            bool: 该身份仍属于当前列表时为 True。
+        """
+        ids = self._rows.get(fields.list_key(tuple(list_path)), ())
+        return item_id in ids
+
     def _seed(self):
         self._rows = {}
         tree = self._draft.tree
