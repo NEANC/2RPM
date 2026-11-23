@@ -31,6 +31,8 @@ CAPTURE_INVALID_PROBLEM = '截图来源或目标无效'
 CAPTURE_INVALID_SOLUTION = '请选择截图来源并填写目标'
 UPLOAD_INVALID_PROBLEM = '测试图片无效'
 UPLOAD_INVALID_SOLUTION = '请重新选择本地图片'
+UPLOAD_HOST_PROBLEM = '所选图床配置无效'
+UPLOAD_HOST_SOLUTION = '请重新选择图床'
 UPLOAD_FAILED_PROBLEM = '图床上传失败'
 UPLOAD_FAILED_SOLUTION = '请检查所选图床配置'
 UPLOAD_URL_PROBLEM = '图床回调地址无效'
@@ -48,6 +50,7 @@ UNKNOWN_PROVIDER = 'unknown'
 
 _PROVIDER = re.compile(r'[A-Za-z0-9_-]+')
 _SOURCES = ('window', 'adb')
+_IMAGE_SUFFIXES = frozenset({'.png', '.jpg', '.jpeg'})
 
 
 def _auth_name(name):
@@ -232,14 +235,15 @@ def _upload_image(request):
     if type(image_value) is not str or not image_value:
         return _failure(request, UPLOAD_INVALID_PROBLEM, UPLOAD_INVALID_SOLUTION)
     image_path = Path(image_value)
-    if not image_path.is_absolute() or not image_path.is_file():
+    if (not image_path.is_absolute() or not image_path.is_file()
+            or image_path.suffix.lower() not in _IMAGE_SUFFIXES):
         return _failure(request, UPLOAD_INVALID_PROBLEM, UPLOAD_INVALID_SOLUTION)
     host = parameters.get('host')
     if not isinstance(host, Mapping):
-        return _failure(request, UPLOAD_INVALID_PROBLEM, UPLOAD_INVALID_SOLUTION)
+        return _failure(request, UPLOAD_HOST_PROBLEM, UPLOAD_HOST_SOLUTION)
     provider = host.get('provider')
     if type(provider) is not str or not provider:
-        return _failure(request, UPLOAD_INVALID_PROBLEM, UPLOAD_INVALID_SOLUTION)
+        return _failure(request, UPLOAD_HOST_PROBLEM, UPLOAD_HOST_SOLUTION)
     try:
         image_bytes = image_path.read_bytes()
     except OSError:

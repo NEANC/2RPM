@@ -5,6 +5,7 @@
 import copy
 import secrets
 import tempfile
+from collections.abc import Mapping
 from dataclasses import dataclass
 from dataclasses import field
 from pathlib import Path
@@ -540,6 +541,17 @@ class TestService:
             return self._error(request_id, 'invalid_test_parameters')
         if not self._parameters_valid(prep.kind, parameters):
             return self._error(request_id, 'invalid_test_parameters')
+        if prep.kind == 'upload':
+            parameters = dict(parameters)
+            parameters.pop('host', None)
+            item_id = parameters.get('host_item_id')
+            if item_id is not None:
+                host = self._session.stable_item(
+                    ('push', 'screenshot', 'image_host'), item_id)
+                if not isinstance(host, Mapping):
+                    return self._error(
+                        request_id, 'invalid_test_parameters')
+                parameters['host'] = host
         prep.parameters = copy.deepcopy(parameters)
         if prep.kind in SEND_KINDS:
             prep.phase = AWAITING_SEND

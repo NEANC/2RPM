@@ -586,6 +586,39 @@ def test_unknown_stable_item_rejected_at_select(h):
     assert _counters(h) == before
 
 
+def test_forged_host_is_replaced_with_draft_item(h):
+    """前端提交的图床内容被替换为草稿中的真实稳定项。"""
+    item_id = _host_item(h)
+    h.action('prepare_test', kind='upload')
+
+    selected = h.action('select_test', parameters={
+        'image_path': str(h.path), 'host_item_id': item_id,
+        'host': {'provider': 'forged', 'token': 'forged-secret'}})
+    assert selected.code == 'confirmation_required'
+    h.answer('send')
+
+    request = h.worker.spawned[0]
+    assert request.parameters['host'] == {'provider': 'catbox', 'token': ''}
+    assert request.parameters['host_item_id'] == item_id
+    assert 'forged-secret' not in repr(request.parameters)
+
+
+def test_non_mapping_host_item_rejected_at_select(h):
+    """稳定 ID 对应的图床项不是映射时拒绝且不启动 worker。"""
+    item_id = _host_item(h)
+    h.draft_tree['push']['screenshot']['image_host'][0] = 'broken'
+    h.session.touch()
+    h.action('prepare_test', kind='upload')
+    before = _counters(h)
+
+    reply = h.action('select_test', parameters={
+        'image_path': str(h.path), 'host_item_id': item_id})
+
+    assert reply.status == 'error'
+    assert reply.code == 'invalid_test_parameters'
+    assert _counters(h) == before
+
+
 def test_relative_image_path_rejected_at_select(h):
     h.action('prepare_test', kind='upload')
     before = _counters(h)

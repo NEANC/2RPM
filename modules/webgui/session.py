@@ -239,6 +239,27 @@ class Session:
         ids = self._rows.get(fields.list_key(tuple(list_path)), ())
         return item_id in ids
 
+    def stable_item(self, list_path, item_id):
+        """按稳定身份取回草稿列表中的整项深复制。
+
+        Args:
+            list_path: 列表真实路径。
+            item_id: 会话分配的稳定行身份。
+
+        Returns:
+            object | None: 该身份的列表项副本；身份不存在、列表结构损坏
+            或索引越界时为 None。
+        """
+        ids = self._rows.get(fields.list_key(tuple(list_path)), ())
+        try:
+            index = ids.index(item_id)
+        except (ValueError, TypeError):
+            return None
+        values = _lookup(self._draft.tree, tuple(list_path))
+        if not isinstance(values, list) or not 0 <= index < len(values):
+            return None
+        return copy.deepcopy(values[index])
+
     def _seed(self):
         self._rows = {}
         tree = self._draft.tree

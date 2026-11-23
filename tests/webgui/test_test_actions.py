@@ -439,6 +439,46 @@ def test_upload_only_selected_host(monkeypatch, tmp_path):
     assert 'synthetic:credential' not in repr(result)
 
 
+@pytest.mark.parametrize('host', [None, 'broken', {'token': SECRET},
+                                  {'provider': ''}])
+def test_upload_invalid_host_uses_selected_host_text(
+        monkeypatch, tmp_path, host):
+    """图床缺失或结构非法时提示重新选择图床，而不是图片无效。"""
+    image = tmp_path / 'image.png'
+    image.write_bytes(b'img')
+    uploaded = Mock()
+    monkeypatch.setattr(test_actions, 'upload_with_fallback', uploaded)
+    parameters = {'image_path': str(image)}
+    if host is not None:
+        parameters['host'] = host
+
+    result = test_actions.run_test(_request(tmp_path, 'upload', parameters))
+
+    assert result.status == 'failure'
+    assert result.problem == '所选图床配置无效'
+    assert result.solution == '请重新选择图床'
+    assert result.upload_url is None
+    uploaded.assert_not_called()
+
+
+@pytest.mark.parametrize('suffix', ['.gif', '.webp', '.txt', ''])
+def test_upload_rejects_non_image_extension(
+        monkeypatch, tmp_path, suffix):
+    """只接受 PNG、JPG、JPEG 扩展名的本地图片。"""
+    image = tmp_path / f'image{suffix}'
+    image.write_bytes(b'img')
+    uploaded = Mock()
+    monkeypatch.setattr(test_actions, 'upload_with_fallback', uploaded)
+
+    result = test_actions.run_test(_request(tmp_path, 'upload', {
+        'image_path': str(image), 'host': {'provider': 'wmimg'}}))
+
+    assert result.status == 'failure'
+    assert result.problem == '测试图片无效'
+    assert result.upload_url is None
+    uploaded.assert_not_called()
+
+
 def test_upload_failed_result_does_not_expose_url(monkeypatch, tmp_path):
     """上传失败不返回 URL，也不泄露诊断原文。"""
     image = tmp_path / 'image.jpg'
