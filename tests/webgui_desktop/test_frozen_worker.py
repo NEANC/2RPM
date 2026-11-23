@@ -240,6 +240,15 @@ def test_frozen_worker_returns_protocol_frame(worker_smoke_exe):
     assert outcome['channels'] == []
 
 
+def test_worker_entry_prefers_smoke_and_falls_back_to_paired_gui(
+        request, worker_smoke_exe):
+    """独立验证包优先；未提供时完整配对包的 GUI 必须可直接作为入口。"""
+    explicit = request.config.getoption('--worker-smoke-exe')
+    gui = request.config.getoption('--gui-exe')
+    expected = Path(explicit) if explicit else Path(gui)
+    assert worker_smoke_exe == expected
+
+
 def test_gate_rejects_package_without_worker_support():
     command = [sys.executable, '-c', 'raise SystemExit(9)']
 
