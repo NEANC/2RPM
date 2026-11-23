@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 # -_- coding: utf-8 -_-
-"""构建身份、版本资源与构建记录的单元测试。"""
+"""构建身份、版本资源、staging 清单与构建记录的单元测试。"""
 
+import hashlib
 import json
 import platform
 
 import pytest
 
+from modules.version import VERSION
 from modules.webgui.build_identity import BuildIdentity
 from modules.webgui.build_identity import identity_from_json
 from modules.webgui.build_identity import identity_to_json
 from tools import build_webgui
+from tools import stage_webgui
 
 _COMMIT = 'a' * 40
 _VERSION = 'v4.0.0-build.abc'
@@ -156,3 +159,126 @@ def test_version_resource_text_keeps_identity():
     file_info = next(call for name, call in calls if name == 'FixedFileInfo')
     assert file_info.kwargs['filevers'] == (4, 0, 0, 0)
     assert file_info.kwargs['prodvers'] == (4, 0, 0, 0)
+
+
+def _prepare_root(root, version, *, dirty=False):
+    """在临时根目录伪造构建记录、身份与两份 EXE。
+
+    Args:
+        root: 临时仓库根。
+        version: 完整版本。
+        dirty: 构建记录是否标记为 dirty。
+
+    Returns:
+        BuildIdentity: 与构建记录一致的身份。
+    """
+    build = root / 'build' / 'webgui'
+    build.mkdir(parents=True)
+    identity = _identity(version)
+    (build / 'identity.json').write_text(
+        identity_to_json(identity), encoding='utf-8')
+    record = {
+        'version': version,
+        'tool': 'PyInstaller',
+        'architecture': 'AMD64',
+        'commit': _COMMIT,
+        'dirty': dirty,
+        'source_digest': 'sha256:' + '0' * 64,
+    }
+    (build / 'build-record.json').write_text(
+        json.dumps(record), encoding='utf-8')
+    dist = root / 'dist'
+    dist.mkdir()
+    (dist / '2RPM-GUI.exe').write_bytes(b'gui-binary')
+    (dist / '2RPM.exe').write_bytes(b'cli-binary')
+    return identity
+
+
+def test_pair_has_full_tag_arch_commit(tmp_path):
+    identity = _prepare_root(tmp_path, _VERSION)
+
+    manifest = stage_webgui.stage(
+        tmp_path, _VERSION, resource_reader=lambda _path: identity)
+
+    base = tmp_path / 'staging' / 'PyInstaller'
+    release = base / 'release'
+    gui = release / f'2RPM-GUI-PyInstaller-{_VERSION}.exe'
+    cli = release / f'2RPM-PyInstaller-{_VERSION}.exe'
+    assert gui.is_file() and cli.is_file()
+    assert (base / 'local' / '2RPM-GUI.exe').is_file()
+    assert (base / 'local' / '2RPM.exe').is_file()
+
+    assert manifest['version'] == _VERSION
+    assert manifest['version'] != VERSION
+    assert manifest['architecture'] == 'AMD64'
+    assert manifest['commit'] == _COMMIT
+    assert manifest['tool'] == 'PyInstaller'
+    assert manifest['releasable'] is True
+
+    release_manifest = json.loads(
+        (release / 'manifest.json').read_text(encoding='utf-8'))
+    for key in ('version', 'tool', 'architecture', 'commit', 'dirty',
+                'releasable', 'source_digest'):
+        assert release_manifest[key] == manifest[key]
+    assert [
+        item['name'] for item in release_manifest['files']
+    ] == [gui.name, cli.name]
+
+    lines = (release / 'SHA256SUMS.txt').read_text(encoding='utf-8').splitlines()
+    for name in (gui.name, cli.name):
+        digest = hashlib.sha256((release / name).read_bytes()).hexdigest()
+        assert f'{digest}  {name}' in lines
+
+
+def test_dirty_pair_only_stages_local(tmp_path):
+    version = 'v4.0.0-pywebview.local'
+    identity = _prepare_root(tmp_path, version, dirty=True)
+
+    manifest = stage_webgui.stage(
+        tmp_path, version, resource_reader=lambda _path: identity)
+
+    base = tmp_path / 'staging' / 'PyInstaller'
+    assert manifest['releasable'] is False
+    assert (base / 'local' / 'manifest.json').is_file()
+    assert (base / 'local' / 'SHA256SUMS.txt').is_file()
+    assert not (base / 'release').exists()
+
+
+def test_stage_rejects_version_mismatch(tmp_path):
+    identity = _prepare_root(tmp_path, _VERSION)
+
+    with pytest.raises(stage_webgui.StageError):
+        stage_webgui.stage(
+            tmp_path, 'v4.0.0', resource_reader=lambda _path: identity)
+
+
+def test_stage_rejects_identity_mismatch(tmp_path):
+    _prepare_root(tmp_path, _VERSION)
+    different = _identity(_VERSION, 'b' * 40)
+
+    with pytest.raises(stage_webgui.StageError):
+        stage_webgui.stage(
+            tmp_path, _VERSION, resource_reader=lambda _path: different)
+
+
+@pytest.mark.parametrize('missing', ('2RPM-GUI.exe', '2RPM.exe'))
+def test_stage_rejects_missing_executable(tmp_path, missing):
+    identity = _prepare_root(tmp_path, _VERSION)
+    (tmp_path / 'dist' / missing).unlink()
+
+    with pytest.raises(stage_webgui.StageError):
+        stage_webgui.stage(
+            tmp_path, _VERSION, resource_reader=lambda _path: identity)
+
+
+def test_dirty_stage_refuses_existing_release(tmp_path):
+    version = 'v4.0.0-pywebview.local'
+    identity = _prepare_root(tmp_path, version, dirty=True)
+    release = tmp_path / 'staging' / 'PyInstaller' / 'release'
+    release.mkdir(parents=True)
+    (release / 'old.exe').touch()
+
+    with pytest.raises(stage_webgui.StageError):
+        stage_webgui.stage(
+            tmp_path, version, resource_reader=lambda _path: identity)
+
