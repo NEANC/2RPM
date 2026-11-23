@@ -152,4 +152,130 @@ describe('桥接客户端', () => {
     await expect(waiting).resolves.toBeNull()
     vi.useRealTimers()
   })
+
+  it('提交当前草稿并等待 ACK 后才执行动作', async () => {
+    const calls: BridgeCommand[] = []
+    let releaseEdit: ((value: unknown) => void) | null = null
+    const api = {
+      dispatch: (command: BridgeCommand) => {
+        calls.push(command)
+        if (command.type === 'edit') {
+          return new Promise((resolve) => { releaseEdit = resolve })
+        }
+        return Promise.resolve(replyFor(command, state({
+          acknowledged_seq: 1,
+          state_version: 3,
+        })))
+      },
+      poll: async () => ({ state_version: 1, state: state() }),
+    }
+    const client = createClient(api)
+
+    await client.pollOnce()
+    const edit = client.sendEdit(FIELD, '30')
+    const action = client.commitAndRun('save', {}, [
+      { commit: async () => { await edit } },
+    ])
+    await Promise.resolve()
+
+    expect(calls.map((call) => call.type)).toEqual(['edit'])
+    releaseEdit!(editReply(calls[0], '30', { state_version: 2 }))
+    await edit
+    const reply = await action
+
+    expect(calls.map((call) => call.type)).toEqual(['edit', 'action'])
+    expect((calls[1] as { acknowledged_seq: number }).acknowledged_seq)
+      .toBe(1)
+    expect(reply.status).toBe('ok')
+  })
+
+  it('切换文档后排队编辑的序号重新从 1 开始', async () => {
+    const calls: BridgeCommand[] = []
+    let releaseFirst: ((value: unknown) => void) | null = null
+    let document = { document_id: 'doc-1', generation: 1 }
+    let version = 1
+    const api = {
+      dispatch: (command: BridgeCommand) => {
+        calls.push(command)
+        if (command.type === 'edit'
+            && calls.filter((call) => call.type === 'edit').length === 1) {
+          return new Promise((resolve) => { releaseFirst = resolve })
+        }
+        version += 1
+        return Promise.resolve(replyFor(command, state({
+          document,
+          state_version: version,
+        })))
+      },
+      poll: async () => ({
+        state_version: version,
+        state: state({ document, state_version: version }),
+      }),
+    }
+    const client = createClient(api)
+
+    await client.pollOnce()
+    const first = client.sendEdit(FIELD, '1')
+    const second = client.sendEdit(FIELD, '2')
+    document = { document_id: 'doc-2', generation: 1 }
+    version = 2
+    await client.pollOnce()
+    releaseFirst!(replyFor(calls[0], state({
+      document,
+      state_version: 2,
+    })))
+    await Promise.all([first, second])
+
+    const edits = calls.filter((call) => call.type === 'edit') as Array<{
+      document: { document_id: string }
+      edit_seq: number
+    }>
+    expect(edits[1].document.document_id).toBe('doc-2')
+    expect(edits[1].edit_seq).toBe(1)
+  })
+
+  it('被丢弃的旧文档响应不会重置当前编辑序号', async () => {
+    const calls: BridgeCommand[] = []
+    let document = { document_id: 'doc-1', generation: 1 }
+    let version = 1
+    const api = {
+      dispatch: async (command: BridgeCommand) => {
+        calls.push(command)
+        version += 1
+        return replyFor(command, state({
+          document,
+          state_version: version,
+          acknowledged_seq: (command as { edit_seq: number }).edit_seq,
+        }))
+      },
+      poll: async () => ({
+        state_version: version,
+        state: state({ document, state_version: version }),
+      }),
+    }
+    const client = createClient(api)
+
+    await client.pollOnce()
+    await client.sendEdit(FIELD, '1')
+    document = { document_id: 'doc-2', generation: 1 }
+    version = 5
+    await client.pollOnce()
+    await client.sendEdit(FIELD, '2')
+
+    const currentPoll = api.poll
+    const staleDocument = { document_id: 'doc-1', generation: 1 }
+    api.poll = async () => ({
+      state_version: 2,
+      state: state({ document: staleDocument, state_version: 2 }),
+    })
+    await client.pollOnce()
+    api.poll = currentPoll
+
+    await client.sendEdit(FIELD, '3')
+
+    const sequences = calls
+      .filter((call) => call.type === 'edit')
+      .map((call) => (call as { edit_seq: number }).edit_seq)
+    expect(sequences).toEqual([1, 1, 2])
+  })
 })

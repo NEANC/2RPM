@@ -16,11 +16,16 @@ import type {
 } from './contracts'
 
 export const COMPOSING_MESSAGE = '请先完成输入'
-export const BRIDGE_MISSING_MESSAGE = '无法连接本地桥接，界面功能不可用。请重新启动 2RPM 配置。'
+export const BRIDGE_MISSING_MESSAGE = '无法连接本地桥接（等待超时），界面功能不可用。请重新启动 2RPM 配置。'
+export const BRIDGE_READY_TIMEOUT_MS = 5000
 
 interface BridgeApi {
   dispatch(command: BridgeCommand): Promise<unknown>
   poll(afterVersion: number): Promise<unknown>
+}
+
+export interface CommittableDraft {
+  commit(): Promise<void>
 }
 
 export interface BridgeTarget {
@@ -52,6 +57,11 @@ export interface BridgeClient {
   sendEdit(field: FieldRef, raw: InputValue): Promise<Reply>
   runAction(name: ActionName, payload?: Record<string, unknown>): Promise<Reply>
   confirm(transaction: TransactionView, choice: string): Promise<Reply>
+  commitAndRun(
+    name: ActionName,
+    payload?: Record<string, unknown>,
+    drafts?: readonly CommittableDraft[],
+  ): Promise<Reply>
   pollOnce(): Promise<StateView | null>
   startPolling(intervalMs?: number): void
   stopPolling(): void
@@ -125,6 +135,7 @@ export function createClient(api: BridgeApi): BridgeClient {
     () => pendingEdits.value > 0 || composing.value)
 
   let editSeq = 0
+  let editDocument: DocumentKey | null = null
   let queue: Promise<unknown> = Promise.resolve()
   let timer: ReturnType<typeof setInterval> | null = null
 
@@ -134,14 +145,20 @@ export function createClient(api: BridgeApi): BridgeClient {
     return run
   }
 
-  function applyState(next: StateView): void {
-    const current = state.value
-    if (current !== null
-        && (current.document.document_id !== next.document.document_id
-            || current.document.generation !== next.document.generation)) {
-      // 新身份重置后端编辑序号，前端也从 1 重新连续发送。
+  function nextEditSeq(document: DocumentKey): number {
+    if (editDocument === null
+        || editDocument.document_id !== document.document_id
+        || editDocument.generation !== document.generation) {
+      // 新身份从 1 重新连续编号；序号在任务执行时按当前文档分配。
+      editDocument = document
       editSeq = 0
     }
+    editSeq += 1
+    return editSeq
+  }
+
+  function applyState(next: StateView): void {
+    const current = state.value
     if (current !== null && next.state_version <= current.state_version) {
       return
     }
@@ -163,14 +180,14 @@ export function createClient(api: BridgeApi): BridgeClient {
       return Promise.reject(
         new BridgeError('not_ready', '桥接尚未返回初始状态'))
     }
-    const editSeqForSend = ++editSeq
     pendingEdits.value += 1
     const job = enqueue(async () => {
+      const document = currentDocument()
       const command: EditPayload = {
         type: 'edit',
         request_id: newRequestId('edit'),
-        document: currentDocument(),
-        edit_seq: editSeqForSend,
+        document,
+        edit_seq: nextEditSeq(document),
         field,
         raw,
       }
@@ -210,6 +227,20 @@ export function createClient(api: BridgeApi): BridgeClient {
       applyState(reply.state)
       return reply
     })
+  }
+
+  async function commitAndRun(
+    name: ActionName,
+    payload: Record<string, unknown> = {},
+    drafts: readonly CommittableDraft[] = [],
+  ): Promise<Reply> {
+    if (composing.value) {
+      throw new BridgeError('composing', COMPOSING_MESSAGE)
+    }
+    for (const draft of drafts) {
+      await draft.commit()
+    }
+    return runAction(name, payload)
   }
 
   function confirm(
@@ -270,6 +301,7 @@ export function createClient(api: BridgeApi): BridgeClient {
     hasPendingInput,
     sendEdit,
     runAction,
+    commitAndRun,
     confirm,
     pollOnce,
     startPolling,
@@ -291,7 +323,7 @@ export function bridgeApi(target: BridgeTarget): BridgeApi | null {
 
 export function waitForBridge(
   target: BridgeTarget | undefined = globalThis.window as unknown as BridgeTarget,
-  timeoutMs = 1000,
+  timeoutMs = BRIDGE_READY_TIMEOUT_MS,
 ): Promise<BridgeApi | null> {
   if (target === undefined) {
     return Promise.resolve(null)

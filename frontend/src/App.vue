@@ -39,8 +39,6 @@ const bridgeMissing = ref(false)
 const activePage = ref('home')
 const theme = ref<'dark' | 'light'>(resolveTheme())
 
-let pollTimer: ReturnType<typeof setInterval> | null = null
-
 function resolveTheme(): 'dark' | 'light' {
   if (typeof window !== 'undefined'
       && typeof window.matchMedia === 'function') {
@@ -132,16 +130,10 @@ onMounted(async () => {
   const created = createClient(api)
   client.value = created
   await created.pollOnce()
-  pollTimer = setInterval(() => {
-    void created.pollOnce()
-  }, 200)
+  created.startPolling(200)
 })
 
 onUnmounted(() => {
-  if (pollTimer !== null) {
-    clearInterval(pollTimer)
-    pollTimer = null
-  }
   client.value?.stopPolling()
 })
 

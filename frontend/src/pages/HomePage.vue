@@ -27,9 +27,8 @@ const draftError = computed(
 async function save(): Promise<void> {
   notice.value = ''
   try {
-    await maxFiles.commit()
-    await logDirectory.commit()
-    const reply = await props.client.runAction('save', {})
+    const reply = await props.client.commitAndRun(
+      'save', {}, [maxFiles, logDirectory])
     if (reply.status === 'error') {
       notice.value = '保存未完成，请按状态栏提示处理。'
     }

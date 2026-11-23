@@ -132,6 +132,15 @@ describe('最小纵向链路', () => {
     await wrapper.find('button[data-action="save"]').trigger('click')
     await flushPromises()
     expect(statusText(wrapper)).toBe('保存失败')
+    const types = dispatch.mock.calls.map(
+      (call) => (call[0] as BridgeCommand).type)
+    expect(types).toEqual(['edit', 'action'])
+    const action = dispatch.mock.calls
+      .map((call) => call[0] as BridgeCommand)
+      .find((command) => command.type === 'action') as {
+        acknowledged_seq: number
+      }
+    expect(action.acknowledged_seq).toBe(1)
   })
 
   it('冲突提示可见且状态栏显示外部冲突', async () => {
@@ -322,10 +331,11 @@ describe('最小纵向链路', () => {
     vi.useFakeTimers()
     const wrapper = mount(App)
     wrappers.push(wrapper)
-    await vi.advanceTimersByTimeAsync(1200)
+    await vi.advanceTimersByTimeAsync(5200)
     vi.useRealTimers()
     await flushPromises()
 
     expect(wrapper.text()).toContain('无法连接本地桥接')
+    expect(wrapper.text()).toContain('等待超时')
   })
 })
