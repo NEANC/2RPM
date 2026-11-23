@@ -2,6 +2,7 @@
 import { computed, ref } from 'vue'
 
 import { BridgeError, type BridgeClient } from '../bridge/client'
+import { launchMessage } from '../bridge/contracts'
 import type { ActionName, StateView } from '../bridge/contracts'
 import { issueFieldKey, navigateTo, PAGE_KEYS, type PageKey } from '../shell'
 
@@ -112,6 +113,8 @@ function isPageKey(value: unknown): value is PageKey {
 
 const state = computed(() => props.client.state.value)
 const documentIdentity = computed(() => documentIdentityOf(state.value))
+const launchSaving = computed(
+  () => state.value?.launch?.phase === 'saving')
 
 const summary = computed<Summary>(() => {
   const pageData = state.value?.page_data ?? {}
@@ -237,6 +240,24 @@ async function run(name: ActionName): Promise<void> {
 
 function jump(entry: DiagnosticEntry): void {
   navigateTo(entry.page, entry.field)
+}
+
+/** 请求启动独立 CLI，并按结果码显示安全提示。 */
+async function runLaunch(): Promise<void> {
+  notice.value = ''
+  try {
+    const reply = await props.client.runAction('launch_cli')
+    if (reply.status !== 'ok') {
+      notice.value = launchMessage(reply.code)
+        || '操作未完成，请按状态栏提示处理。'
+      return
+    }
+    notice.value = launchMessage(reply.code)
+  } catch (cause) {
+    notice.value = cause instanceof BridgeError
+      ? cause.message
+      : '操作未完成，请稍后重试。'
+  }
 }
 
 function countText(value: number | null, invalid: boolean): string {
@@ -462,12 +483,13 @@ function eventReason(entry: SummaryEvent): string {
       <button
         class="button"
         type="button"
-        disabled
-        title="后续版本提供"
+        data-action="launch_cli"
+        :disabled="launchSaving"
+        @click="runLaunch"
       >
-        启动 CLI
+        {{ launchSaving ? '正在保存配置…' : '启动 CLI' }}
       </button>
-      <p class="field-hint">后续版本提供。</p>
+      <p v-if="launchSaving" class="field-hint">正在保存配置…</p>
     </section>
   </section>
 </template>
