@@ -31,11 +31,20 @@ from modules.webgui.preferences import Preferences
 from modules.webgui.preferences import default_preferences_path
 from modules.webgui.preferences import load_preferences
 from modules.webgui.preferences import save_preferences
+from modules.webgui.test_service import TestService
 from modules.webgui.transactions import Transactions
 
 
 _FILE_ACTIONS = frozenset({'save_as', 'new', 'open'})
 _STRUCTURE_ACTIONS = frozenset({'list_add', 'list_delete', 'list_move'})
+_TEST_ACTIONS = frozenset({
+    'prepare_test',
+    'select_test',
+    'cancel_test',
+    'show_result',
+    'hide_result',
+    'retry_test',
+})
 _DISK_BLOCKED_ACTIONS = frozenset({
     'list_add',
     'list_delete',
@@ -102,7 +111,8 @@ class Session:
     """独占可变编辑状态的串行会话，只由调度器消费者线程调用。"""
 
     def __init__(self, document, *, clock=None, preferences_path=None,
-                 saver=None, dialogs=None, program_dir=None):
+                 saver=None, dialogs=None, program_dir=None, test_worker=None,
+                 session_dir=None):
         self._baseline = document
         self._draft = document
         self._key = DocumentKey(secrets.token_hex(16), 1)
@@ -128,6 +138,8 @@ class Session:
         self._preferences = load_preferences(self._preferences_path)
         self._persistence = Persistence(self, clock=clock, saver=saver)
         self._transactions = Transactions(self, dialogs=dialogs)
+        self._test_service = TestService(
+            self, worker=test_worker, dialogs=dialogs, session_dir=session_dir)
         self._seed()
 
     @property
@@ -146,9 +158,15 @@ class Session:
         return self._program_dir
 
     @property
+    def test_service(self):
+        """返回会话唯一的测试服务。"""
+        return self._test_service
+
+    @property
     def test_active(self):
         """返回是否已接受测试并占用活动名额。"""
-        return bool(self._test and self._test.get('active'))
+        return (self._test_service.active
+                or bool(self._test and self._test.get('active')))
 
     @property
     def exit_requested(self):
@@ -174,6 +192,11 @@ class Session:
     def revision(self):
         """返回当前修订号。"""
         return self._revision
+
+    @property
+    def edit_seq(self):
+        """返回前端已确认的编辑序号。"""
+        return self._edit_seq
 
     @property
     def path(self):
@@ -292,6 +315,15 @@ class Session:
 
     def touch(self):
         """推进状态版本，使轮询能读到事务或退出状态变化。"""
+        self._state_version += 1
+
+    def publish_test(self, state):
+        """安装测试服务发布的只读状态并推进状态版本。
+
+        Args:
+            state: 测试状态字典；空闲且无结果时为 None。
+        """
+        self._test = state
         self._state_version += 1
 
     def notify(self, code, message, severity='warning'):
@@ -447,6 +479,7 @@ class Session:
                 self.mark_conflict()
         elif event.outcome == FAILED:
             self.mark_save_failed()
+        self._test_service.on_save_completed(event)
 
     def adopt_saved(self, saved, snapshot_document, snapshot_revision):
         """采用成功保存的新基线，只确认快照内且身份一致的修改。
@@ -495,6 +528,7 @@ class Session:
         self._diagnostics = _diagnose(document.tree, document.path)
         self._seed()
         self._state_version += 1
+        self._test_service.on_document_changed()
 
     def adopt_switched(self, document, kind):
         """事务成功切换文档身份，重置修订、编辑序号与旧测试资源。
@@ -535,6 +569,7 @@ class Session:
         if kind != 'save_as':
             self._seed()
         self._state_version += 1
+        self._test_service.on_document_changed()
 
     def apply_edit(self, command):
         """应用一条单字段编辑，任何拒绝都不改变状态。
@@ -634,6 +669,14 @@ class Session:
                 and not self._transactions.conflict_prompt
                 and command.name == 'save'):
             return self._error(command.request_id, 'busy')
+        if (self._test_service.preparing
+                and (command.name in _FILE_ACTIONS
+                     or command.name in ('save', 'close'))):
+            return self._error(command.request_id, 'test_busy')
+        if command.name in _TEST_ACTIONS:
+            if self._transactions.active is not None:
+                return self._error(command.request_id, 'busy')
+            return self._test_service.handle(command)
         if (self.test_active
                 and (command.name in _FILE_ACTIONS
                      or (command.name == 'save' and self.path is None))):
@@ -666,6 +709,8 @@ class Session:
             return stale
         active = self._transactions.active
         if active is None:
+            if self._test_service.preparing:
+                return self._test_service.confirm(command)
             if command.revision != self._revision:
                 return self._error(command.request_id, 'stale_revision')
             return self._error(command.request_id, 'no_transaction')
@@ -682,7 +727,22 @@ class Session:
         Returns:
             Reply: 事务推进或拒绝结果。
         """
+        if (self._transactions.active is None
+                and self._test_service.preparing):
+            return self._test_service.dialog_completed(event)
         return self._transactions.dialog_completed(event)
+
+    def apply_test_reaped(self, result):
+        """在消费者内提交测试终态并返回最新状态。
+
+        Args:
+            result: worker 回收完成后的终态结果。
+
+        Returns:
+            StateView: 释放名额后的状态快照。
+        """
+        self._test_service.on_reaped(result)
+        return self.state_view()
 
     def _save_reply(self, request_id):
         outcome = self._persistence.save_current()

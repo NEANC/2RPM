@@ -1,0 +1,456 @@
+import copy
+
+import pytest
+
+from modules.config_document import ConfigSaveError
+
+
+def _counters(h):
+    """返回写盘、宿主选择器与进程启动的当前计数。"""
+    return (h.writes, len(h.dialogs.requests), len(h.spawned))
+
+
+def _notice_codes(state):
+    return [item['code'] for item in state.diagnostics
+            if item.get('kind') == 'notice']
+
+
+def _changed_text(h):
+    text = h.path.read_text(encoding='utf-8')
+    changed = text.replace('max_log_files: 15', 'max_log_files: 16')
+    assert changed != text
+    return changed
+
+
+@pytest.mark.parametrize(('first', 'second'), [
+    ('capture', 'upload'),
+    ('upload', 'notify'),
+    ('notify', 'capture'),
+])
+def test_three_kinds_compete_for_prepare_right(h, first, second):
+    prepared = h.action('prepare_test', kind=first)
+
+    assert prepared.status == 'ok'
+    assert prepared.code == 'test_parameters_required'
+    assert h.state.test['stage'] == 'preparing'
+    before = _counters(h)
+
+    blocked = h.action('prepare_test', kind=second)
+
+    assert blocked.status == 'error'
+    assert blocked.code == 'test_busy'
+    assert _counters(h) == before
+
+
+def test_prepare_busy_blocks_before_side_effect(h):
+    h.action('set_preferences', auto_save=False)
+    h.edit('log.max_log_files', '16')
+    prepared = h.action('prepare_test', kind='capture')
+
+    assert prepared.code == 'confirmation_required'
+    assert h.state.test['phase'] == 'awaiting_save'
+    before = _counters(h)
+
+    blocked = h.action('prepare_test', kind='upload')
+
+    assert blocked.code == 'test_busy'
+    assert _counters(h) == before
+
+
+def test_manual_dirty_offers_save_or_cancel(h):
+    h.action('set_preferences', auto_save=False)
+    h.edit('log.max_log_files', '16')
+
+    prepared = h.action('prepare_test', kind='capture')
+
+    assert prepared.status == 'ok'
+    assert prepared.code == 'confirmation_required'
+    assert h.state.test['phase'] == 'awaiting_save'
+    assert h.state.test['options'] == ['save', 'cancel']
+    before = _counters(h)
+
+    cancelled = h.answer('cancel')
+
+    assert cancelled.code == 'cancelled'
+    assert h.state.test is None
+    assert h.state.dirty is True
+    assert _counters(h) == before
+
+
+def test_manual_dirty_save_and_continue(h):
+    h.action('set_preferences', auto_save=False)
+    h.edit('log.max_log_files', '16')
+    h.action('prepare_test', kind='capture')
+
+    saving = h.answer('save')
+
+    assert saving.code == 'test_saving'
+    h.wait_save()
+    state = h.state
+    assert state.test['stage'] == 'preparing'
+    assert state.test['phase'] == 'awaiting_parameters'
+    assert state.dirty is False
+    assert h.writes == 1
+
+    started = h.action('select_test', parameters={})
+
+    assert started.code == 'test_started'
+    assert h.state.test['active'] is True
+    assert len(h.worker.spawned) == 1
+
+
+def test_save_failure_stops_before_worker(h, monkeypatch):
+    def failing_saver(document, path, *, expected_fingerprint):
+        raise ConfigSaveError('磁盘已满')
+
+    monkeypatch.setattr(h.session.persistence, 'saver', failing_saver)
+    h.action('set_preferences', auto_save=False)
+    h.edit('log.max_log_files', '16')
+    h.action('prepare_test', kind='capture')
+
+    reply = h.answer('save')
+    h.wait_save()
+
+    assert reply.code == 'test_saving'
+    state = h.state
+    assert state.test is None
+    assert state.dirty is True
+    assert h.writes == 0
+    assert h.spawned == []
+    assert _notice_codes(state) == ['save_failed']
+
+
+def test_auto_save_failure_stops_preparation(h, monkeypatch):
+    def failing_saver(document, path, *, expected_fingerprint):
+        raise ConfigSaveError('磁盘已满')
+
+    monkeypatch.setattr(h.session.persistence, 'saver', failing_saver)
+    h.edit('log.max_log_files', '16')
+
+    prepared = h.action('prepare_test', kind='capture')
+
+    assert prepared.code == 'test_saving'
+    h.wait_save()
+
+    state = h.state
+    assert state.test is None
+    assert h.writes == 0
+    assert h.spawned == []
+    assert _notice_codes(state) == ['save_failed']
+
+
+def test_path_selection_cancel_zero_worker(h_new):
+    prepared = h_new.action('prepare_test', kind='capture')
+
+    assert prepared.code == 'path_required'
+    assert h_new.dialogs.requests == ['save_as']
+    before = _counters(h_new)
+
+    cancelled = h_new.test_cancel_picker()
+
+    assert cancelled.code == 'cancelled'
+    assert h_new.state.test is None
+    assert _counters(h_new) == before
+    assert h_new.spawned == []
+
+
+def test_prepare_allows_own_first_save_only(h_new):
+    prepared = h_new.action('prepare_test', kind='capture')
+
+    assert prepared.code == 'path_required'
+    before = _counters(h_new)
+    for name in ('open', 'new', 'save_as', 'save', 'close'):
+        blocked = h_new.action(name)
+        assert blocked.code == 'test_busy'
+        assert _counters(h_new) == before
+
+    saved = h_new.test_pick(h_new.path)
+
+    assert saved.code == 'test_parameters_required'
+    assert h_new.writes == 1
+    assert h_new.dialogs.requests == ['save_as']
+    assert h_new.state.test['phase'] == 'awaiting_parameters'
+    assert h_new.state.document.generation == 2
+
+    started = h_new.action('select_test', parameters={})
+
+    assert started.code == 'test_started'
+    assert len(h_new.worker.spawned) == 1
+
+
+def test_saved_clean_does_not_require_save_confirmation(h):
+    prepared = h.action('prepare_test', kind='capture')
+
+    assert prepared.code == 'test_parameters_required'
+    assert h.state.test['phase'] == 'awaiting_parameters'
+    assert h.writes == 0
+    assert h.dialogs.requests == []
+    assert h.spawned == []
+
+
+def test_upload_send_confirmation(h):
+    h.action('prepare_test', kind='upload')
+
+    selected = h.action(
+        'select_test', parameters={'image_path': str(h.path)})
+
+    assert selected.code == 'confirmation_required'
+    assert h.state.test['phase'] == 'awaiting_send'
+    assert h.state.test['options'] == ['send', 'cancel']
+    assert h.spawned == []
+
+    sent = h.answer('send')
+
+    assert sent.code == 'test_started'
+    assert len(h.worker.spawned) == 1
+    assert h.state.test['active'] is True
+
+
+def test_cancel_send_does_not_start_worker(h):
+    h.action('prepare_test', kind='notify')
+    h.action('select_test', parameters={})
+    assert h.state.test['phase'] == 'awaiting_send'
+
+    cancelled = h.answer('cancel')
+
+    assert cancelled.code == 'cancelled'
+    assert h.state.test is None
+    assert h.spawned == []
+
+
+def test_cancel_send_keeps_saved_draft(h):
+    h.action('set_preferences', auto_save=False)
+    h.edit('log.max_log_files', '16')
+    h.action('prepare_test', kind='upload')
+    h.answer('save')
+    h.wait_save()
+    assert h.writes == 1
+    h.action('select_test', parameters={'image_path': str(h.path)})
+
+    cancelled = h.answer('cancel')
+
+    assert cancelled.code == 'cancelled'
+    assert h.writes == 1
+    assert h.state.dirty is False
+    assert h.spawned == []
+
+
+def test_revalidate_after_send_confirmation(h):
+    h.action('prepare_test', kind='upload')
+    h.action('select_test', parameters={'image_path': str(h.path)})
+    assert h.state.test['phase'] == 'awaiting_send'
+
+    h.external_write(_changed_text(h))
+
+    stale = h.answer('send')
+
+    assert stale.status == 'error'
+    assert stale.code == 'test_stale'
+    assert h.state.test is None
+    assert h.spawned == []
+    assert _notice_codes(h.state) == ['test_stale']
+
+
+def test_active_blocks_all_identity_changes_before_side_effect(h):
+    h.action('set_preferences', auto_save=False)
+    started = h.start_test('capture')
+
+    assert started.code == 'test_started'
+    before = _counters(h)
+    for name in ('new', 'open', 'save_as'):
+        reply = h.action(name)
+        assert reply.code == 'test_active'
+        assert _counters(h) == before
+
+    h.edit('log.max_log_files', '16')
+    h.external_write(_changed_text(h))
+    h.advance(1000)
+    assert h.transaction['kind'] == 'conflict'
+    before = _counters(h)
+
+    conflict_save_as = h.action('save_as')
+
+    assert conflict_save_as.code == 'test_active'
+    assert _counters(h) == before
+
+
+def test_active_allows_edit_and_save(h):
+    h.start_test('capture')
+    assert h.state.test['active'] is True
+
+    edited = h.edit('log.max_log_files', '16')
+
+    assert edited.status == 'ok'
+    assert h.state.dirty is True
+    saved = h.action('save')
+    assert saved.status == 'ok'
+    assert saved.code in ('saved', 'saving')
+    h.wait_save()
+    assert h.state.test['active'] is True
+
+
+def test_cancel_not_reaped_still_busy(h):
+    h.start_test('capture')
+    request = h.worker.spawned[0]
+
+    cancelling = h.action('cancel_test')
+
+    assert cancelling.code == 'cancelling'
+    assert h.worker.cancelled == [request.request_id]
+    state = h.state
+    assert state.test['active'] is True
+    assert state.test['stage'] == 'reaping'
+    before = _counters(h)
+
+    blocked = h.action('prepare_test', kind='capture')
+
+    assert blocked.code == 'test_busy'
+    assert _counters(h) == before
+
+    reaped = h.reap('success')
+
+    assert reaped.test['active'] is False
+    assert reaped.test['stage'] == 'idle'
+    assert reaped.test['result']['status'] == 'cancelled'
+
+
+def test_reaped_does_not_replay_rejected_switch(h):
+    h.start_test('capture')
+    original = h.state.document
+    rejected = h.action('new')
+    assert rejected.code == 'test_active'
+    requests = list(h.dialogs.requests)
+
+    reaped = h.reap('success')
+
+    assert reaped.document == original
+    assert reaped.test['result']['status'] == 'success'
+    assert h.transaction is None
+    assert h.dialogs.requests == requests
+    assert len(h.worker.spawned) == 1
+
+
+def test_edit_does_not_mutate_snapshot(h):
+    h.start_test('capture')
+    request = h.worker.spawned[0]
+    snapshot = copy.deepcopy(request.config)
+
+    assert h.edit('log.max_log_files', '16').status == 'ok'
+
+    assert request.config == snapshot
+    assert h.state.dirty is True
+    assert h.state.test['active'] is True
+
+
+def test_start_failure_releases_after_cleanup(h):
+    h.worker.raise_on_start = True
+
+    reply = h.start_test('capture')
+
+    assert reply.status == 'error'
+    assert reply.code == 'failed'
+    assert h.worker.closed == 1
+    assert h.state.test is None
+    assert h.session.test_active is False
+
+    h.worker.raise_on_start = False
+    prepared = h.action('prepare_test', kind='capture')
+    assert prepared.code == 'test_parameters_required'
+
+
+def test_hide_does_not_release(h):
+    h.start_test('capture')
+
+    hidden = h.action('hide_result')
+
+    assert hidden.code == 'hidden'
+    assert h.state.test['active'] is True
+    before = _counters(h)
+    blocked = h.action('prepare_test', kind='capture')
+    assert blocked.code == 'test_busy'
+    assert _counters(h) == before
+
+
+def test_reclick_capture_restores_result(h):
+    h.start_test('capture')
+    h.reap('success', preview_id='preview-1')
+
+    restored = h.action('prepare_test', kind='capture')
+
+    assert restored.status == 'ok'
+    assert restored.code == 'test_result_available'
+    assert len(h.worker.spawned) == 1
+    state = h.state
+    assert state.test['stage'] == 'idle'
+    assert state.test['visible'] is True
+    assert state.test['result']['preview_id'] == 'preview-1'
+    assert h.action('hide_result').code == 'hidden'
+    assert h.state.test['visible'] is False
+
+
+def test_notify_entry_disabled_while_active(h):
+    h.start_test('notify')
+    h.answer('send')
+    h.reap('partial')
+    assert h.state.test['result']['status'] == 'partial'
+
+    restarted = h.action('prepare_test', kind='notify')
+
+    assert restarted.code == 'test_parameters_required'
+
+
+def test_notify_entry_busy_during_active_test(h):
+    h.action('prepare_test', kind='notify')
+    h.action('select_test', parameters={})
+    h.answer('send')
+    before = _counters(h)
+
+    blocked = h.action('prepare_test', kind='notify')
+
+    assert blocked.code == 'test_busy'
+    assert _counters(h) == before
+
+
+def test_cancel_during_preparation_releases_right(h):
+    h.action('prepare_test', kind='capture')
+
+    cancelled = h.action('cancel_test')
+
+    assert cancelled.code == 'cancelled'
+    assert h.state.test is None
+    assert h.spawned == []
+
+    again = h.action('prepare_test', kind='capture')
+    assert again.code == 'test_parameters_required'
+
+
+def test_external_reload_aborts_preparation(h):
+    h.action('prepare_test', kind='capture')
+    h.external_write(_changed_text(h))
+
+    h.advance(1000)
+
+    assert h.state.test is None
+    assert h.spawned == []
+    assert _notice_codes(h.state) == ['test_stale']
+    again = h.action('prepare_test', kind='capture')
+    assert again.code == 'test_parameters_required'
+
+
+def test_state_exposes_stage_and_result(h):
+    h.start_test('capture')
+
+    state = h.state.test
+    assert state['stage'] == 'running'
+    assert state['active'] is True
+    assert state['kind'] == 'capture'
+    assert state['result'] is None
+
+    reaped = h.reap('failure', problem='网络不可用', solution='稍后重试')
+
+    assert reaped.test['stage'] == 'idle'
+    assert reaped.test['active'] is False
+    assert reaped.test['visible'] is True
+    assert reaped.test['result']['status'] == 'failure'
+    assert reaped.test['result']['problem'] == '网络不可用'
+    assert reaped.test['result']['solution'] == '稍后重试'

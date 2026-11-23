@@ -17,6 +17,7 @@ from modules.webgui.contracts import parse_command
 from modules.webgui.contracts import reply_to_dict
 from modules.webgui.contracts import state_to_dict
 from modules.webgui.persistence import SaveCompleted
+from modules.webgui.test_service import TestResult
 from modules.webgui.transactions import DialogCompleted
 
 
@@ -169,6 +170,8 @@ class Dispatcher:
             job.result = self._session.state_view()
         elif isinstance(job.event, DialogCompleted):
             job.result = self._session.dialog_completed(job.event)
+        elif isinstance(job.event, TestResult):
+            job.result = self._session.apply_test_reaped(job.event)
         elif job.event is None:
             job.result = self._session.state_view()
 

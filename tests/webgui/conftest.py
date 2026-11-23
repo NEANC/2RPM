@@ -7,11 +7,14 @@ import pytest
 
 from modules.config import _make_write_yaml
 from modules.config import get_default_config
+from modules.config_document import new_document
 from modules.config_document import read_document
+from modules.webgui.contracts import PROTOCOL_VERSION
 from modules.webgui.contracts import DocumentKey
 from modules.webgui.contracts import document_key_to_dict
 from modules.webgui.dispatcher import Dispatcher
 from modules.webgui.session import Session
+from modules.webgui.test_service import TestResult
 from modules.webgui.transactions import DialogCompleted
 
 
@@ -54,13 +57,38 @@ class FakeSelector:
 
 
 class FakeWorker:
-    """测试 worker 替身，只记录请求，不启动真实进程。"""
+    """测试 worker 替身，只记录启动与回收请求，不创建真实进程。"""
 
     def __init__(self):
-        self.requests = []
+        self.spawned = []
+        self.cancelled = []
+        self.closed = 0
+        self.raise_on_start = False
 
-    def submit(self, request):
-        self.requests.append(request)
+    def start(self, request):
+        """记录一次测试启动请求；按需模拟启动失败。
+
+        Args:
+            request: 测试服务固定的请求快照。
+
+        Raises:
+            RuntimeError: raise_on_start 为 True 时模拟创建失败。
+        """
+        if self.raise_on_start:
+            raise RuntimeError('测试 worker 启动失败')
+        self.spawned.append(request)
+
+    def cancel(self, request_id):
+        """记录一次取消请求，不等待真实回收。
+
+        Args:
+            request_id: 需要取消的测试请求标识。
+        """
+        self.cancelled.append(request_id)
+
+    def close(self):
+        """记录一次资源清理调用。"""
+        self.closed += 1
 
 
 class FakeCli:
@@ -76,17 +104,29 @@ class FakeCli:
 class Harness:
     """包装真实会话与调度器的测试驱动，辅助方法均走桥接命令。"""
 
-    def __init__(self, path, session, dispatcher, clock, writes, dialogs):
+    def __init__(self, path, session, dispatcher, clock, writes, dialogs,
+                 worker=None):
         self.path = path
         self.session = session
         self.dispatcher = dispatcher
         self.clock = clock
         self.dialogs = dialogs
-        self.worker = FakeWorker()
+        self.worker = worker if worker is not None else FakeWorker()
         self.cli = FakeCli()
         self._writes = writes
-        self._digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        self._digest = self._digest_of()
         self._request_ids = itertools.count(1)
+
+    def _digest_of(self):
+        """读取目标文件的当前摘要，文件尚不存在时返回 None。
+
+        Returns:
+            str | None: 目标文件 SHA-256；缺失时为 None。
+        """
+        try:
+            return hashlib.sha256(self.path.read_bytes()).hexdigest()
+        except FileNotFoundError:
+            return None
 
     @property
     def state(self):
@@ -103,7 +143,8 @@ class Harness:
 
     @property
     def spawned(self):
-        return self.cli.spawned
+        """返回 CLI 与测试 worker 的启动记录，供零副作用断言。"""
+        return self.cli.spawned + self.worker.spawned
 
     @property
     def transaction(self):
@@ -111,10 +152,12 @@ class Harness:
         return self.state.transaction
 
     def _sync(self, atomic_before=None):
-        digest = hashlib.sha256(self.path.read_bytes()).hexdigest()
+        digest = self._digest_of()
         if digest == self._digest:
             return
         self._digest = digest
+        if digest is None:
+            return
         if atomic_before is not None and len(self._writes) == atomic_before:
             self._writes.append('<content>')
 
@@ -168,8 +211,14 @@ class Harness:
     def answer(self, choice, transaction_id=None, document=None,
                request_id=None, revision=None):
         transaction = self.state.transaction
+        test = self.state.test
         if transaction_id is None:
-            transaction_id = transaction['id'] if transaction else 'transaction-1'
+            if transaction:
+                transaction_id = transaction['id']
+            elif test and test.get('transaction_id'):
+                transaction_id = test['transaction_id']
+            else:
+                transaction_id = 'transaction-1'
         if revision is None:
             revision = self.state.revision
         command = self._command(
@@ -201,9 +250,71 @@ class Harness:
         """以取消操作完成当前对话框事务。"""
         return self.dialogue(None)
 
+    def test_dialogue(self, selection):
+        """投递测试准备阶段的路径选择结果。
+
+        Args:
+            selection: 选择器返回的路径字符串；取消时为 None。
+
+        Returns:
+            Reply: 测试准备推进结果。
+        """
+        test = self.state.test
+        assert test is not None and test.get('transaction_id'), (
+            '没有待完成的测试路径选择')
+        event = DialogCompleted(
+            test['transaction_id'], self.state.document, self.state.revision,
+            selection)
+        reply = self.dispatcher.post(event)
+        self._sync()
+        return reply
+
+    def test_pick(self, path):
+        """以选定路径完成测试准备的首次保存。"""
+        return self.test_dialogue(str(path))
+
+    def test_cancel_picker(self):
+        """取消测试准备的路径选择。"""
+        return self.test_dialogue(None)
+
     def set_test(self, value):
         """植入测试状态，用于验证切换互斥点而无需真实 worker。"""
         self.session._test = value
+
+    def start_test(self, kind='capture', parameters=None):
+        """完成准备与参数选择，返回测试启动回复。
+
+        Args:
+            kind: 测试类型。
+            parameters: 传给 select_test 的参数；默认空字典。
+
+        Returns:
+            Reply: select_test 的回复。
+        """
+        prepared = self.action('prepare_test', kind=kind)
+        assert prepared.code == 'test_parameters_required', prepared.code
+        return self.action('select_test', parameters=dict(parameters or {}))
+
+    def reap(self, status='success', **fields):
+        """以给定状态完成回收，驱动测试服务提交终态并释放名额。
+
+        Args:
+            status: 终态；success/failure/partial/cancelled。
+            **fields: problem、solution、preview_id、upload_url、channels。
+
+        Returns:
+            StateView: 回收后的状态快照。
+        """
+        request = self.session.test_service.request
+        assert request is not None, '没有活动的测试请求'
+        result = TestResult(
+            PROTOCOL_VERSION, request.request_id, request.document,
+            request.revision, status, fields.get('problem', ''),
+            fields.get('solution', ''), fields.get('preview_id'),
+            fields.get('upload_url'), list(fields.get('channels', [])))
+        self.dispatcher.post(result)
+        self._sync()
+        return self.state
 
     def submit(self, command):
         return self._call(self.dispatcher.submit, command)
@@ -258,22 +369,50 @@ def _write_default_config(path):
     path.write_text(stream.getvalue(), encoding='utf-8')
 
 
-@pytest.fixture
-def h(tmp_path, monkeypatch):
-    path = tmp_path / 'config.yaml'
-    preferences_path = tmp_path / 'gui.ini'
-    _write_default_config(path)
+def _make_harness(tmp_path, monkeypatch, document, path):
+    """按给定初始文档装配会话、调度器与测试驱动。
+
+    Args:
+        tmp_path: 临时目录。
+        monkeypatch: pytest 的猴子补丁对象。
+        document: 会话初始文档。
+        path: 目标配置文件路径；可以尚不存在。
+
+    Returns:
+        Harness: 可驱动真实调度器的测试驱动。
+    """
     writes = []
     _install_write_counter(monkeypatch, path, writes)
     clock = ManualClock()
     dialogs = FakeSelector()
+    worker = FakeWorker()
     session = Session(
-        read_document(path), clock=clock, preferences_path=preferences_path,
-        dialogs=dialogs, program_dir=tmp_path)
+        document, clock=clock, preferences_path=tmp_path / 'gui.ini',
+        dialogs=dialogs, program_dir=tmp_path, test_worker=worker,
+        session_dir=tmp_path)
     dispatcher = Dispatcher(session)
-    harness = Harness(path, session, dispatcher, clock, writes, dialogs)
+    return Harness(path, session, dispatcher, clock, writes, dialogs, worker)
+
+
+@pytest.fixture
+def h(tmp_path, monkeypatch):
+    path = tmp_path / 'config.yaml'
+    _write_default_config(path)
+    harness = _make_harness(tmp_path, monkeypatch, read_document(path), path)
     try:
         yield harness
     finally:
-        session.persistence.wait_for_save()
-        dispatcher.close()
+        harness.session.persistence.wait_for_save()
+        harness.dispatcher.close()
+
+
+@pytest.fixture
+def h_new(tmp_path, monkeypatch):
+    """返回无路径新配置的测试驱动，用于首次保存与路径选择场景。"""
+    path = tmp_path / 'config.yaml'
+    harness = _make_harness(tmp_path, monkeypatch, new_document(), path)
+    try:
+        yield harness
+    finally:
+        harness.session.persistence.wait_for_save()
+        harness.dispatcher.close()
