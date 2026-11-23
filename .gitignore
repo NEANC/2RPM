@@ -169,6 +169,8 @@ cython_debug/
 *.exe
 *.log
 *.txt
+!requirements-webgui-build.lock.txt
+!requirements-webgui.lock.txt
 # AI 生成文档
 gpt*.md
 ds*.md
