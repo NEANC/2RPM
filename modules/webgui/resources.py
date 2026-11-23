@@ -287,6 +287,8 @@ class Resources:
         """
         if type(preview_id) is not str or not _PREVIEW_ID.match(preview_id):
             return None
+        if preview_id in self._previews:
+            return preview_id
         root = self._preview_root.resolve()
         for suffix in _IMAGE_TYPES:
             try:

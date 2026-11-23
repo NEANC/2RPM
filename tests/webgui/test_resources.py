@@ -274,6 +274,23 @@ def test_register_preview_id_accepts_only_known_images(tmp_path):
         resource.stop()
 
 
+def test_register_preview_id_short_circuits_known_id(monkeypatch, tmp_path):
+    """已登记的预览标识直接复用，不重复解析或检查文件。"""
+    resource = _build(tmp_path)
+    preview_id = 'a1b2c3d4e5f60719'
+    (tmp_path / 'shots' / f'{preview_id}.jpg').write_bytes(PNG_BYTES)
+    try:
+        assert resource.register_preview_id(preview_id) == preview_id
+
+        def forbidden(self):
+            raise AssertionError('重复登记不应再次检查文件')
+
+        monkeypatch.setattr(Path, 'is_file', forbidden)
+        assert resource.register_preview_id(preview_id) == preview_id
+    finally:
+        resource.stop()
+
+
 def test_bridge_registers_preview_and_document_switch_clears(tmp_path):
     """桥接从测试结果登记预览，文档切换后同一标识不可再取。"""
     resource = _build(tmp_path)
