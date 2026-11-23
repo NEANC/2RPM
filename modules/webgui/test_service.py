@@ -139,7 +139,6 @@ class TestService:
         self._preparing = None
         self._active = None
         self._result = None
-        self._result_kind = None
         self._visible = False
         self._internal_switch = False
 
@@ -186,8 +185,8 @@ class TestService:
             request_id = active.request.request_id
         elif self._result is None:
             return None
-        if kind is None and self._result is not None:
-            kind = self._result_kind
+        if kind is None:
+            kind = self._result['kind']
             document = self._session.document_key
             revision = self._session.revision
         return {
@@ -275,14 +274,10 @@ class TestService:
         if self._preparing is not None:
             return self._error(request_id, 'test_busy')
         if self._active is not None:
-            if (restore and kind == self._active.request.kind
-                    and kind in RESTORE_KINDS and self._result is not None):
-                self._visible = True
-                self._refresh()
-                return self._ok(request_id, 'test_result_available')
             return self._error(request_id, 'test_busy')
         if (restore and kind in RESTORE_KINDS
-                and self._result is not None and self._result_kind == kind):
+                and self._result is not None
+                and self._result['kind'] == kind):
             self._visible = True
             self._refresh()
             return self._ok(request_id, 'test_result_available')
@@ -602,7 +597,7 @@ class TestService:
         image_path = parameters.get('image_path')
         if image_path is None:
             return True
-        return Path(image_path).is_absolute() and Path(image_path).is_file()
+        return Path(image_path).is_file()
 
     def _accept(self, request_id):
         """复验文档、修订、磁盘与参数后原子占用活动名额。
@@ -633,8 +628,6 @@ class TestService:
             return self._abort(request_id, 'test_stale', notice=True)
         config_dir = Path(path).resolve().parent
         session_dir = Path(self._session_dir).resolve()
-        if not config_dir.is_absolute() or not session_dir.is_absolute():
-            return self._abort(request_id, 'test_stale')
         request = TestRequest(
             PROTOCOL_VERSION, _new_id('test'), session.document_key,
             session.revision, copy.deepcopy(session.draft_document.tree),
@@ -642,7 +635,6 @@ class TestService:
             copy.deepcopy(prep.parameters))
         self._preparing = None
         self._result = None
-        self._result_kind = None
         self._visible = False
         self._active = _Active(request)
         self._refresh()
@@ -707,7 +699,6 @@ class TestService:
             'upload_url': result.upload_url,
             'channels': list(result.channels),
         }
-        self._result_kind = active.request.kind
         self._visible = True
         self._active = None
         self._refresh()
@@ -737,7 +728,6 @@ class TestService:
         """文档身份变化时清除旧结果，并在非内部保存时结束准备动作。"""
         had_result = self._result is not None or self._visible
         self._result = None
-        self._result_kind = None
         self._visible = False
         if self._preparing is None or self._internal_switch:
             if had_result or self._active is not None:
@@ -795,7 +785,7 @@ class TestService:
             return self._error(request_id, 'no_result')
         session = self._session
         return self.prepare(
-            self._result_kind, session.document_key, session.edit_seq,
+            self._result['kind'], session.document_key, session.edit_seq,
             request_id=request_id, restore=False)
 
     def _abort(self, request_id, code, *, ok=False, notice=False):
