@@ -42,6 +42,8 @@ STALE_NOTICE = 'test_stale'
 STALE_MESSAGE = '文档已变化，测试准备已取消，请重新选择参数'
 START_FAILED_NOTICE = 'test_start_failed'
 START_FAILED_MESSAGE = '测试启动失败，已释放测试名额'
+UNAVAILABLE_NOTICE = 'test_unavailable'
+UNAVAILABLE_MESSAGE = '测试功能暂不可用'
 
 IDLE = 'idle'
 PREPARING = 'preparing'
@@ -273,6 +275,7 @@ class TestService:
         if acknowledged_seq != session.edit_seq:
             return self._error(request_id, 'unacknowledged_edit')
         if self.worker is None:
+            session.notify(UNAVAILABLE_NOTICE, UNAVAILABLE_MESSAGE)
             return self._error(request_id, 'test_unavailable')
         if self._preparing is not None:
             return self._error(request_id, 'test_busy')

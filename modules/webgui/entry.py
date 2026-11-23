@@ -187,6 +187,21 @@ def _build_resources():
     return Resources(preview_root=_preview_root())
 
 
+def _create_session(document, resources):
+    """用与资源登记相同的会话目录创建图形会话。
+
+    Args:
+        document: 初始配置文档。
+        resources: 已绑定预览根目录的资源对象。
+
+    Returns:
+        Session: 测试服务与预览登记共用同一会话目录。
+    """
+    return Session(
+        document, program_dir=get_program_directory(),
+        session_dir=resources.preview_root)
+
+
 def _run_gui(config_path):
     """组装会话、调度器、桥接与宿主，并在退出后回收调度器。
 
@@ -205,7 +220,7 @@ def _run_gui(config_path):
         return _EXIT_FAILED
     resources = _build_resources()
     try:
-        session = Session(document, program_dir=get_program_directory())
+        session = _create_session(document, resources)
         dispatcher = Dispatcher(session)
         bridge = Bridge(dispatcher, resources)
         try:
