@@ -5,6 +5,8 @@
 import sys
 import types
 
+import pytest
+
 from modules.webgui import entry
 from modules.webgui import host as host_module
 from modules.webgui.bridge import Bridge
@@ -12,6 +14,15 @@ from modules.webgui.host import WEBVIEW2_DOWNLOAD_URL
 from modules.webgui.host import Host
 
 DOCUMENT = {'document_id': 'a' * 32, 'generation': 1}
+
+
+@pytest.fixture(autouse=True)
+def fake_system(monkeypatch):
+    """以可调用的 Action 替身隔离 UI 线程委托创建。"""
+    module = types.ModuleType('System')
+    module.Action = lambda callback: callback
+    monkeypatch.setitem(sys.modules, 'System', module)
+    return module
 
 
 class FakeEvent:
@@ -42,11 +53,19 @@ class FakeNavigationStarting:
 class FakeNative:
     """暴露 pywebview 6.2.1 原生控件结构的窗口替身。"""
 
-    def __init__(self, failure=None):
+    def __init__(self, failure=None, invoke_failure=None):
         core = types.SimpleNamespace(
             NavigationStarting=FakeNavigationStarting(failure))
         self.webview = types.SimpleNamespace(CoreWebView2=core)
         self.Handle = types.SimpleNamespace(ToInt32=lambda: 0)
+        self.invoked = 0
+        self.invoke_failure = invoke_failure
+
+    def Invoke(self, action):
+        self.invoked += 1
+        if self.invoke_failure is not None:
+            raise self.invoke_failure
+        action()
 
 
 _DEFAULT_NATIVE = object()
@@ -430,6 +449,37 @@ def test_navigation_guard_fails_closed_on_subscribe_error():
     assert fake.window.destroyed == 1
     assert host._window is None
     assert host._navigation_guarded is False
+    assert host._on_closing() is True
+
+
+def test_loaded_guard_runs_on_ui_thread():
+    fake = FakeWebview()
+    messages = []
+    host = _host(
+        fake, message_box=lambda text, caption, style: messages.append(text))
+
+    host.run(FakeBridge())
+    fake.window.events.loaded.handlers[0](fake.window)
+
+    assert fake.window.native.invoked == 1
+    assert host._navigation_guarded is True
+    assert messages == []
+    assert fake.window.destroyed == 0
+
+
+def test_loaded_guard_fails_closed_when_marshal_fails():
+    fake = FakeWebview(
+        native=FakeNative(invoke_failure=RuntimeError('no invoke')))
+    messages = []
+    host = _host(
+        fake, message_box=lambda text, caption, style: messages.append(text))
+
+    host.run(FakeBridge())
+    fake.window.events.loaded.handlers[0](fake.window)
+
+    assert len(messages) == 1
+    assert fake.window.destroyed == 1
+    assert host._window is None
     assert host._on_closing() is True
 
 

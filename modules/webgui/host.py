@@ -348,7 +348,11 @@ class Host:
         return self.request_close()
 
     def _on_loaded(self, window=None):
-        """校验实际渲染器并接管外部顶层导航。
+        """把渲染器与导航校验调度到 UI 线程执行。
+
+        pywebview 的 loaded 回调运行在后台线程；直接访问 WinForms 控件或
+        CoreWebView2 事件会跨线程操作 COM。这里统一经 native.Invoke 回到
+        UI 线程，调度失败仍按 fail-closed 处理。
 
         Args:
             window: pywebview 传入的窗口对象；缺失时使用当前窗口。
@@ -356,13 +360,44 @@ class Host:
         target = window if window is not None else self._window
         if target is None:
             return
-        if not self._renderer_is_edgechromium():
+        outcome = {'ok': False, 'reason': 'navigation'}
+
+        def verify():
+            if not self._renderer_is_edgechromium():
+                outcome['reason'] = 'renderer'
+                return
+            if not self._guard_navigation(target):
+                return
+            self._apply_title_theme(target)
+            outcome['ok'] = True
+
+        try:
+            self._marshal_to_ui(target, verify)
+        except Exception:
+            outcome['reason'] = 'navigation'
+        if outcome['ok']:
+            return
+        if outcome['reason'] == 'renderer':
             self._abort_startup(target, _RENDERER_TEXT)
             return
-        if not self._guard_navigation(target):
-            self._abort_startup(target, _NAVIGATION_TEXT)
-            return
-        self._apply_title_theme(target)
+        self._abort_startup(target, _NAVIGATION_TEXT)
+
+    def _marshal_to_ui(self, window, callback):
+        """通过 WinForms Invoke 把回调调度到窗口 UI 线程。
+
+        Args:
+            window: 原生窗口对象。
+            callback: 在 UI 线程执行的回调。
+
+        Raises:
+            RuntimeError: 原生窗口或 Invoke 不可用。
+        """
+        native = getattr(window, 'native', None)
+        invoke = getattr(native, 'Invoke', None)
+        if invoke is None:
+            raise RuntimeError('缺少原生 UI 调度入口')
+        from System import Action
+        invoke(Action(callback))
 
     def _renderer_is_edgechromium(self):
         """确认 pywebview 实际选择的是 EdgeChromium 渲染器。
