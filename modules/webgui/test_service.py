@@ -545,13 +545,13 @@ class TestService:
             parameters = dict(parameters)
             parameters.pop('host', None)
             item_id = parameters.get('host_item_id')
-            if item_id is not None:
-                host = self._session.stable_item(
-                    ('push', 'screenshot', 'image_host'), item_id)
-                if not isinstance(host, Mapping):
-                    return self._error(
-                        request_id, 'invalid_test_parameters')
-                parameters['host'] = host
+            if type(item_id) is not str or not item_id:
+                return self._error(request_id, 'invalid_test_parameters')
+            host = self._session.stable_item(
+                ('push', 'screenshot', 'image_host'), item_id)
+            if not isinstance(host, Mapping):
+                return self._error(request_id, 'invalid_test_parameters')
+            parameters['host'] = host
         prep.parameters = copy.deepcopy(parameters)
         if prep.kind in SEND_KINDS:
             prep.phase = AWAITING_SEND

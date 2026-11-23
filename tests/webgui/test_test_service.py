@@ -199,10 +199,12 @@ def test_saved_clean_does_not_require_save_confirmation(h):
 
 
 def test_upload_send_confirmation(h):
+    item_id = _host_item(h)
     h.action('prepare_test', kind='upload')
 
     selected = h.action(
-        'select_test', parameters={'image_path': str(h.path)})
+        'select_test', parameters={
+            'image_path': str(h.path), 'host_item_id': item_id})
 
     assert selected.code == 'confirmation_required'
     assert h.state.test['phase'] == 'awaiting_send'
@@ -229,13 +231,15 @@ def test_cancel_send_does_not_start_worker(h):
 
 
 def test_cancel_send_keeps_saved_draft(h):
+    item_id = _host_item(h)
     h.action('set_preferences', auto_save=False)
     h.edit('log.max_log_files', '16')
     h.action('prepare_test', kind='upload')
     h.answer('save')
     h.wait_save()
     assert h.writes == 1
-    h.action('select_test', parameters={'image_path': str(h.path)})
+    h.action('select_test', parameters={
+        'image_path': str(h.path), 'host_item_id': item_id})
 
     cancelled = h.answer('cancel')
 
@@ -246,8 +250,10 @@ def test_cancel_send_keeps_saved_draft(h):
 
 
 def test_revalidate_after_send_confirmation(h):
+    item_id = _host_item(h)
     h.action('prepare_test', kind='upload')
-    h.action('select_test', parameters={'image_path': str(h.path)})
+    h.action('select_test', parameters={
+        'image_path': str(h.path), 'host_item_id': item_id})
     assert h.state.test['phase'] == 'awaiting_send'
 
     h.external_write(_changed_text(h))
@@ -620,14 +626,30 @@ def test_non_mapping_host_item_rejected_at_select(h):
 
 
 def test_relative_image_path_rejected_at_select(h):
+    item_id = _host_item(h)
     h.action('prepare_test', kind='upload')
     before = _counters(h)
 
-    reply = h.action('select_test', parameters={'image_path': 'relative.png'})
+    reply = h.action('select_test', parameters={
+        'image_path': 'relative.png', 'host_item_id': item_id})
 
     assert reply.status == 'error'
     assert reply.code == 'invalid_test_parameters'
     assert _counters(h) == before
+
+
+def test_missing_host_item_id_rejected_at_select(h):
+    """upload 缺省稳定图床身份时拒绝且不进入外发确认。"""
+    h.action('prepare_test', kind='upload')
+    before = _counters(h)
+
+    reply = h.action('select_test', parameters={'image_path': str(h.path)})
+
+    assert reply.status == 'error'
+    assert reply.code == 'invalid_test_parameters'
+    assert _counters(h) == before
+    assert h.worker.spawned == []
+    assert h.state.test['phase'] == 'awaiting_parameters'
 
 
 def test_stable_item_removed_before_send_is_stale(h):
@@ -650,8 +672,10 @@ def test_stable_item_removed_before_send_is_stale(h):
 def test_missing_image_file_before_send_is_stale(h, tmp_path):
     image = tmp_path / 'upload.png'
     image.write_bytes(b'image')
+    item_id = _host_item(h)
     h.action('prepare_test', kind='upload')
-    h.action('select_test', parameters={'image_path': str(image)})
+    h.action('select_test', parameters={
+        'image_path': str(image), 'host_item_id': item_id})
     assert h.state.test['phase'] == 'awaiting_send'
 
     image.unlink()
@@ -762,8 +786,10 @@ def test_entry_shares_preview_root_with_session(tmp_path, monkeypatch):
 
 
 def test_second_prepare_busy_while_awaiting_send(h):
+    item_id = _host_item(h)
     h.action('prepare_test', kind='upload')
-    h.action('select_test', parameters={'image_path': str(h.path)})
+    h.action('select_test', parameters={
+        'image_path': str(h.path), 'host_item_id': item_id})
     assert h.state.test['phase'] == 'awaiting_send'
     before = _counters(h)
 
