@@ -3,6 +3,7 @@
 """worker 传输与监督测试：显式管道、取消、单一终态与资源回收。"""
 
 import ctypes
+import gc
 import os
 import subprocess
 import sys
@@ -350,13 +351,16 @@ def test_repeated_runs_do_not_leak_handles(make_transport):
         done.clear()
         transport.start(_request())
         assert _reaped(results, done).status == 'success'
+        assert _wait_no_worker_threads()
 
     cycle()
+    gc.collect()
     baseline = _handle_count()
     for _ in range(3):
         cycle()
+    gc.collect()
 
-    assert _handle_count() <= baseline + 1
+    assert _handle_count() <= baseline
     assert _wait_no_worker_threads()
 
 
