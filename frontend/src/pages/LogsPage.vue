@@ -5,11 +5,17 @@ import { BridgeError, type BridgeClient } from '../bridge/client'
 import type { ActionName } from '../bridge/contracts'
 import PathInput from '../components/PathInput.vue'
 import RawInput from '../components/RawInput.vue'
+import { useFieldFocus } from '../composables/useFieldFocus'
 import { useDraft, type Draft } from '../composables/useDraft'
 
 const props = defineProps<{
   client: BridgeClient
 }>()
+
+const MESSAGES: Record<string, string> = {
+  log_dir_missing: '日志目录不存在，请检查配置。',
+  open_failed: '无法打开日志目录',
+}
 
 const logDirectory = useDraft(
   { path: ['log', 'log_directory'], item_id: null }, props.client)
@@ -20,6 +26,7 @@ const retentionDays = useDraft(
 
 const drafts: Draft[] = [logDirectory, maxLogFiles, retentionDays]
 const notice = ref('')
+const root = ref<HTMLElement | null>(null)
 
 function textOf(draft: Draft): string {
   return draft.value.value === null ? '' : String(draft.value.value)
@@ -41,7 +48,7 @@ async function run(
   try {
     const reply = await props.client.commitAndRun(name, payload, drafts)
     if (reply.status !== 'ok') {
-      notice.value = '操作未完成，请按状态栏提示处理。'
+      notice.value = MESSAGES[reply.code] ?? '操作未完成，请按状态栏提示处理。'
     }
   } catch (cause) {
     notice.value = cause instanceof BridgeError
@@ -64,10 +71,12 @@ function clearDirectory(): void {
 function openDirectory(): void {
   void run('open_log_dir')
 }
+
+useFieldFocus({ page: 'logs', root })
 </script>
 
 <template>
-  <section class="page" data-page-root="logs">
+  <section ref="root" class="page" data-page-root="logs">
     <header class="page-heading">
       <h1>日志设置</h1>
       <div class="actions">

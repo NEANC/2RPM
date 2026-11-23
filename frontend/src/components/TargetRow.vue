@@ -17,7 +17,9 @@ const PROVIDERS = [
   { value: 'adb', label: 'ADB' },
 ]
 
-const ADB_TARGET = /^(.*):(\d+)$/
+const ADB_TARGET = /^(.+):(\d+)$/
+const PORT_MIN = 0
+const PORT_MAX = 65535
 
 const providerField: FieldRef = {
   path: ['push', 'screenshot', 'targets', 'provider'],
@@ -108,6 +110,11 @@ function onWindowCompositionEnd(event: CompositionEvent): void {
 
 function onAddressInput(event: Event): void {
   const value = (event.target as HTMLInputElement).value
+  // 粘贴完整地址时按整体写入，避免二次拼接端口。
+  if (ADB_TARGET.test(value)) {
+    targetDraft.setInput(value)
+    return
+  }
   const parts = adb.value
   targetDraft.setInput(parts === null ? value : `${value}:${parts.port}`)
 }
@@ -117,9 +124,16 @@ function onAddressCompositionEnd(event: CompositionEvent): void {
 }
 
 function onPortInput(event: Event): void {
-  const value = (event.target as HTMLInputElement).value
+  const input = event.target as HTMLInputElement
+  const value = input.value
   const parts = adb.value
   if (parts === null || !/^\d+$/.test(value)) {
+    input.value = portText.value
+    return
+  }
+  const port = Number(value)
+  if (!Number.isFinite(port) || port < PORT_MIN || port > PORT_MAX) {
+    input.value = portText.value
     return
   }
   targetDraft.setInput(`${parts.address}:${value}`)
@@ -130,8 +144,12 @@ function stepPort(delta: number): void {
   if (parts === null) {
     return
   }
-  const next = Number(parts.port) + delta
-  if (!Number.isFinite(next) || next < 0) {
+  const current = Number(parts.port)
+  if (!Number.isFinite(current)) {
+    return
+  }
+  const next = Math.min(PORT_MAX, Math.max(PORT_MIN, current + delta))
+  if (next === current) {
     return
   }
   targetDraft.setInput(`${parts.address}:${next}`)
