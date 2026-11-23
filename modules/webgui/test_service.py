@@ -701,8 +701,6 @@ class TestService:
             return
         status = (
             result.status if result.status in RESULT_STATUSES else 'failure')
-        if active.cancel_requested and status == 'success':
-            status = 'cancelled'
         self._result = {
             'kind': active.request.kind,
             'request_id': active.request.request_id,
