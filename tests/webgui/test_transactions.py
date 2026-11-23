@@ -136,6 +136,28 @@ def test_save_as_locks_editing_saving_and_switching(h):
     assert h.edit('log.max_log_files', '17').status == 'ok'
 
 
+def test_path_stage_cancel_unlocks_editing(h):
+    h.action('set_preferences', auto_save=False)
+    h.edit('log.max_log_files', '16')
+    original = h.path.read_bytes()
+    h.action('save_as')
+
+    assert h.transaction['phase'] == 'awaiting_path'
+    assert h.transaction['options'] == ['cancel']
+    assert h.edit('log.max_log_files', '17').code == 'locked'
+
+    cancelled = h.answer('cancel')
+
+    assert cancelled.status == 'ok'
+    assert cancelled.code == 'cancelled'
+    assert h.transaction is None
+    assert h.state.dirty is True
+    assert h.state.raw['log.max_log_files'] == '16'
+    assert h.path.read_bytes() == original
+    assert h.writes == 0
+    assert h.edit('log.max_log_files', '17').status == 'ok'
+
+
 def test_save_as_success_adopts_new_identity_and_unlocks(h, tmp_path):
     h.action('set_preferences', auto_save=False)
     h.edit('log.max_log_files', '16')

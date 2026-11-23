@@ -326,7 +326,7 @@ class Transactions:
         session.persistence.cancel_pending()
         self._active = _Active(
             _new_id(), 'save_as', session.document_key, session.revision,
-            AWAITING_PATH, None, None, locked=True)
+            AWAITING_PATH, None, None, options=('cancel',), locked=True)
         session.touch()
         self._request('save_as')
         return self._ok(request_id, PATH_REQUIRED)
@@ -418,13 +418,13 @@ class Transactions:
         if active is None:
             active = _Active(
                 _new_id(), kind, session.document_key, session.revision,
-                AWAITING_PATH, None, None, locked=True)
+                AWAITING_PATH, None, None, options=('cancel',), locked=True)
             self._active = active
         else:
             active.kind = kind
             active.phase = AWAITING_PATH
             active.choice = None
-            active.options = ()
+            active.options = ('cancel',)
             active.locked = True
         session.touch()
         self._request(kind)
@@ -432,6 +432,8 @@ class Transactions:
 
     def _advance(self, request_id):
         active = self._active
+        if active.phase == AWAITING_PATH:
+            return self._abort_flow(CANCELLED, request_id)
         if active.phase == AWAITING_OVERWRITE:
             return self._advance_overwrite(request_id)
         if active.phase == AWAITING_TEST:
@@ -544,7 +546,7 @@ class Transactions:
         active.kind = 'save_as'
         active.phase = AWAITING_PATH
         active.choice = None
-        active.options = ()
+        active.options = ('cancel',)
         active.locked = True
         active.path = None
         active.expected_fingerprint = None
