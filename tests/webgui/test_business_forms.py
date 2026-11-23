@@ -197,6 +197,18 @@ def test_preview_rejects_non_mapping_event_template(template):
 
 
 @pytest.mark.parametrize('section', ['broken', ['screenshot'], 3])
+def test_preview_rejects_non_mapping_screenshot(section):
+    """截图节为标量或列表时与条件检查一致地拒绝结构异常。"""
+    config = _config()
+    config['push']['screenshot'] = section
+
+    with pytest.raises(ValueError) as excinfo:
+        preview_template(config, 'on_end')
+
+    assert str(excinfo.value) == '截图配置结构无效'
+
+
+@pytest.mark.parametrize('section', ['broken', ['screenshot'], 3])
 def test_screenshot_conditions_reject_non_mapping_screenshot(section):
     """截图节为标量或列表时返回可捕获的结构异常。"""
     config = _config()

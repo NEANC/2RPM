@@ -151,7 +151,9 @@ def _template_context(config: dict, template_key: str):
     templates = _mapping_section(push.get('templates'), _PUSH_MESSAGE)
     template = _mapping_section(templates.get(template_key), _PUSH_MESSAGE)
     screenshot = push.get('screenshot')
-    section = screenshot if isinstance(screenshot, Mapping) else {}
+    if screenshot is not None and not isinstance(screenshot, Mapping):
+        raise ValueError(_SCREENSHOT_MESSAGE)
+    section = screenshot if screenshot is not None else {}
     values = event_variables(template_key)
     names = _configured_screenshot_names(section, set(values))
     return push, template, values, names
