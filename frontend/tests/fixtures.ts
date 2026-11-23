@@ -63,7 +63,13 @@ const DEFAULT_ITEMS: ItemMap = {
     tgt2: { provider: 'adb', target: '127.0.0.1:5555', out: 'screenshot_2' },
   },
   'push.screenshot.image_host': {
-    img1: { provider: 'beeimg', token: 'bee-token', expiration: '' },
+    img1: {
+      provider: 'beeimg',
+      token: 'bee-token',
+      expiration: '',
+      options: 'wmimg,superbed',
+      legacy_option: 'keep',
+    },
     img2: { provider: 'catbox', token: 'catbox-token', expiration: '' },
   },
   'push.push_channel_settings.channels': {

@@ -176,6 +176,29 @@ describe('日志页', () => {
       field: { path: ['log', 'log_directory'], item_id: null },
     })
   })
+
+  it.each([
+    ['log_dir_missing', '日志目录不存在，请检查配置。'],
+    ['open_failed', '无法打开日志目录'],
+  ])('打开目录失败 %s 时显示专用提示', async (code, message) => {
+    const { wrapper } = await mountApp({
+      state: makeState(),
+      onAction: (command) => {
+        if (command.type === 'action' && command.name === 'open_log_dir') {
+          return { status: 'error', code }
+        }
+        return null
+      },
+    })
+    await wrapper.find('button[data-page="logs"]').trigger('click')
+    await settle()
+    const page = wrapper.find('[data-page-root="logs"]')
+
+    await page.find('button[data-action="open_log_dir"]').trigger('click')
+    await settle()
+
+    expect(page.text()).toContain(message)
+  })
 })
 
 describe('外部程序页', () => {
@@ -206,29 +229,8 @@ describe('外部程序页', () => {
 })
 
 describe('监视页', () => {
-  it('分段控件写入运行方式，目标类型切换发出动作', async () => {
-    const { wrapper, calls } = await mountApp({
-      state: makeState(),
-      onAction: (command) => {
-        if (command.type !== 'action'
-            || command.name !== 'monitor_target_kind') {
-          return null
-        }
-        const payload = command.payload as { kind: 'file' | 'task' }
-        return {
-          page_data: makePageData({
-            summary: makeSummary({
-              monitor: {
-                mode: '等待目标运行',
-                kind: payload.kind,
-                target: '已配置',
-                max_wait: '已配置',
-              },
-            }),
-          }),
-        }
-      },
-    })
+  it('分段控件写入运行方式，目标类型切换本地生效且不重建输入', async () => {
+    const { wrapper, calls } = await mountApp({ state: makeState() })
     await wrapper.find('button[data-page="monitor"]').trigger('click')
     await settle()
     const page = wrapper.find('[data-page-root="monitor"]')
@@ -241,6 +243,10 @@ describe('监视页', () => {
         && fieldKey(command.field) === 'monitor.mode')
     expect(modeEdit?.raw).toBe('launch')
 
+    const input = page.find('input[data-field="monitor.target"]')
+    const element = input.element
+    expect(page.find('button[data-action="select_path"]').exists()).toBe(true)
+
     await page.find(
       'button[data-action="monitor_target_kind"][data-kind="task"]',
     ).trigger('click')
@@ -249,7 +255,18 @@ describe('监视页', () => {
     const kindCall = namedActions(calls, 'monitor_target_kind').at(-1)
     expect(kindCall?.payload).toEqual({ kind: 'task' })
     expect(page.text()).toContain('计划任务完整路径')
-    expect(page.find('input[data-field="monitor.target"]').exists()).toBe(true)
+    expect(page.find('button[data-action="select_path"]').exists()).toBe(false)
+    expect(page.find('input[data-field="monitor.target"]').element).toBe(element)
+
+    await page.find(
+      'button[data-action="monitor_target_kind"][data-kind="file"]',
+    ).trigger('click')
+    await settle()
+
+    const backCall = namedActions(calls, 'monitor_target_kind').at(-1)
+    expect(backCall?.payload).toEqual({ kind: 'file' })
+    expect(page.find('button[data-action="select_path"]').exists()).toBe(true)
+    expect(page.find('input[data-field="monitor.target"]').element).toBe(element)
   })
 
   it('程序文件目标放大镜发出文件选择请求', async () => {
@@ -371,6 +388,32 @@ describe('主页', () => {
       .toContain('未保存的新配置')
   })
 
+  it('校验后在另一文档不沿用已校验状态', async () => {
+    const { wrapper } = await mountApp({
+      state: makeState(),
+      onAction: (command) => {
+        if (command.type === 'action' && command.name === 'new') {
+          return {
+            document: { document_id: 'doc-2', generation: 1 },
+            revision: 0,
+            diagnostics: [],
+          }
+        }
+        return null
+      },
+    })
+    const home = wrapper.find('[data-page-root="home"]')
+
+    await home.find('button[data-action="validate"]').trigger('click')
+    await settle()
+    expect(home.text()).toContain('未发现问题')
+
+    await home.find('button[data-action="new"]').trigger('click')
+    await settle()
+    expect(home.text()).toContain('尚未校验当前草稿')
+    expect(home.text()).not.toContain('未发现问题')
+  })
+
   it('诊断按页面分组，隐藏项只显示 YAML 提示，点击前往切页并聚焦', async () => {
     const diagnostics = [
       {
@@ -431,6 +474,112 @@ describe('主页', () => {
     const targetInput = monitor.find('input[data-field="monitor.target"]')
     expect(targetInput.isVisible()).toBe(true)
     expect(document.activeElement).toBe(targetInput.element)
+  })
+})
+
+describe('诊断定位', () => {
+  it('推送事件诊断展开事件行并聚焦模板字段', async () => {
+    const diagnostics = [
+      {
+        kind: 'issue',
+        path: ['push', 'templates', 'on_end', 'title'],
+        code: 'title',
+        severity: 'error',
+        message: '标题不能为空',
+        page: 'push',
+        item_id: null,
+        hidden: false,
+      },
+    ]
+    const { wrapper } = await mountApp({ state: makeState({ diagnostics }) })
+    const home = wrapper.find('[data-page-root="home"]')
+
+    await home.find('[data-diagnostic-index] button').trigger('click')
+    await settle()
+
+    expect(activePage.value).toBe('push')
+    const field = wrapper.find(
+      '[data-page-root="push"] input[data-field="push.templates.on_end.title"]')
+    expect(field.isVisible()).toBe(true)
+    expect(document.activeElement).toBe(field.element)
+  })
+
+  it('推送通道诊断展开通道行并聚焦参数', async () => {
+    const diagnostics = [
+      {
+        kind: 'issue',
+        path: ['push', 'push_channel_settings', 'channels', 2, 'host'],
+        code: 'host',
+        severity: 'error',
+        message: '服务器不能为空',
+        page: 'push',
+        item_id: 'ch3',
+        hidden: false,
+      },
+    ]
+    const { wrapper } = await mountApp({ state: makeState({ diagnostics }) })
+    const home = wrapper.find('[data-page-root="home"]')
+
+    await home.find('[data-diagnostic-index] button').trigger('click')
+    await settle()
+
+    const field = wrapper.find(
+      '[data-page-root="push"] '
+      + 'input[data-field="push.push_channel_settings.channels[ch3].host"]')
+    expect(field.exists()).toBe(true)
+    expect(field.isVisible()).toBe(true)
+    expect(document.activeElement).toBe(field.element)
+  })
+
+  it('截图诊断聚焦对应行的目标字段', async () => {
+    const diagnostics = [
+      {
+        kind: 'issue',
+        path: ['push', 'screenshot', 'targets', 1, 'target'],
+        code: 'target',
+        severity: 'error',
+        message: '目标无效',
+        page: 'screenshot',
+        item_id: 'tgt2',
+        hidden: false,
+      },
+    ]
+    const { wrapper } = await mountApp({ state: makeState({ diagnostics }) })
+    const home = wrapper.find('[data-page-root="home"]')
+
+    await home.find('[data-diagnostic-index] button').trigger('click')
+    await settle()
+
+    expect(activePage.value).toBe('screenshot')
+    const field = wrapper.find(
+      '[data-page-root="screenshot"] '
+      + 'input[data-field="push.screenshot.targets[tgt2].target"]')
+    expect(document.activeElement).toBe(field.element)
+  })
+
+  it('日志诊断聚焦对应字段', async () => {
+    const diagnostics = [
+      {
+        kind: 'issue',
+        path: ['log', 'max_log_files'],
+        code: 'max_log_files',
+        severity: 'warning',
+        message: '最大日志数无效',
+        page: 'logs',
+        item_id: null,
+        hidden: false,
+      },
+    ]
+    const { wrapper } = await mountApp({ state: makeState({ diagnostics }) })
+    const home = wrapper.find('[data-page-root="home"]')
+
+    await home.find('[data-diagnostic-index] button').trigger('click')
+    await settle()
+
+    expect(activePage.value).toBe('logs')
+    const field = wrapper.find(
+      '[data-page-root="logs"] input[data-field="log.max_log_files"]')
+    expect(document.activeElement).toBe(field.element)
   })
 })
 
@@ -566,6 +715,21 @@ describe('Ctrl+S', () => {
         },
       }),
     })
+
+    pressCtrlS()
+    await settle()
+
+    expect(namedActions(calls, 'save')).toHaveLength(0)
+    expect(wrapper.text()).toContain('请先处理当前对话框')
+  })
+
+  it('页面模态打开期间不保存并提示先处理对话框', async () => {
+    const { wrapper, calls } = await mountApp({ state: makeState() })
+    await wrapper.find('button[data-page="push"]').trigger('click')
+    await settle()
+    await wrapper.find('button[data-action="add_channel"]').trigger('click')
+    await settle()
+    expect(wrapper.find('.modal').exists()).toBe(true)
 
     pressCtrlS()
     await settle()

@@ -6,7 +6,10 @@ import copy
 
 import pytest
 
+from modules.config_rules import Candidate
+from modules.config_rules import Issue
 from modules.webgui import page_commands
+from modules.webgui import session as session_module
 from modules.webgui.page_commands import field_hidden
 from modules.webgui.page_commands import item_id_for_path
 from modules.webgui.page_commands import page_for_path
@@ -166,6 +169,28 @@ def test_validate_reports_page_hidden_and_clears_after_edit(h):
 
     h.edit('monitor.common.timeout_interval', '30m')
     assert h.state.diagnostics == ()
+
+
+def test_validate_maps_list_item_issue_to_stable_id(h, monkeypatch):
+    """校验经会话把列表下标诊断映射到稳定行身份。"""
+    h.action('set_preferences', auto_save=False)
+    added = h.action('list_add', list='targets')
+    target_id = added.state.rows[TARGETS_KEY][0]
+    issue = Issue(
+        ('push', 'screenshot', 'targets', 0, 'target'),
+        'target', 'error', '目标无效')
+
+    def fake_analyze(tree, *, config_dir, defaults):
+        return Candidate(tree, (issue,), ())
+
+    monkeypatch.setattr(session_module, 'analyze_config', fake_analyze)
+    reply = h.action('validate')
+
+    issues = [item for item in reply.state.diagnostics
+              if item['kind'] == 'issue']
+    assert len(issues) == 1
+    assert issues[0]['item_id'] == target_id
+    assert issues[0]['page'] == 'screenshot'
 
 
 def test_list_add_delete_move_keep_stable_ids(h):
@@ -338,6 +363,60 @@ def test_monitor_target_kind_without_target_only_switches(h):
     assert h.draft_tree['monitor']['launch']['cwd'] == 'D:\\Custom'
 
 
+def test_monitor_target_kind_without_target_is_unchanged(h):
+    """不带目标切到文件时零变更，不推进修订、不标脏、不清空派生状态。"""
+    h.action('set_preferences', auto_save=False)
+    h.action('validate')
+    h.action('preview', template_key='on_end')
+    assert h.state.page_data['preview'] is not None
+    before = (
+        h.state.revision,
+        h.state.dirty,
+        copy.deepcopy(h.state.diagnostics),
+        copy.deepcopy(h.state.page_data['preview']),
+    )
+
+    reply = h.action('monitor_target_kind', kind='file')
+
+    assert reply.status == 'ok'
+    assert reply.code == 'unchanged'
+    after = (
+        reply.state.revision,
+        reply.state.dirty,
+        copy.deepcopy(reply.state.diagnostics),
+        copy.deepcopy(reply.state.page_data['preview']),
+    )
+    assert after == before
+
+
+def test_monitor_target_kind_task_with_empty_args_is_unchanged(h):
+    """参数已为空时切到计划任务同样零变更。"""
+    h.action('set_preferences', auto_save=False)
+    h.edit('monitor.launch.args', '')
+    before = (h.state.revision, h.state.dirty)
+
+    reply = h.action('monitor_target_kind', kind='task')
+
+    assert reply.status == 'ok'
+    assert reply.code == 'unchanged'
+    assert (reply.state.revision, reply.state.dirty) == before
+
+
+def test_monitor_target_kind_task_clears_args_and_marks_dirty(h):
+    """参数非空时切到计划任务清空参数并标脏。"""
+    h.action('set_preferences', auto_save=False)
+    h.edit('monitor.launch.args', '--demo')
+    before = h.state.revision
+
+    reply = h.action('monitor_target_kind', kind='task')
+
+    assert reply.status == 'ok'
+    assert reply.code == 'applied'
+    assert reply.state.revision == before + 1
+    assert reply.state.dirty is True
+    assert h.draft_tree['monitor']['launch']['args'] == ''
+
+
 def test_select_path_writes_field_and_cancel_keeps_draft(h):
     """选择器结果按普通编辑写入字段，取消时零变更。"""
     h.action('set_preferences', auto_save=False)
@@ -358,6 +437,36 @@ def test_select_path_writes_field_and_cancel_keeps_draft(h):
     assert cancelled.status == 'ok'
     assert cancelled.code == 'cancelled'
     assert (cancelled.state.revision, h.draft_tree) == before
+
+
+def test_select_path_writes_directory_field(h, tmp_path):
+    """目录选择成功时按普通编辑写入日志目录字段。"""
+    h.action('set_preferences', auto_save=False)
+    selection = str(tmp_path / 'logs')
+    h.selector.queue(selection)
+
+    reply = h.action('select_path', purpose='directory', field={
+        'path': ['log', 'log_directory'], 'item_id': None})
+
+    assert reply.status == 'ok', reply.code
+    assert h.draft_tree['log']['log_directory'] == selection
+    assert reply.state.revision == 1
+
+
+@pytest.mark.parametrize('selection', [True, 5, ['C:\\Tools\\demo.exe']])
+def test_select_path_invalid_selection_type_is_invalid_field(h, selection):
+    """非字符串选择结果返回 invalid_field 且零变更。"""
+    h.selector.queue(selection)
+    snapshot = copy.deepcopy(h.draft_tree)
+    before = h.state.revision
+
+    reply = h.action('select_path', purpose='file', field={
+        'path': ['external', 'on_end'], 'item_id': None})
+
+    assert reply.status == 'error'
+    assert reply.code == 'invalid_field'
+    assert reply.state.revision == before
+    assert h.draft_tree == snapshot
 
 
 @pytest.mark.parametrize('field', [

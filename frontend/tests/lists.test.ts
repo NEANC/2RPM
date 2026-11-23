@@ -4,7 +4,9 @@ import type { VueWrapper } from '@vue/test-utils'
 import type { BridgeCommand } from '../src/bridge/contracts'
 import {
   cleanupApps,
+  makeItems,
   makePageData,
+  makeRaw,
   makeRows,
   makeState,
   makeSummary,
@@ -235,12 +237,35 @@ describe('稳定列表', () => {
       .toEqual(['push', 'screenshot', 'image_host', 'token'])
     expect(edits[0].field.item_id).toBe('img1')
     expect(edits[0].raw).toBe('新的凭证')
-    expect(edits.some((command) => ['expiration', 'options'].includes(
-      command.field.path[command.field.path.length - 1]))).toBe(false)
+    expect(edits.some((command) => ['expiration', 'options', 'legacy_option']
+      .includes(command.field.path[command.field.path.length - 1]))).toBe(false)
   })
 
-  it('添加通道弹窗展示 13 项、未选择时禁用且删除不折叠', async () => {
-    const { wrapper, calls } = await mountApp({ state: makeState() })
+  it('添加通道弹窗展示 13 项、未选择时禁用且删除真正移除该行', async () => {
+    const key = 'push.push_channel_settings.channels'
+    const { wrapper, calls } = await mountApp({
+      state: makeState(),
+      onAction: (command, current) => {
+        if (command.type !== 'action' || command.name !== 'list_delete') {
+          return null
+        }
+        const payload = command.payload as { list: string; item_id: string }
+        if (payload.list !== 'channels') {
+          return null
+        }
+        const rows = {
+          ...current.rows,
+          [key]: current.rows[key].filter((id) => id !== payload.item_id),
+        }
+        const entries = Object.entries(current.items[key] ?? {})
+          .filter(([id]) => id !== payload.item_id)
+        return {
+          rows,
+          items: { ...current.items, [key]: Object.fromEntries(entries) },
+          revision: current.revision + 1,
+        }
+      },
+    })
     await openPage(wrapper, 'push')
 
     await wrapper.find('button[data-action="add_channel"]').trigger('click')
@@ -264,25 +289,32 @@ describe('稳定列表', () => {
       .toEqual({ list: 'channels', provider: 'discord' })
     expect(wrapper.find('.modal').exists()).toBe(false)
 
-    const row = wrapper.find('[data-list="channels"] [data-item-id="ch3"]')
-    await row.find('[data-channel-toggle]').trigger('click')
+    const third = wrapper.find('[data-list="channels"] [data-item-id="ch3"]')
+    await third.find('[data-channel-toggle]').trigger('click')
     await settle()
-    expect(row.find(
+    expect(third.find(
       'input[data-field="push.push_channel_settings.channels[ch3].host"]',
     ).exists()).toBe(true)
-    expect(row.find(
-      'input[data-field="push.push_channel_settings.channels[ch3].port"]',
-    ).exists()).toBe(true)
-    expect(row.find(
+    expect(third.find(
       'input[data-field="push.push_channel_settings.channels[ch3].ssl"]',
     ).attributes('type')).toBe('checkbox')
 
-    await row.find('button[data-action="list_delete"]').trigger('click')
+    const first = wrapper.find('[data-list="channels"] [data-item-id="ch1"]')
+    await first.find('[data-channel-toggle]').trigger('click')
+    await settle()
+    expect(first.find(
+      'input[data-field="push.push_channel_settings.channels[ch1].token"]',
+    ).exists()).toBe(true)
+
+    await third.find('button[data-action="list_delete"]').trigger('click')
     await settle()
     expect(namedActions(calls, 'list_delete').at(-1)?.payload)
       .toEqual({ list: 'channels', item_id: 'ch3' })
-    expect(row.find(
-      'input[data-field="push.push_channel_settings.channels[ch3].host"]',
+    expect(itemIds(wrapper, 'channels')).toEqual(['ch1', 'ch2'])
+    expect(wrapper.find('[data-list="channels"] [data-item-id="ch3"]').exists())
+      .toBe(false)
+    expect(wrapper.find(
+      'input[data-field="push.push_channel_settings.channels[ch1].token"]',
     ).exists()).toBe(true)
   })
 
@@ -305,14 +337,17 @@ describe('稳定列表', () => {
 
     const input = wrapper.find(
       'input[data-field="push.screenshot.targets[tgt1].target"]')
-    ;(input.element as HTMLInputElement).focus()
+    const element = input.element as HTMLInputElement
+    element.focus()
     await input.setValue('保持原文')
     await settle()
+    element.setSelectionRange(2, 4)
 
-    await wrapper.find(
+    const button = wrapper.find(
       '[data-list="targets"] [data-item-id="tgt1"] '
-      + 'button[data-action="list_move"][data-move="down"]',
-    ).trigger('click')
+      + 'button[data-action="list_move"][data-move="down"]')
+    ;(button.element as HTMLButtonElement).focus()
+    await button.trigger('click')
     await settle()
 
     const active = document.activeElement as HTMLInputElement | null
@@ -320,7 +355,71 @@ describe('稳定列表', () => {
       'input[data-field="push.screenshot.targets[tgt1].target"]')
     expect(active).toBe(refreshed.element)
     expect(active?.value).toBe('保持原文')
+    expect(active?.selectionStart).toBe(2)
+    expect(active?.selectionEnd).toBe(4)
     expect(itemIds(wrapper, 'targets')).toEqual(['tgt2', 'tgt1'])
+  })
+
+  it('粘贴完整 host:port 只写入一次正确目标', async () => {
+    const { wrapper, calls } = await mountApp({ state: makeState() })
+    await openPage(wrapper, 'screenshot')
+
+    const address = wrapper.find(
+      'input[data-field="push.screenshot.targets[tgt2].target"]')
+    await address.setValue('10.0.0.2:6666')
+    await settle()
+
+    const edits = editCalls(calls).filter(
+      (command) => command.field.item_id === 'tgt2')
+    expect(edits).toHaveLength(1)
+    expect(edits[0].field.path)
+      .toEqual(['push', 'screenshot', 'targets', 'target'])
+    expect(edits[0].raw).toBe('10.0.0.2:6666')
+  })
+
+  it('非法端口不改变草稿且回写当前端口', async () => {
+    const { wrapper, calls } = await mountApp({ state: makeState() })
+    await openPage(wrapper, 'screenshot')
+
+    const port = wrapper.find('input[data-target-port]')
+    await port.setValue('abc')
+    await settle()
+    expect(editCalls(calls)).toHaveLength(0)
+    expect((port.element as HTMLInputElement).value).toBe('5555')
+
+    await port.setValue('70000')
+    await settle()
+    expect(editCalls(calls)).toHaveLength(0)
+    expect((port.element as HTMLInputElement).value).toBe('5555')
+  })
+
+  it('端口步进不越界', async () => {
+    const target = '127.0.0.1:65535'
+    const { wrapper, calls } = await mountApp({
+      state: makeState({
+        raw: makeRaw({ 'push.screenshot.targets[tgt2].target': target }),
+        items: makeItems({
+          'push.screenshot.targets': {
+            tgt1: { provider: 'window', target: '记事本', out: 'screenshot_1' },
+            tgt2: {
+              provider: 'adb',
+              target,
+              out: 'screenshot_2',
+            },
+          },
+        }),
+      }),
+    })
+    await openPage(wrapper, 'screenshot')
+
+    await wrapper.find('button[data-port-step="up"]').trigger('click')
+    await settle()
+    expect(editCalls(calls)).toHaveLength(0)
+
+    await wrapper.find('button[data-port-step="down"]').trigger('click')
+    await settle()
+    const edits = editCalls(calls)
+    expect(edits.at(-1)?.raw).toBe('127.0.0.1:65534')
   })
 
   it('事件预览只调用一次 preview 并显示模拟标题与截图阻止原因', async () => {
