@@ -48,12 +48,26 @@ function onFocusIn(event: FocusEvent): void {
   }
 }
 
-/** 字段失去焦点时补记选区，避免焦点转到按钮后丢失光标位置。 */
+/**
+ * 字段失去焦点时补记选区，避免焦点转到列表内按钮后丢失光标位置。
+ *
+ * 焦点离开列表后清除记录，防止后续新增/删除行把焦点抢回旧字段。
+ */
 function onFocusOut(event: FocusEvent): void {
   const target = event.target
-  if (target instanceof HTMLElement && target.getAttribute('data-field') !== null) {
-    recordFocus(target)
+  if (!(target instanceof HTMLElement)
+      || target.getAttribute('data-field') === null) {
+    return
   }
+  const next = event.relatedTarget
+  if (!(next instanceof Node) || root.value === null
+      || !root.value.contains(next)) {
+    lastField = null
+    lastStart = null
+    lastEnd = null
+    return
+  }
+  recordFocus(target)
 }
 
 /** 移动前优先读取仍在列表内的字段焦点。 */

@@ -360,6 +360,38 @@ describe('稳定列表', () => {
     expect(itemIds(wrapper, 'targets')).toEqual(['tgt2', 'tgt1'])
   })
 
+  it('焦点离开列表后新增行不会抢回旧字段', async () => {
+    const { wrapper } = await mountApp({
+      state: makeState(),
+      onAction: (command) => {
+        if (command.type !== 'action' || command.name !== 'list_add') {
+          return null
+        }
+        return {
+          rows: {
+            ...makeRows(),
+            'push.screenshot.targets': ['tgt1', 'tgt2', 'tgt3'],
+          },
+        }
+      },
+    })
+    await openPage(wrapper, 'screenshot')
+
+    const input = wrapper.find(
+      'input[data-field="push.screenshot.targets[tgt1].target"]')
+    ;(input.element as HTMLInputElement).focus()
+    const add = wrapper.find(
+      '[data-card="targets"] button[data-action="list_add"]')
+    ;(add.element as HTMLButtonElement).focus()
+    expect(document.activeElement).toBe(add.element)
+
+    await add.trigger('click')
+    await settle()
+
+    expect(document.activeElement).toBe(add.element)
+    expect(itemIds(wrapper, 'targets')).toEqual(['tgt1', 'tgt2', 'tgt3'])
+  })
+
   it('粘贴完整 host:port 只写入一次正确目标', async () => {
     const { wrapper, calls } = await mountApp({ state: makeState() })
     await openPage(wrapper, 'screenshot')
