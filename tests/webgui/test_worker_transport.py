@@ -348,6 +348,45 @@ def test_large_request_nonreading_child_cancel(make_transport, tmp_path):
     assert _wait_no_worker_threads()
 
 
+def test_io_finishing_during_recheck_is_adopted(make_transport, monkeypatch):
+    real_io_owner = WorkerTransport._io_owner
+    monkeypatch.setattr(transport_module, 'IO_JOIN_TIMEOUT', 0.2)
+    monkeypatch.setattr(
+        transport_module, 'STALLED_RECHECK_SECONDS', 0.3)
+
+    def delayed_io_owner(self, generation, request, request_fd, result_fd):
+        time.sleep(0.45)
+        return real_io_owner(
+            self, generation, request, request_fd, result_fd)
+
+    monkeypatch.setattr(WorkerTransport, '_io_owner', delayed_io_owner)
+    transport, results, done = make_transport('empty')
+
+    transport.start(_request())
+    result = _reaped(results, done, timeout=10.0)
+
+    assert result.status == 'failure'
+    assert result.problem == transport_module.FAILURE_PROBLEM
+
+
+def test_cancel_wins_over_stalled_io(make_transport, monkeypatch):
+    release = threading.Event()
+    monkeypatch.setattr(transport_module, 'IO_JOIN_TIMEOUT', 0.2)
+    monkeypatch.setattr(
+        transport_module, 'STALLED_RECHECK_SECONDS', 0.2)
+    _install_stalling_io(monkeypatch, release)
+    transport, results, done = make_transport('echo')
+
+    transport.start(_request())
+    transport.cancel(REQUEST_ID)
+
+    result = _reaped(results, done, timeout=5.0)
+    assert result.status == 'cancelled'
+    assert transport.active is False
+    release.set()
+    assert _wait_no_worker_threads(timeout=5.0)
+
+
 def test_close_during_spawn_aborts_start(make_transport, monkeypatch):
     real_spawn = WorkerTransport._spawn
     spawned = threading.Event()

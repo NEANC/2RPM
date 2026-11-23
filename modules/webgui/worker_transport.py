@@ -21,6 +21,7 @@ POLL_SECONDS = 0.1
 GRACE_SECONDS = 1.0
 CLOSE_TIMEOUT = 10.0
 IO_JOIN_TIMEOUT = 5.0
+STALLED_RECHECK_SECONDS = 0.2
 
 FAILURE_PROBLEM = '测试进程未能完成'
 FAILURE_SOLUTION = '请重试；若问题持续，请重启界面后再试'
@@ -217,6 +218,8 @@ def _terminal_result(request, frames, io_failed, exit_code, cancelled,
         TestResult: 唯一终态结果。
     """
     if stalled:
+        if cancelled:
+            return _cancelled_result(request)
         return TestResult(
             PROTOCOL_VERSION, request.request_id, request.document,
             request.revision, 'failure', STALLED_PROBLEM, STALLED_SOLUTION)
@@ -573,6 +576,8 @@ class WorkerTransport:
             except subprocess.TimeoutExpired:
                 continue
         io_thread.join(timeout=IO_JOIN_TIMEOUT)
+        if io_thread.is_alive():
+            io_thread.join(timeout=STALLED_RECHECK_SECONDS)
         stalled = io_thread.is_alive()
         with self._lock:
             frames = list(self._frames)
