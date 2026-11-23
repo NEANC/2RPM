@@ -301,17 +301,18 @@ class Persistence:
     def check_external(self):
         """检查磁盘变化：脏草稿记冲突，干净草稿重载并更换代次。
 
-        事务保护期内不替换正在处理的文档，也不产生冲突弹窗；变更留到
-        事务结束后由下一次检查重新核对。
+        存在活动事务时只记录外部变更与冲突标记，不重载、不更换文档身份，
+        也不清除测试状态；干净草稿留到事务结束后由下一次检查重载。
         """
         session = self._session
         path = session.path
         if path is None:
             return
-        if session.transactions.locked:
-            return
         current = fingerprint(path)
         if current == self._observed_fingerprint:
+            return
+        if session.transactions.active is not None:
+            self._record_external(current)
             return
         self._observed_fingerprint = current
         if current is None:
@@ -331,6 +332,33 @@ class Persistence:
             session.mark_conflict()
         else:
             session.adopt_external(document)
+
+    def _record_external(self, current):
+        """事务进行中只记录外部变更，不重载也不更换文档身份。
+
+        Args:
+            current: 外部变更后的指纹；None 表示文件缺失或不可读。
+        """
+        session = self._session
+        if current is None:
+            session.mark_unreadable()
+            self._observed_fingerprint = current
+            return
+        try:
+            document = read_document(session.path)
+        except ConfigReadError:
+            session.mark_unreadable()
+            self._observed_fingerprint = current
+            return
+        if document.fingerprint == session.baseline_fingerprint:
+            session.clear_disk_issues()
+            self._observed_fingerprint = current
+            return
+        if session.dirty or is_incomplete(session.draft_document.tree):
+            session.clear_disk_issues()
+            session.mark_conflict()
+            self._observed_fingerprint = current
+        # 干净草稿保留旧观察指纹，事务结束后按规则重载
 
     def _begin(self):
         with self._lock:

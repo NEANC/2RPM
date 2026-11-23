@@ -484,7 +484,8 @@ def test_external_change_during_picker_records_only(h):
     during = h.state
     assert during.document == old
     assert during.dirty is True
-    assert during.conflict is None
+    assert during.conflict is not None
+    assert during.save_status == 'conflict'
     assert during.raw['log.max_log_files'] == '16'
     assert during.transaction['phase'] == 'awaiting_path'
     assert h.path.read_text(encoding='utf-8') == changed
@@ -498,6 +499,44 @@ def test_external_change_during_picker_records_only(h):
     assert after.save_status == 'conflict'
     assert after.transaction['kind'] == 'conflict'
     assert h.path.read_text(encoding='utf-8') == changed
+    assert h.writes == 0
+
+
+def test_external_change_during_test_confirmation_records_only(h):
+    h.action('set_preferences', auto_save=False)
+    h.set_test({'active': True, 'kind': 'capture', 'status': 'running'})
+    old = h.state.document
+
+    begin = h.action('close')
+    assert begin.code == 'test_required'
+    assert h.transaction['phase'] == 'awaiting_test'
+
+    changed = _changed_text(h)
+    h.external_write(changed)
+    h.advance(1000)
+
+    during = h.state
+    assert during.transaction['kind'] == 'close'
+    assert during.transaction['phase'] == 'awaiting_test'
+    assert during.document == old
+    assert during.revision == 0
+    assert during.dirty is False
+    assert during.test is not None
+    assert during.test['active'] is True
+    assert h.path.read_text(encoding='utf-8') == changed
+
+    cancelled = h.answer('cancel')
+
+    assert cancelled.code == 'cancelled'
+    assert h.session.exit_requested is False
+    after = h.state
+    assert after.transaction is None
+    assert after.document.generation == old.generation + 1
+    assert after.revision == 0
+    assert after.dirty is False
+    assert after.test is None
+    assert after.conflict is None
+    assert after.raw['log.max_log_files'] == '16'
     assert h.writes == 0
 
 
