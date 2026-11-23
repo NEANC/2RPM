@@ -713,10 +713,10 @@ class Session:
         })
         self._windows = []
         self._preview = None
-        self._diagnostics = _diagnose(
-            document.tree, document.path, self._program_dir, self._rows)
         if reseed:
             self._seed()
+        self._diagnostics = _diagnose(
+            document.tree, document.path, self._program_dir, self._rows)
         self._state_version += 1
         self._test_service.on_document_changed()
         self._launch_service.on_document_changed()

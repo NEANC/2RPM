@@ -285,14 +285,14 @@ describe('测试选择弹窗', () => {
     expect(dialog.find('[data-test-start]').attributes('disabled'))
       .toBeUndefined()
 
-    mounted.fake.api.chooseImage = async () => 'C:\\Pics\\shot.gif'
+    mounted.fake.api.choose_image = async () => 'C:\\Pics\\shot.gif'
     await dialog.find('[data-test-image-button]').trigger('click')
     await settle()
     expect(dialog.text()).toContain('PNG/JPG/JPEG')
     expect(dialog.find('[data-test-start]').attributes('disabled'))
       .toBeDefined()
 
-    mounted.fake.api.chooseImage = async () => 'C:\\Pics\\shot.PNG'
+    mounted.fake.api.choose_image = async () => 'C:\\Pics\\shot.PNG'
     await dialog.find('[data-test-image-button]').trigger('click')
     await settle()
     await dialog.find('[data-test-start]').trigger('click')

@@ -25,6 +25,7 @@ interface BridgeApi {
   poll(afterVersion: number): Promise<unknown>
   preview?(previewId: string): Promise<unknown>
   chooseImage?(): Promise<unknown>
+  choose_image?(): Promise<unknown>
 }
 
 export interface CommittableDraft {
@@ -291,7 +292,7 @@ export function createClient(api: BridgeApi): BridgeClient {
   }
 
   async function chooseImage(): Promise<string | null> {
-    const method = api.chooseImage
+    const method = api.choose_image ?? api.chooseImage
     if (typeof method !== 'function') {
       return null
     }

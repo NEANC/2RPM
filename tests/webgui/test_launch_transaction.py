@@ -257,6 +257,39 @@ def test_edit_before_confirm_with_pending_revision_is_stale(h):
     assert _counters(h) == before
 
 
+def test_frozen_pyinstaller_sets_reset_environment(h, monkeypatch):
+    import platform
+    import sys
+
+    from modules.webgui.build_identity import BuildIdentity
+
+    h.identity.identity = BuildIdentity(
+        'v4.0.0-pyinstaller', 'PyInstaller', platform.machine(), 'a' * 40)
+    monkeypatch.setattr(sys, 'frozen', True, raising=False)
+
+    reply = h.action('launch_cli')
+
+    assert reply.code == 'launched'
+    environment = h.cli.spawned[0][2]
+    assert environment['PYINSTALLER_RESET_ENVIRONMENT'] == '1'
+
+
+def test_frozen_nuitka_keeps_environment(h, monkeypatch):
+    import platform
+    import sys
+
+    from modules.webgui.build_identity import BuildIdentity
+
+    h.identity.identity = BuildIdentity(
+        'v4.0.0-nuitka', 'Nuitka', platform.machine(), 'b' * 40)
+    monkeypatch.setattr(sys, 'frozen', True, raising=False)
+
+    reply = h.action('launch_cli')
+
+    assert reply.code == 'launched'
+    assert h.cli.spawned[0][2] is None
+
+
 def test_uppercase_suffix_saved_to_normalized_target(make_harness, tmp_path):
     path = tmp_path / 'config.YAML'
     _write_default_yaml(path)

@@ -660,6 +660,7 @@ class TestService:
             self.worker.start(request)
         except Exception:
             self._active = None
+            session.clear_test_image()
             session.notify(START_FAILED_NOTICE, START_FAILED_MESSAGE)
             self._refresh()
             return self._error(request_id, 'failed')

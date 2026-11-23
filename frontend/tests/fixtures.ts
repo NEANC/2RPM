@@ -415,7 +415,7 @@ export interface FakeBridge {
     dispatch: (command: BridgeCommand) => Promise<unknown>
     poll: (afterVersion: number) => Promise<unknown>
     preview?: (previewId: string) => Promise<unknown>
-    chooseImage?: () => Promise<unknown>
+    choose_image?: () => Promise<unknown>
   }
   calls: BridgeCommand[]
   current: () => StateView
@@ -502,7 +502,7 @@ export function makeApi(options: {
       state: current,
     }),
     preview: options.preview,
-    chooseImage: options.chooseImage,
+    choose_image: options.chooseImage,
   }
   return { api, calls, current: () => current }
 }
