@@ -88,6 +88,10 @@ class TestResult:
     channels: list = field(default_factory=list)
 
 
+TestRequest.__test__ = False
+TestResult.__test__ = False
+
+
 @dataclass
 class _Preparation:
     """准备阶段的内部可变状态；只在消费者线程内变更。"""
@@ -141,6 +145,7 @@ class TestService:
         self._result_kind = None
         self._visible = False
         self._internal_switch = False
+        self.emissions = 0
 
     @property
     def preparing(self):
@@ -654,6 +659,8 @@ class TestService:
                 session.notify(START_FAILED_NOTICE, START_FAILED_MESSAGE)
                 self._refresh()
             return self._error(request_id, 'failed')
+        if prep.kind in SEND_KINDS:
+            self.emissions += 1
         return self._ok(request_id, 'test_started')
 
     def cancel(self, request_id=''):
