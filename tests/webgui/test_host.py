@@ -183,11 +183,23 @@ def _host(webview, **kwargs):
         FakeSession(), FakeResources(), webview_module=webview, **kwargs)
 
 
+def _guard_webview_imports(monkeypatch):
+    """记录任何 webview 导入尝试，供 worker 分流断言。"""
+    sys.modules.pop('webview', None)
+    attempts = []
+    real_import = __import__
+
+    def guarded(name, *args, **kwargs):
+        if name == 'webview' or name.startswith('webview.'):
+            attempts.append(name)
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr('builtins.__import__', guarded)
+    return attempts
+
+
 def test_worker_mode_before_gui_import(monkeypatch):
-    fake = types.ModuleType('webview')
-    opened = []
-    fake.start = lambda **kwargs: opened.append(kwargs)
-    monkeypatch.setitem(sys.modules, 'webview', fake)
+    attempts = _guard_webview_imports(monkeypatch)
     worker_calls = []
 
     def worker_runner(argv):
@@ -200,14 +212,12 @@ def test_worker_mode_before_gui_import(monkeypatch):
 
     assert code == 7
     assert worker_calls == [['--internal-worker', '--request-id', '7']]
-    assert opened == []
+    assert 'webview' not in sys.modules
+    assert attempts == []
 
 
 def test_worker_mode_environment_marker(monkeypatch):
-    fake = types.ModuleType('webview')
-    opened = []
-    fake.start = lambda **kwargs: opened.append(kwargs)
-    monkeypatch.setitem(sys.modules, 'webview', fake)
+    attempts = _guard_webview_imports(monkeypatch)
     worker_calls = []
 
     def worker_runner(argv):
@@ -220,7 +230,8 @@ def test_worker_mode_environment_marker(monkeypatch):
 
     assert code == 5
     assert worker_calls == [[]]
-    assert opened == []
+    assert 'webview' not in sys.modules
+    assert attempts == []
 
 
 def test_worker_mode_not_ready_without_worker_module(monkeypatch, capsys):

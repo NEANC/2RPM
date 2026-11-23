@@ -74,6 +74,20 @@ def test_static_entry_missing_asset(resources):
     assert _get(resources, '/missing.js')[0] == 404
 
 
+def test_static_entry_rejects_symlink_outside_root(resources, tmp_path):
+    link = resources.root / 'link.txt'
+    try:
+        link.symlink_to(tmp_path / 'secret.txt')
+    except (OSError, NotImplementedError):
+        pytest.skip('当前环境无法创建符号链接')
+    resources.start()
+
+    status, body = _get(resources, '/link.txt')
+
+    assert status == 404
+    assert b'top-secret' not in body
+
+
 def test_preview_root_is_required(tmp_path):
     with pytest.raises(TypeError):
         Resources(tmp_path)
