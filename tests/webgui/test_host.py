@@ -6,6 +6,7 @@ import sys
 import types
 
 from modules.webgui import entry
+from modules.webgui import host as host_module
 from modules.webgui.bridge import Bridge
 from modules.webgui.host import WEBVIEW2_DOWNLOAD_URL
 from modules.webgui.host import Host
@@ -24,13 +25,40 @@ class FakeEvent:
         return self
 
 
+class FakeNavigationStarting:
+    """记录或拒绝导航事件订阅的原生事件替身。"""
+
+    def __init__(self, failure=None):
+        self.failure = failure
+        self.handlers = []
+
+    def __iadd__(self, handler):
+        if self.failure is not None:
+            raise self.failure
+        self.handlers.append(handler)
+        return self
+
+
+class FakeNative:
+    """暴露 pywebview 6.2.1 原生控件结构的窗口替身。"""
+
+    def __init__(self, failure=None):
+        core = types.SimpleNamespace(
+            NavigationStarting=FakeNavigationStarting(failure))
+        self.webview = types.SimpleNamespace(CoreWebView2=core)
+        self.Handle = types.SimpleNamespace(ToInt32=lambda: 0)
+
+
+_DEFAULT_NATIVE = object()
+
+
 class FakeWindow:
     """记录销毁次数与事件接线的窗口替身。"""
 
-    def __init__(self):
+    def __init__(self, native=_DEFAULT_NATIVE):
         self.events = types.SimpleNamespace(
             closing=FakeEvent(), loaded=FakeEvent())
-        self.native = None
+        self.native = FakeNative() if native is _DEFAULT_NATIVE else native
         self.destroyed = 0
 
     def destroy(self):
@@ -40,8 +68,10 @@ class FakeWindow:
 class FakeWebview:
     """记录建窗与启动参数、可注入启动失败的 pywebview 替身。"""
 
-    def __init__(self, failure=None):
-        self.window = FakeWindow()
+    def __init__(self, failure=None, renderer='edgechromium',
+                 native=_DEFAULT_NATIVE):
+        self.window = FakeWindow(native)
+        self.renderer = renderer
         self.create_calls = []
         self.start_calls = []
         self.failure = failure
@@ -264,6 +294,37 @@ def test_fixed_edgechromium():
 
     assert len(fake.start_calls) == 1
     assert fake.start_calls[0]['gui'] == 'edgechromium'
+
+
+def test_webview2_threshold_matches_pywebview():
+    assert host_module._is_supported_webview2(394801, ['100.0.1.0']) is False
+    assert host_module._is_supported_webview2(394802, ['85.0.1.0']) is False
+    assert host_module._is_supported_webview2(394802, ['']) is False
+    assert host_module._is_supported_webview2(
+        394802, ['86.0.622.0']) is True
+    assert host_module._is_supported_webview2(
+        394802, ['120.0.0.0', '0']) is True
+
+
+def test_non_edgechromium_renderer_prompts_and_destroys():
+    fake = FakeWebview(renderer='mshtml')
+    messages = []
+    bridge = FakeBridge('confirmation_required')
+    host = _host(
+        fake, message_box=lambda text, caption, style: messages.append(text))
+
+    host.run(bridge)
+    fake.window.events.loaded.handlers[0](fake.window)
+
+    assert len(messages) == 1
+    assert 'EdgeChromium' in messages[0]
+    assert fake.window.destroyed == 1
+    assert host._window is None
+    assert host._navigation_guarded is False
+    core = fake.window.native.webview.CoreWebView2
+    assert core.NavigationStarting.handlers == []
+    assert bridge.commands == []
+    assert host._on_closing() is True
 
 
 def test_native_window_decorations():

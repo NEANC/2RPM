@@ -21,6 +21,15 @@ MIN_HEIGHT = 360
 WEBVIEW2_DOWNLOAD_URL = (
     'https://developer.microsoft.com/microsoft-edge/webview2/')
 WEBVIEW2_CLIENT_GUID = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+WEBVIEW2_CLIENT_KEYS = (
+    WEBVIEW2_CLIENT_GUID,
+    '{2CD8A007-E189-409D-A2C8-9AF4EF3C72AA}',
+    '{0D50BFEC-CD6A-4F9A-964C-C7416E3ACB10}',
+    '{65C35B14-6C1D-4122-AC46-7148CC9D6497}',
+)
+NET_FRAMEWORK_KEY = r'SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full'
+NET_FRAMEWORK_RELEASE_MIN = 394802
+WEBVIEW2_MIN_BUILD = '86.0.622.0'
 
 MB_OK = 0x00000000
 MB_OKCANCEL = 0x00000001
@@ -40,18 +49,91 @@ _WEBVIEW2_TEXT = (
     '点击“确定”打开官方下载页面，点击“取消”退出。'
 )
 
+_RENDERER_TEXT = (
+    '当前系统未能启用 EdgeChromium 渲染器，界面已停止启动。\n\n'
+    '请安装或修复 Microsoft Edge WebView2 运行时后重试。'
+)
+
+
+def _is_new_version(current_version, new_version):
+    """按 pywebview 6.2.1 的逐段比较语义判断版本是否达到门槛。
+
+    Args:
+        current_version: 最低版本字符串，例如 ``86.0.622.0``。
+        new_version: 待检查版本字符串。
+
+    Returns:
+        bool: 待检查版本不低于最低版本时为 True。
+    """
+    new_range = str(new_version).split('.')
+    current_range = str(current_version).split('.')
+    for index, _ in enumerate(new_range):
+        if len(current_range) > index:
+            try:
+                return int(new_range[index]) >= int(current_range[index])
+            except ValueError:
+                return False
+    return False
+
+
+def _is_supported_webview2(net_release, builds):
+    """按 pywebview 的 .NET 与 WebView2 门槛判断 Chromium 可用性。
+
+    Args:
+        net_release: .NET Framework 4.x 的 Release 值。
+        builds: 各安装通道读到的 WebView2 版本字符串。
+
+    Returns:
+        bool: .NET ≥4.6.2 且任一 WebView2 ≥86 时为 True。
+    """
+    try:
+        release = int(net_release)
+    except (TypeError, ValueError):
+        return False
+    if release < NET_FRAMEWORK_RELEASE_MIN:
+        return False
+    return any(
+        _is_new_version(WEBVIEW2_MIN_BUILD, build) for build in builds)
+
+
+def _registry_builds(winreg):
+    """读取全部 WebView2 安装通道的版本号。
+
+    Args:
+        winreg: Windows 注册表模块。
+
+    Returns:
+        list[str]: 读到的版本字符串。
+    """
+    builds = []
+    locations = (
+        (winreg.HKEY_CURRENT_USER, r'SOFTWARE\Microsoft\EdgeUpdate\Clients'),
+        (winreg.HKEY_LOCAL_MACHINE, r'SOFTWARE\Microsoft\EdgeUpdate\Clients'),
+        (winreg.HKEY_LOCAL_MACHINE,
+         r'SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients'),
+    )
+    for key in WEBVIEW2_CLIENT_KEYS:
+        for hive, prefix in locations:
+            try:
+                with winreg.OpenKey(hive, rf'{prefix}\{key}') as handle:
+                    version, _ = winreg.QueryValueEx(handle, 'pv')
+            except OSError:
+                continue
+            builds.append(str(version))
+    return builds
+
 
 def webview2_installed(webview_module=None):
-    """检查系统是否已安装 Edge WebView2 运行时。
+    """检查系统是否满足 EdgeChromium 启动条件。
 
-    手工读取 EdgeUpdate 注册表项，避免 pywebview 在缺少运行时的情况下
-    静默回退到 MSHTML。
+    判定与 pywebview 的 Chromium 判定一致：先看显式运行时路径，再要求
+    .NET Framework ≥4.6.2 且 WebView2 ≥86，避免自检通过后静默回退。
 
     Args:
         webview_module: 已导入的 pywebview 模块，用于读取运行时路径设置。
 
     Returns:
-        bool: 已安装或显式配置运行时路径时为 True。
+        bool: 满足 EdgeChromium 启动条件时为 True。
     """
     settings = (
         getattr(webview_module, 'settings', None)
@@ -65,24 +147,14 @@ def webview2_installed(webview_module=None):
         import winreg
     except ImportError:
         return False
-    keys = (
-        (winreg.HKEY_LOCAL_MACHINE,
-         r'SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients'
-         rf'\{WEBVIEW2_CLIENT_GUID}'),
-        (winreg.HKEY_LOCAL_MACHINE,
-         rf'SOFTWARE\Microsoft\EdgeUpdate\Clients\{WEBVIEW2_CLIENT_GUID}'),
-        (winreg.HKEY_CURRENT_USER,
-         rf'SOFTWARE\Microsoft\EdgeUpdate\Clients\{WEBVIEW2_CLIENT_GUID}'),
-    )
-    for hive, path in keys:
-        try:
-            with winreg.OpenKey(hive, path) as key:
-                version, _ = winreg.QueryValueEx(key, 'pv')
-        except OSError:
-            continue
-        if version and str(version) != '0.0.0.0':
-            return True
-    return False
+    try:
+        net_key = winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE, NET_FRAMEWORK_KEY)
+        with net_key:
+            release, _ = winreg.QueryValueEx(net_key, 'Release')
+    except OSError:
+        return False
+    return _is_supported_webview2(release, _registry_builds(winreg))
 
 
 def _user32():
@@ -178,6 +250,7 @@ class Host:
         self._window = None
         self._watcher_stop = None
         self._navigation_guarded = False
+        self._force_closing = False
 
     def run(self, bridge):
         """启动原生窗口并运行 GUI 事件循环。
@@ -187,6 +260,7 @@ class Host:
         """
         self._bridge = bridge
         self._navigation_guarded = False
+        self._force_closing = False
         try:
             webview = (
                 self._webview_module
@@ -264,15 +338,51 @@ class Host:
         Returns:
             bool: False 取消系统关闭，True 放行销毁窗口。
         """
+        if self._force_closing:
+            return True
         return self.request_close()
 
-    def _on_loaded(self):
-        """在窗口加载后尽力匹配标题栏明暗，并接管外部顶层导航。"""
-        window = self._window
-        if window is None:
+    def _on_loaded(self, window=None):
+        """校验实际渲染器并接管外部顶层导航。
+
+        Args:
+            window: pywebview 传入的窗口对象；缺失时使用当前窗口。
+        """
+        target = window if window is not None else self._window
+        if target is None:
             return
-        self._apply_title_theme(window)
-        self._guard_navigation(window)
+        if not self._renderer_is_edgechromium():
+            self._abort_startup(target, _RENDERER_TEXT)
+            return
+        self._apply_title_theme(target)
+        self._guard_navigation(target)
+
+    def _renderer_is_edgechromium(self):
+        """确认 pywebview 实际选择的是 EdgeChromium 渲染器。
+
+        pywebview 在 Windows 上会因 WebView2 不可用而静默选择 MSHTML，
+        仅传 ``gui='edgechromium'`` 不能保证渲染器。
+
+        Returns:
+            bool: 实际渲染器为 edgechromium 时为 True。
+        """
+        return getattr(
+            self._webview_module, 'renderer', None) == GUI
+
+    def _abort_startup(self, window, text):
+        """显示原生提示并销毁窗口，避免以降级状态继续运行。
+
+        Args:
+            window: 原生窗口对象。
+            text: 原生提示正文。
+        """
+        self._force_closing = True
+        self._message_box(text, TITLE, MB_OK | MB_ICONERROR)
+        try:
+            window.destroy()
+        except Exception:
+            pass
+        self._window = None
 
     def _guard_navigation(self, window):
         """尝试订阅 WebView2 导航事件，只允许停留在本地资源地址。
