@@ -613,9 +613,10 @@ def test_reaped_result_with_wrong_document_releases_only(h):
     h.dispatcher.post(wrong)
 
     state = h.state
-    assert state.test['active'] is False
-    assert state.test['result'] is None
+    assert state.test is None
     assert len(h.worker.spawned) == 1
+    assert h.action('prepare_test', kind='capture').code == (
+        'test_parameters_required')
 
 
 def test_reaped_result_with_wrong_revision_releases_only(h):
@@ -628,8 +629,9 @@ def test_reaped_result_with_wrong_revision_releases_only(h):
     h.dispatcher.post(wrong)
 
     state = h.state
-    assert state.test['active'] is False
-    assert state.test['result'] is None
+    assert state.test is None
+    assert h.action('prepare_test', kind='capture').code == (
+        'test_parameters_required')
 
 
 def test_first_save_aborts_while_saving(h_new, monkeypatch):

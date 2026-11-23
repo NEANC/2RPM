@@ -679,6 +679,12 @@ class TestService:
         active = self._active
         if active is None or result.request_id != active.request.request_id:
             return
+        request = active.request
+        if (result.document != request.document
+                or result.revision != request.revision):
+            self._active = None
+            self._refresh()
+            return
         status = (
             result.status if result.status in RESULT_STATUSES else 'failure')
         if active.cancel_requested and status == 'success':
