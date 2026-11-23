@@ -156,7 +156,9 @@ def _run_raw_worker(command, request, cwd=None, timeout=20.0):
         _set_inheritable(request_parent, False)
         _set_inheritable(result_parent, False)
         request_fd = _parent_fd(request_parent, os.O_WRONLY)
+        request_parent = None
         result_fd = _parent_fd(result_parent, os.O_RDONLY)
+        result_parent = None
         transport = WorkerTransport(command=command, cwd=cwd)
         process = transport._spawn(request_child, result_child)
         _close_handle(request_child)
@@ -188,7 +190,8 @@ def _run_raw_worker(command, request, cwd=None, timeout=20.0):
         for fd in (request_fd, result_fd):
             if fd is not None:
                 os.close(fd)
-        for handle in (request_child, result_child):
+        for handle in (request_child, result_child,
+                       request_parent, result_parent):
             if handle:
                 _close_handle(handle)
         if process is not None and process.poll() is None:

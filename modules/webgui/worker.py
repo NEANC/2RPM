@@ -5,7 +5,6 @@
 import ctypes
 import msvcrt
 import os
-import sys
 from ctypes import wintypes
 
 from modules.webgui import worker_protocol
@@ -146,21 +145,3 @@ def main(request_handle, result_handle, *, runner=None):
     finally:
         _close_stream(request_stream)
         _close_stream(result_stream)
-
-
-def run(argv, *, runner=None):
-    """按 argv 解析句柄并执行 worker，供入口与探针复用。
-
-    Args:
-        argv: 不含程序名的参数列表。
-        runner: 测试注入的请求处理器。
-
-    Returns:
-        int: 进程返回码。
-    """
-    request_handle, result_handle = parse_handles(argv)
-    return main(request_handle, result_handle, runner=runner)
-
-
-if __name__ == '__main__':
-    sys.exit(run(sys.argv[1:]))

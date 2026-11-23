@@ -254,7 +254,6 @@ class WorkerTransport:
         self._process = None
         self._threads = []
         self._cancel_requested = False
-        self._delivered = False
         self._closed = False
         self._frames = []
         self._io_failed = False
@@ -298,7 +297,6 @@ class WorkerTransport:
                 raise RuntimeError('worker 忙')
             self._request = request
             self._cancel_requested = False
-            self._delivered = False
             self._frames = []
             self._io_failed = False
             self._threads = [thread for thread in self._threads
@@ -381,8 +379,7 @@ class WorkerTransport:
         """
         with self._lock:
             request = self._request
-            if (request is None or self._delivered
-                    or request.request_id != request_id):
+            if request is None or request.request_id != request_id:
                 return
             self._cancel_requested = True
         self._cancel_io()
@@ -394,7 +391,7 @@ class WorkerTransport:
             threads = list(self._threads)
             request = self._request
             process = self._process
-            if request is not None and not self._delivered:
+            if request is not None:
                 self._cancel_requested = True
         if request is not None:
             self._cancel_io()
@@ -583,13 +580,12 @@ class WorkerTransport:
             frames = list(self._frames)
             io_failed = self._io_failed
         exit_code = process.returncode
-        process = None
         self._commit(
             request, frames, io_failed or stalled, exit_code, stalled,
             generation)
 
-    def _commit(self, request, frames, io_failed, exit_code, stalled=False,
-                generation=None):
+    def _commit(self, request, frames, io_failed, exit_code, stalled,
+                generation):
         """在进程退出与 I/O 收尾后投递唯一终态。
 
         Args:
@@ -601,9 +597,8 @@ class WorkerTransport:
             generation: 本轮启动的代际号；不匹配时不再提交。
         """
         with self._lock:
-            if self._delivered or self._generation != generation:
+            if self._request is not request or self._generation != generation:
                 return
-            self._delivered = True
             cancelled = self._cancel_requested
             self._request = None
             self._process = None
