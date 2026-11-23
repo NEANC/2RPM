@@ -114,7 +114,8 @@ def test_empty_config_distinguishes_missing_and_zero(tmp_path):
     result = build_summary({}, None, tmp_path)
 
     assert result['monitor'] == {
-        'mode': '未选择', 'target': '未配置', 'max_wait': '未配置'}
+        'mode': '未选择', 'kind': 'unknown', 'target': '未配置',
+        'max_wait': '未配置'}
     assert result['channels'] == {'count': 0, 'invalid': False}
     assert result['targets'] == {'count': 0, 'invalid': False}
     assert all(event['state'] == '未配置' for event in result['events'])
@@ -201,6 +202,8 @@ def test_event_and_external_order_and_shape(tmp_path):
 
     assert set(result) == {
         'path', 'monitor', 'channels', 'targets', 'events', 'external', 'counts'}
+    assert set(result['monitor']) == {
+        'mode', 'kind', 'target', 'max_wait'}
     assert set(result['counts']) == {
         'channels', 'targets', 'enabled_events', 'capture_satisfied',
         'external_configured'}
@@ -235,6 +238,42 @@ def test_counts_reflect_enabled_events_and_satisfied_capture(tmp_path):
     assert result['counts']['enabled_events'] == 3
     assert result['counts']['capture_satisfied'] == 3
     assert result['events'][3]['state'] == '关闭'
+
+
+def test_monitor_kind_classifies_file_task_and_process(tmp_path):
+    """监视目标按程序目录分类为文件、计划任务、进程或未知。"""
+    config = _default()
+    config['monitor']['mode'] = 'watch'
+
+    config['monitor']['target'] = 'notepad.exe'
+    assert (build_summary(config, None, tmp_path)['monitor']['kind']
+            == 'process')
+
+    config['monitor']['target'] = str(tmp_path / 'demo.exe')
+    assert build_summary(config, None, tmp_path)['monitor']['kind'] == 'file'
+
+    config['monitor']['target'] = '\\2RPM\\Demo'
+    assert build_summary(config, None, tmp_path)['monitor']['kind'] == 'task'
+
+    config['monitor']['mode'] = 'launch'
+    config['monitor']['target'] = 'notepad.exe'
+    assert (build_summary(config, None, tmp_path)['monitor']['kind']
+            == 'unknown')
+
+    config['monitor']['target'] = ''
+    assert (build_summary(config, None, tmp_path)['monitor']['kind']
+            == 'unknown')
+
+
+def test_monitor_kind_does_not_echo_target(tmp_path):
+    """摘要不输出监视目标原文。"""
+    config = _default()
+    config['monitor']['target'] = 'C:\\private\\秘密程序.exe'
+
+    result = build_summary(config, None, tmp_path)
+
+    assert result['monitor']['kind'] == 'file'
+    assert '秘密程序' not in repr(result)
 
 
 def test_missing_event_template_has_no_reasons(tmp_path):

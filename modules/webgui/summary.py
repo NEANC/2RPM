@@ -5,6 +5,7 @@
 from collections.abc import Mapping
 from pathlib import Path
 
+from modules.monitor_target import resolve_monitor_target
 from modules.webgui.business_forms import screenshot_conditions
 
 
@@ -230,6 +231,45 @@ def _path_summary(document_path, program):
     return {'text': text, 'full': str(resolved), 'saved': True}
 
 
+def _config_dir(document_path, program):
+    """按文档路径决定目标分类基准目录。
+
+    Args:
+        document_path: 当前文档路径；未保存时为 None。
+        program: 已解析的程序目录。
+
+    Returns:
+        Path: 配置文件所在目录或程序目录。
+    """
+    if document_path is None:
+        return program
+    try:
+        return Path(document_path).resolve().parent
+    except (OSError, ValueError, TypeError):
+        return program
+
+
+def _monitor_kind(mode, target, config_dir):
+    """把监视目标分类为文件、计划任务、进程或未知。
+
+    Args:
+        mode: monitor.mode 节点。
+        target: monitor.target 节点。
+        config_dir: 目标解析基准目录。
+
+    Returns:
+        str: file、task、process 或 unknown。
+    """
+    if not isinstance(mode, str) or not isinstance(target, str):
+        return 'unknown'
+    try:
+        kind = resolve_monitor_target(
+            mode, target, str(config_dir)).kind
+    except (ValueError, TypeError):
+        return 'unknown'
+    return kind if kind in ('file', 'task', 'process') else 'unknown'
+
+
 def build_summary(config: dict, document_path, program_dir) -> dict:
     """仅返回安全状态，不包含目标值、凭证及未知原文。
 
@@ -256,10 +296,12 @@ def build_summary(config: dict, document_path, program_dir) -> dict:
         _event_entry(config, key, templates)
         for key, _title in EVENTS]
     external = _external_entries(config)
+    target_dir = _config_dir(document_path, program)
     return {
         'path': _path_summary(document_path, program),
         'monitor': {
             'mode': _mode_state(mode_value),
+            'kind': _monitor_kind(mode_value, target, target_dir),
             'target': _text_state(target),
             'max_wait': _text_state(wait),
         },

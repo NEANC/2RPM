@@ -3,15 +3,20 @@
 """串行会话状态：文档身份、编辑序号、草稿、保存状态与只读快照。"""
 
 import copy
+import ntpath
 import secrets
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from modules.config import get_default_config
 from modules.config_document import patch_document
 from modules.config_rules import Change
 from modules.config_rules import analyze_config
+from modules.monitor_target import resolve_monitor_target
 from modules.utils import get_program_directory
 from modules.webgui import fields
+from modules.webgui import page_commands
+from modules.webgui import target_order
 from modules.webgui.contracts import ACTION_NAMES
 from modules.webgui.contracts import DocumentKey
 from modules.webgui.contracts import Reply
@@ -31,6 +36,7 @@ from modules.webgui.preferences import Preferences
 from modules.webgui.preferences import default_preferences_path
 from modules.webgui.preferences import load_preferences
 from modules.webgui.preferences import save_preferences
+from modules.webgui.summary import build_summary
 from modules.webgui.test_service import TestService
 from modules.webgui.transactions import Transactions
 
@@ -78,23 +84,31 @@ def _lookup(tree, path):
     return node
 
 
-def _diagnose(tree, path):
-    """用纯业务规则生成脱敏诊断列表。
+def _diagnose(tree, path, program_dir=None, rows=None):
+    """用纯业务规则生成脱敏诊断列表并映射页面定位。
 
     Args:
         tree: 当前草稿树。
         path: 文档路径；决定目标解析基准目录。
+        program_dir: 程序目录；未保存文档时作为解析基准。
+        rows: 列表键到稳定身份元组的映射。
 
     Returns:
         tuple[dict, ...]: 诊断字典；规则失败时为空。
     """
-    config_dir = Path(path).parent if path is not None else Path.cwd()
+    if path is not None:
+        config_dir = Path(path).parent
+    elif program_dir is not None:
+        config_dir = Path(program_dir)
+    else:
+        config_dir = Path.cwd()
     try:
         candidate = analyze_config(
             tree, config_dir=config_dir,
             defaults=get_default_config(for_file_creation=True))
     except Exception:
         return ()
+    rows = rows if rows is not None else {}
     return tuple(
         {
             'kind': 'issue',
@@ -102,6 +116,9 @@ def _diagnose(tree, path):
             'code': issue.code,
             'severity': issue.severity,
             'message': issue.message,
+            'page': page_commands.page_for_path(issue.path),
+            'item_id': page_commands.item_id_for_path(issue.path, rows),
+            'hidden': page_commands.field_hidden(issue.path),
         }
         for issue in candidate.issues
     )
@@ -112,7 +129,8 @@ class Session:
 
     def __init__(self, document, *, clock=None, preferences_path=None,
                  saver=None, dialogs=None, program_dir=None, test_worker=None,
-                 session_dir=None):
+                 session_dir=None, directory_opener=None, url_opener=None,
+                 window_lister=None):
         self._baseline = document
         self._draft = document
         self._key = DocumentKey(secrets.token_hex(16), 1)
@@ -129,6 +147,13 @@ class Session:
         self._test = None
         self._exit_requested = False
         self._rows = {}
+        self._windows = []
+        self._preview = None
+        self._channel_catalog = page_commands.channel_catalog()
+        self._directory_opener = directory_opener
+        self._url_opener = url_opener
+        self._window_lister = window_lister
+        self._dialogs = dialogs
         self._program_dir = (
             Path(program_dir) if program_dir is not None
             else Path(get_program_directory()))
@@ -321,6 +346,26 @@ class Session:
             return 'dirty'
         return 'saved'
 
+    def _page_data(self):
+        """组装七页共享的只读页面数据。
+
+        Returns:
+            dict: 摘要、偏好、通道目录、变量、窗口与预览的独立副本。
+        """
+        return {
+            'summary': build_summary(
+                self._draft.tree, self.path, self._program_dir),
+            'preferences': page_commands.preference_view(
+                self._preferences.theme, self._preferences.auto_save),
+            'channel_catalog': copy.deepcopy(self._channel_catalog),
+            'image_host_providers': list(page_commands.IMAGE_HOST_PROVIDERS),
+            'event_variables': page_commands.event_variable_catalog(),
+            'screenshot_variables': page_commands.screenshot_variable_catalog(
+                self._draft.tree),
+            'windows': list(self._windows),
+            'preview': copy.deepcopy(self._preview),
+        }
+
     def state_view(self):
         """生成当前状态的独立副本。
 
@@ -345,6 +390,7 @@ class Session:
             transaction=self._transactions.to_state(),
             test=copy.deepcopy(self._test),
             path=None if self.path is None else str(self.path),
+            page_data=self._page_data(),
         )
 
     def touch(self):
@@ -535,7 +581,8 @@ class Session:
         self._save_failed = False
         self._drop_notices({'save_failed', 'external_change', 'unreadable'})
         self._dirty = self._revision != snapshot_revision
-        self._diagnostics = _diagnose(self._draft.tree, saved.path)
+        self._diagnostics = _diagnose(
+            self._draft.tree, saved.path, self._program_dir, self._rows)
         self._state_version += 1
         return True
 
@@ -559,7 +606,10 @@ class Session:
         self._test = None
         self._transactions.dismiss_conflict()
         self._drop_notices({'save_failed', 'external_change', 'unreadable'})
-        self._diagnostics = _diagnose(document.tree, document.path)
+        self._windows = []
+        self._preview = None
+        self._diagnostics = _diagnose(
+            document.tree, document.path, self._program_dir, self._rows)
         self._seed()
         self._state_version += 1
         self._test_service.on_document_changed()
@@ -599,7 +649,10 @@ class Session:
             'open_failed',
             'reload_failed',
         })
-        self._diagnostics = _diagnose(document.tree, document.path)
+        self._windows = []
+        self._preview = None
+        self._diagnostics = _diagnose(
+            document.tree, document.path, self._program_dir, self._rows)
         if kind != 'save_as':
             self._seed()
         self._state_version += 1
@@ -670,6 +723,7 @@ class Session:
         self._revision += 1
         self._dirty = True
         self._diagnostics = ()
+        self._preview = None
         self._transactions.invalidate_for_edit()
         self._state_version += 1
         self._persistence.draft_changed()
@@ -728,6 +782,26 @@ class Session:
             return self._transactions.cancel(command)
         if command.name == 'set_preferences':
             return self._set_preferences(command)
+        if command.name == 'list_add':
+            return self._list_add(command)
+        if command.name == 'list_delete':
+            return self._list_delete(command)
+        if command.name == 'list_move':
+            return self._list_move(command)
+        if command.name == 'monitor_target_kind':
+            return self._monitor_target_kind(command)
+        if command.name == 'select_path':
+            return self._select_path(command)
+        if command.name == 'list_windows':
+            return self._list_windows(command)
+        if command.name == 'validate':
+            return self._validate(command)
+        if command.name == 'preview':
+            return self._preview_action(command)
+        if command.name == 'open_log_dir':
+            return self._open_log_dir(command)
+        if command.name == 'open_external':
+            return self._open_external(command)
         return self._ok(command.request_id, 'accepted')
 
     def apply_confirm(self, command):
@@ -812,6 +886,478 @@ class Session:
             self._add_notice('not_persisted', NOT_PERSISTED_NOTICE)
             return self._ok(request_id, 'not_persisted')
         return self._ok(request_id, 'accepted')
+
+    def _mark_structure_changed(self):
+        """列表、目标类型或路径写入成功后统一推进修订与清除派生状态。"""
+        self._revision += 1
+        self._dirty = True
+        self._diagnostics = ()
+        self._preview = None
+        self._transactions.invalidate_for_edit()
+        self._state_version += 1
+        self._persistence.draft_changed()
+
+    def _commit_changes(self, request_id, changes, rows=None):
+        """在单一补丁中写入草稿；失败时保持零变更。
+
+        Args:
+            request_id: 请求标识。
+            changes: 需要应用的 Change 序列。
+            rows: 可选的稳定身份映射更新。
+
+        Returns:
+            Reply: 写入或拒绝结果。
+        """
+        try:
+            draft = patch_document(self._draft, tuple(changes))
+        except Exception:
+            return self._error(request_id, 'unrepresentable')
+        self._draft = draft
+        if rows is not None:
+            self._rows.update(rows)
+        self._mark_structure_changed()
+        return self._ok(request_id, 'applied')
+
+    def _list_action_target(self, list_name, request_id):
+        """校验列表名并返回路径与行集合键。
+
+        Args:
+            list_name: targets、image_host 或 channels。
+            request_id: 请求标识。
+
+        Returns:
+            tuple | None: (列表路径, 行集合键)；列表名非法时为 None。
+        """
+        list_path = page_commands.LIST_PATHS.get(list_name)
+        if list_path is None:
+            return None
+        return list_path, fields.list_key(list_path)
+
+    def _list_add(self, command):
+        """追加列表默认项并分配新的稳定身份。
+
+        Args:
+            command: list_add 动作命令。
+
+        Returns:
+            Reply: 追加结果；拒绝时零变更。
+        """
+        request_id = command.request_id
+        payload = command.payload
+        if set(payload) - {'list', 'provider'}:
+            return self._error(request_id, 'invalid_command')
+        provider = payload.get('provider')
+        if provider is not None and type(provider) is not str:
+            return self._error(request_id, 'invalid_command')
+        target = self._list_action_target(payload.get('list'), request_id)
+        if target is None:
+            return self._error(request_id, 'unknown_list')
+        list_path, key = target
+        try:
+            item = page_commands.default_item(payload.get('list'), provider)
+        except ValueError:
+            return self._error(request_id, 'unknown_provider')
+        values = _lookup(self._draft.tree, list_path)
+        if not isinstance(values, list):
+            return self._error(request_id, 'invalid_list')
+        ids = list(self._rows.get(key, ()))
+        ids.append(self._new_item_id(ids))
+        entries = list(values)
+        entries.append(item)
+        return self._commit_changes(
+            request_id,
+            (Change(list_path, values, entries, 'set'),),
+            {key: tuple(ids)})
+
+    def _list_delete(self, command):
+        """删除整项及稳定身份，目标列表同步模板引用。
+
+        Args:
+            command: list_delete 动作命令。
+
+        Returns:
+            Reply: 删除结果；引用无法映射时整次拒绝。
+        """
+        request_id = command.request_id
+        payload = command.payload
+        if set(payload) - {'list', 'item_id'}:
+            return self._error(request_id, 'invalid_command')
+        item_id = payload.get('item_id')
+        if type(item_id) is not str or not item_id:
+            return self._error(request_id, 'invalid_command')
+        target = self._list_action_target(payload.get('list'), request_id)
+        if target is None:
+            return self._error(request_id, 'unknown_list')
+        list_path, key = target
+        ids = list(self._rows.get(key, ()))
+        if item_id not in ids:
+            return self._error(request_id, 'unknown_item')
+        index = ids.index(item_id)
+        values = _lookup(self._draft.tree, list_path)
+        if not isinstance(values, list):
+            return self._error(request_id, 'invalid_list')
+        changes = []
+        if list_path == ('push', 'screenshot', 'targets'):
+            try:
+                updated = target_order.delete_screenshot_target(
+                    self._draft.tree, index)
+            except ValueError:
+                return self._error(request_id, 'list_reference_conflict')
+            changes.append(Change(
+                list_path, values,
+                updated['push']['screenshot']['targets'], 'set'))
+            if 'templates' in updated['push']:
+                changes.append(Change(
+                    ('push', 'templates'),
+                    _lookup(self._draft.tree, ('push', 'templates')),
+                    updated['push']['templates'], 'set'))
+        else:
+            entries = list(values)
+            del entries[index]
+            changes.append(Change(list_path, values, entries, 'set'))
+        ids.pop(index)
+        return self._commit_changes(
+            request_id, changes, {key: tuple(ids)})
+
+    def _list_move(self, command):
+        """整项相邻移动并同步稳定身份与模板引用。
+
+        Args:
+            command: list_move 动作命令。
+
+        Returns:
+            Reply: 移动结果；越界或引用冲突时零变更。
+        """
+        request_id = command.request_id
+        payload = command.payload
+        if set(payload) - {'list', 'item_id', 'offset'}:
+            return self._error(request_id, 'invalid_command')
+        item_id = payload.get('item_id')
+        offset = payload.get('offset')
+        if type(item_id) is not str or not item_id:
+            return self._error(request_id, 'invalid_command')
+        if type(offset) is not int or offset not in (-1, 1):
+            return self._error(request_id, 'invalid_command')
+        target = self._list_action_target(payload.get('list'), request_id)
+        if target is None:
+            return self._error(request_id, 'unknown_list')
+        list_path, key = target
+        ids = list(self._rows.get(key, ()))
+        if item_id not in ids:
+            return self._error(request_id, 'unknown_item')
+        index = ids.index(item_id)
+        destination = index + offset
+        if not 0 <= destination < len(ids):
+            return self._error(request_id, 'out_of_range')
+        values = _lookup(self._draft.tree, list_path)
+        if not isinstance(values, list):
+            return self._error(request_id, 'invalid_list')
+        changes = []
+        if list_path == ('push', 'screenshot', 'targets'):
+            try:
+                updated = target_order.move_screenshot_target(
+                    self._draft.tree, index, offset)
+            except ValueError:
+                return self._error(request_id, 'list_reference_conflict')
+            changes.append(Change(
+                list_path, values,
+                updated['push']['screenshot']['targets'], 'set'))
+            if 'templates' in updated['push']:
+                changes.append(Change(
+                    ('push', 'templates'),
+                    _lookup(self._draft.tree, ('push', 'templates')),
+                    updated['push']['templates'], 'set'))
+        else:
+            entries = list(values)
+            entries.insert(destination, entries.pop(index))
+            changes.append(Change(list_path, values, entries, 'set'))
+        ids.insert(destination, ids.pop(index))
+        return self._commit_changes(
+            request_id, changes, {key: tuple(ids)})
+
+    def _target_config_dir(self):
+        """返回监视目标解析使用的绝对目录。
+
+        Returns:
+            str: 配置文件所在目录或程序目录。
+        """
+        base = self._program_dir
+        if self.path is not None:
+            base = Path(self.path).parent
+        try:
+            return str(Path(base).resolve())
+        except OSError:
+            return str(base)
+
+    def _reject_monitor_target(self, request_id):
+        """拒绝无法分类的监视目标并提示改用 YAML 编辑。
+
+        Args:
+            request_id: 请求标识。
+
+        Returns:
+            Reply: invalid_monitor_target 错误回复。
+        """
+        self.notify('invalid_monitor_target', '此目标需在 YAML 中编辑')
+        return self._error(request_id, 'invalid_monitor_target')
+
+    def _monitor_target_kind(self, command):
+        """显式切换监视目标类型，必要时写入目标与工作目录。
+
+        Args:
+            command: monitor_target_kind 动作命令。
+
+        Returns:
+            Reply: 切换结果；无法分类时零变更。
+        """
+        request_id = command.request_id
+        payload = command.payload
+        if set(payload) - {'kind', 'target'}:
+            return self._error(request_id, 'invalid_command')
+        kind = payload.get('kind')
+        if kind not in ('file', 'task'):
+            return self._error(request_id, 'invalid_monitor_target')
+        target = payload.get('target')
+        if target is not None and (type(target) is not str
+                                   or not target.strip()):
+            return self._reject_monitor_target(request_id)
+        tree = self._draft.tree
+        changes = []
+        if target is not None:
+            text = target.strip()
+            if not ntpath.isabs(text):
+                return self._reject_monitor_target(request_id)
+            mode = _lookup(tree, ('monitor', 'mode'))
+            if not isinstance(mode, str):
+                return self._reject_monitor_target(request_id)
+            try:
+                resolved = resolve_monitor_target(
+                    mode, text, self._target_config_dir())
+            except (ValueError, TypeError, OSError):
+                return self._reject_monitor_target(request_id)
+            if resolved.kind != kind:
+                return self._reject_monitor_target(request_id)
+            changes.append(Change(
+                ('monitor', 'target'),
+                _lookup(tree, ('monitor', 'target')),
+                resolved.value, 'set'))
+            if kind == 'file':
+                changes.append(Change(
+                    ('monitor', 'launch', 'cwd'),
+                    _lookup(tree, ('monitor', 'launch', 'cwd')),
+                    ntpath.dirname(resolved.value), 'set'))
+        if kind == 'task':
+            changes.append(Change(
+                ('monitor', 'launch', 'args'),
+                _lookup(tree, ('monitor', 'launch', 'args')),
+                '', 'set'))
+        return self._commit_changes(request_id, changes)
+
+    def _select_path(self, command):
+        """把原生选择器结果按普通编辑规则写入指定字段。
+
+        Args:
+            command: select_path 动作命令。
+
+        Returns:
+            Reply: 写入、取消或拒绝结果。
+        """
+        request_id = command.request_id
+        payload = command.payload
+        if set(payload) - {'purpose', 'field'}:
+            return self._error(request_id, 'invalid_command')
+        purpose = payload.get('purpose')
+        if purpose not in ('file', 'directory'):
+            return self._error(request_id, 'invalid_command')
+        field_raw = payload.get('field')
+        if not isinstance(field_raw, dict) or set(field_raw) - {
+                'path', 'item_id'}:
+            return self._error(request_id, 'invalid_command')
+        raw_path = field_raw.get('path')
+        if (not isinstance(raw_path, (list, tuple)) or not raw_path
+                or any(type(segment) is not str or not segment
+                       for segment in raw_path)):
+            return self._error(request_id, 'invalid_command')
+        item_id = field_raw.get('item_id')
+        if item_id is not None and (type(item_id) is not str or not item_id):
+            return self._error(request_id, 'invalid_command')
+        path = tuple(raw_path)
+        list_path = None
+        index = None
+        provider = None
+        if item_id is not None:
+            list_path = fields.list_path_for(path)
+            if list_path is None:
+                return self._error(request_id, 'invalid_field')
+            ids = self._rows.get(fields.list_key(list_path), ())
+            if item_id not in ids:
+                return self._error(request_id, 'unknown_item')
+            index = ids.index(item_id)
+            entry = _lookup(self._draft.tree, list_path + (index,))
+            if not isinstance(entry, dict):
+                return self._error(request_id, 'unknown_item')
+            provider = entry.get('provider')
+        resolved = fields.resolve(path, item_id, provider)
+        if (resolved is None or resolved.kind != 'text'
+                or page_commands.field_hidden(resolved.path)):
+            return self._error(request_id, 'invalid_field')
+        chooser = getattr(self._dialogs, 'choose', None)
+        if chooser is None:
+            return self._error(request_id, 'path_unavailable')
+        try:
+            selection = chooser(purpose)
+        except Exception:
+            return self._error(request_id, 'path_unavailable')
+        if type(selection) is not str or not selection.strip():
+            return self._ok(request_id, 'cancelled')
+        if resolved.list_path is None:
+            tree_path = resolved.path
+        else:
+            tree_path = list_path + (index, resolved.item_field)
+        return self._commit_changes(
+            request_id,
+            (Change(tree_path, _lookup(self._draft.tree, tree_path),
+                    selection, 'set'),))
+
+    def _list_windows(self, command):
+        """枚举可见窗口标题，去重并过滤空串。
+
+        Args:
+            command: list_windows 动作命令。
+
+        Returns:
+            Reply: 枚举结果；失败时保留旧列表。
+        """
+        request_id = command.request_id
+        if command.payload:
+            return self._error(request_id, 'invalid_command')
+        if self._window_lister is None:
+            return self._error(request_id, 'windows_unavailable')
+        try:
+            titles = self._window_lister()
+        except Exception:
+            return self._error(request_id, 'windows_unavailable')
+        if not isinstance(titles, (list, tuple)):
+            return self._error(request_id, 'windows_unavailable')
+        filtered = []
+        for title in titles:
+            if not isinstance(title, str) or not title.strip():
+                continue
+            if title not in filtered:
+                filtered.append(title)
+        self._windows = filtered
+        self._state_version += 1
+        return self._ok(request_id, 'windows_listed')
+
+    def _validate(self, command):
+        """计算当前草稿诊断并写入状态。
+
+        Args:
+            command: validate 动作命令。
+
+        Returns:
+            Reply: 校验结果。
+        """
+        request_id = command.request_id
+        if command.payload:
+            return self._error(request_id, 'invalid_command')
+        self._diagnostics = _diagnose(
+            self._draft.tree, self.path, self._program_dir, self._rows)
+        self._state_version += 1
+        return self._ok(request_id, 'validated')
+
+    def _preview_action(self, command):
+        """渲染模拟消息与截图条件，不发送、不截图。
+
+        Args:
+            command: preview 动作命令。
+
+        Returns:
+            Reply: 预览结果；失败时只写入安全错误文案。
+        """
+        request_id = command.request_id
+        payload = command.payload
+        if set(payload) - {'template_key'}:
+            return self._error(request_id, 'invalid_command')
+        template_key = payload.get('template_key')
+        if type(template_key) is not str or not template_key:
+            return self._error(request_id, 'invalid_command')
+        self._preview = page_commands.preview_payload(
+            self._draft.tree, template_key)
+        self._state_version += 1
+        return self._ok(request_id, 'previewed')
+
+    def _log_directory(self):
+        """按程序目录解析日志目录。
+
+        Returns:
+            Path | None: 绝对日志目录；配置无效时为 None。
+        """
+        value = _lookup(self._draft.tree, ('log', 'log_directory'))
+        if not isinstance(value, str) or not value.strip():
+            return None
+        candidate = Path(value.strip())
+        if not candidate.is_absolute():
+            candidate = self._program_dir / candidate
+        try:
+            return candidate.resolve()
+        except (OSError, ValueError):
+            return None
+
+    def _open_log_dir(self, command):
+        """只打开已存在的日志目录，不创建目录也不读取日志。
+
+        Args:
+            command: open_log_dir 动作命令。
+
+        Returns:
+            Reply: 打开结果或稳定错误码。
+        """
+        request_id = command.request_id
+        if command.payload:
+            return self._error(request_id, 'invalid_command')
+        directory = self._log_directory()
+        if directory is None or not directory.is_dir():
+            self.notify('log_dir_missing', '日志目录不存在，请检查配置。')
+            return self._error(request_id, 'log_dir_missing')
+        if self._directory_opener is None:
+            self.notify('open_failed', '无法打开日志目录')
+            return self._error(request_id, 'open_failed')
+        try:
+            self._directory_opener(directory)
+        except OSError:
+            self.notify('open_failed', '无法打开日志目录')
+            return self._error(request_id, 'open_failed')
+        return self._ok(request_id, 'opened')
+
+    def _open_external(self, command):
+        """只允许 http/https 且有主机的地址交给注入的打开器。
+
+        Args:
+            command: open_external 动作命令。
+
+        Returns:
+            Reply: 打开结果或稳定错误码。
+        """
+        request_id = command.request_id
+        payload = command.payload
+        if set(payload) - {'url'}:
+            return self._error(request_id, 'invalid_command')
+        url = payload.get('url')
+        if type(url) is not str:
+            return self._error(request_id, 'invalid_url')
+        parts = urlsplit(url)
+        if parts.scheme not in ('http', 'https') or not parts.netloc:
+            return self._error(request_id, 'invalid_url')
+        if self._url_opener is None:
+            self.notify('open_failed', '无法打开外部链接')
+            return self._error(request_id, 'open_failed')
+        try:
+            self._url_opener(url)
+        except OSError:
+            self.notify('open_failed', '无法打开外部链接')
+            return self._error(request_id, 'open_failed')
+        return self._ok(request_id, 'opened')
 
     def _guard_document(self, command):
         if command.document != self._key:

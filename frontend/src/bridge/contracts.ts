@@ -123,6 +123,7 @@ export interface StateView {
   transaction: Record<string, unknown> | null
   test: Record<string, unknown> | null
   path: string | null
+  page_data: Record<string, unknown>
 }
 
 export interface Reply {

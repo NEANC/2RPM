@@ -36,6 +36,7 @@ function state(overrides: Partial<StateView> = {}): StateView {
     transaction: null,
     test: null,
     path: null,
+    page_data: {},
     ...overrides,
   }
 }

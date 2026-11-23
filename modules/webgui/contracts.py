@@ -86,6 +86,7 @@ class StateView:
     transaction: dict[str, object] | None
     test: dict[str, object] | None
     path: str | None
+    page_data: dict[str, object]
 
 
 @dataclass(frozen=True)
@@ -171,6 +172,7 @@ def state_to_dict(state):
         'transaction': state.transaction,
         'test': state.test,
         'path': state.path,
+        'page_data': state.page_data,
     }
 
 

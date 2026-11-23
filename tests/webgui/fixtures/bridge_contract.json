@@ -104,7 +104,8 @@
       "diagnostics": "array",
       "transaction": "object|null",
       "test": "object|null",
-      "path": "string|null"
+      "path": "string|null",
+      "page_data": "object"
     }
   },
   "reply": {
