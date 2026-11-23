@@ -53,6 +53,10 @@ function fieldValue(name: string): RawValue {
   const value = props.values[name]
   return value === undefined ? null : value
 }
+
+defineExpose({
+  expand: () => { expanded.value = true },
+})
 </script>
 
 <template>

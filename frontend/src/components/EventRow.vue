@@ -150,6 +150,10 @@ function onContentInput(value: string): void {
   contentDraft.setInput(value)
 }
 
+defineExpose({
+  expand: () => { expanded.value = true },
+})
+
 function insertVariable(): void {
   const name = selectedVariable.value
   if (name === '') {

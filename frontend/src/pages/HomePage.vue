@@ -2,7 +2,7 @@
 import { computed, ref } from 'vue'
 
 import { BridgeError, type BridgeClient } from '../bridge/client'
-import type { ActionName } from '../bridge/contracts'
+import type { ActionName, StateView } from '../bridge/contracts'
 import { issueFieldKey, navigateTo, PAGE_KEYS, type PageKey } from '../shell'
 
 const props = defineProps<{
@@ -68,6 +68,11 @@ interface DiagnosticEntry {
   hidden: boolean
 }
 
+interface ValidationProof {
+  revision: number
+  document: string
+}
+
 const PAGE_TITLES: Record<PageKey, string> = {
   home: '主页',
   monitor: '监视设置',
@@ -86,7 +91,15 @@ const KIND_LABELS: Record<string, string> = {
 }
 
 const notice = ref('')
-const validatedRevision = ref<number | null>(null)
+const validated = ref<ValidationProof | null>(null)
+
+/** 返回文档身份串，用于区分校验凭据所属的草稿。 */
+function documentIdentityOf(value: StateView | null): string {
+  const document = value?.document
+  return document === undefined
+    ? ''
+    : `${document.document_id}:${document.generation}`
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -98,6 +111,7 @@ function isPageKey(value: unknown): value is PageKey {
 }
 
 const state = computed(() => props.client.state.value)
+const documentIdentity = computed(() => documentIdentityOf(state.value))
 
 const summary = computed<Summary>(() => {
   const pageData = state.value?.page_data ?? {}
@@ -196,8 +210,9 @@ const notices = computed(() => (state.value?.diagnostics ?? [])
     message: String(item.message ?? ''),
   })))
 
-const showNoIssues = computed(() => validatedRevision.value !== null
-  && validatedRevision.value === (state.value?.revision ?? -1)
+const showNoIssues = computed(() => validated.value !== null
+  && validated.value.revision === (state.value?.revision ?? -1)
+  && validated.value.document === documentIdentity.value
   && issues.value.length === 0)
 
 async function run(name: ActionName): Promise<void> {
@@ -208,7 +223,10 @@ async function run(name: ActionName): Promise<void> {
       notice.value = '操作未完成，请按状态栏提示处理。'
     }
     if (name === 'validate' && reply.status === 'ok') {
-      validatedRevision.value = reply.state.revision
+      validated.value = {
+        revision: reply.state.revision,
+        document: documentIdentityOf(reply.state),
+      }
     }
   } catch (cause) {
     notice.value = cause instanceof BridgeError

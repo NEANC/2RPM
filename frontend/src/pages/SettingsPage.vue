@@ -2,6 +2,7 @@
 import { computed, ref } from 'vue'
 
 import { BridgeError, type BridgeClient } from '../bridge/client'
+import { useFieldFocus } from '../composables/useFieldFocus'
 
 const props = defineProps<{
   client: BridgeClient
@@ -13,6 +14,7 @@ interface Preferences {
 }
 
 const notice = ref('')
+const root = ref<HTMLElement | null>(null)
 
 const preferences = computed<Preferences>(() => {
   const pageData = props.client.state.value?.page_data ?? {}
@@ -71,10 +73,12 @@ function onAutoSaveChange(event: Event): void {
   }
   void submit(next, input, preferences.value.auto_save)
 }
+
+useFieldFocus({ page: 'settings', root })
 </script>
 
 <template>
-  <section class="page" data-page-root="settings">
+  <section ref="root" class="page" data-page-root="settings">
     <header class="page-heading">
       <h1>设置</h1>
     </header>

@@ -5,6 +5,7 @@ import { BridgeError, type BridgeClient } from '../bridge/client'
 import type { ActionName } from '../bridge/contracts'
 import PathInput from '../components/PathInput.vue'
 import RawInput from '../components/RawInput.vue'
+import { useFieldFocus } from '../composables/useFieldFocus'
 import { useDraft, type Draft } from '../composables/useDraft'
 
 const props = defineProps<{
@@ -23,6 +24,7 @@ const threshold = useDraft(
 
 const drafts: Draft[] = [onEnd, onTimeout, onWaitTimeout, threshold]
 const notice = ref('')
+const root = ref<HTMLElement | null>(null)
 
 function textOf(draft: Draft): string {
   return draft.value.value === null ? '' : String(draft.value.value)
@@ -61,10 +63,12 @@ function selectFile(path: string[]): void {
     field: { path, item_id: null },
   })
 }
+
+useFieldFocus({ page: 'external', root })
 </script>
 
 <template>
-  <section class="page" data-page-root="external">
+  <section ref="root" class="page" data-page-root="external">
     <header class="page-heading">
       <h1>外部程序设置</h1>
     </header>

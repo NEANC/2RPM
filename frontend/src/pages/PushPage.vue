@@ -1,5 +1,10 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue'
+import {
+  computed,
+  onBeforeUnmount,
+  ref,
+  type ComponentPublicInstance,
+} from 'vue'
 
 import { BridgeError, type BridgeClient } from '../bridge/client'
 import type { ActionName, RawValue } from '../bridge/contracts'
@@ -7,6 +12,7 @@ import ChannelRow from '../components/ChannelRow.vue'
 import EventRow from '../components/EventRow.vue'
 import RawInput from '../components/RawInput.vue'
 import ReorderList from '../components/ReorderList.vue'
+import { useFieldFocus } from '../composables/useFieldFocus'
 import { useDraft, type Draft } from '../composables/useDraft'
 import { pageModalOpen } from '../shell'
 
@@ -45,6 +51,9 @@ const EVENTS: ReadonlyArray<{ key: string; title: string }> = [
 const notice = ref('')
 const addOpen = ref(false)
 const selectedProvider = ref('')
+const root = ref<HTMLElement | null>(null)
+const eventRefs = new Map<string, InstanceType<typeof EventRow>>()
+const channelRefs = new Map<string, InstanceType<typeof ChannelRow>>()
 
 const state = computed(() => props.client.state.value)
 const rows = computed<Record<string, string[]>>(
@@ -213,6 +222,44 @@ function onRetryCountInput(value: string): void {
   retryCount.setInput(value)
 }
 
+function setEventRef(
+  key: string,
+  element: Element | ComponentPublicInstance | null,
+): void {
+  if (element === null) {
+    eventRefs.delete(key)
+    return
+  }
+  eventRefs.set(key, element as InstanceType<typeof EventRow>)
+}
+
+function setChannelRef(
+  itemId: string,
+  element: Element | ComponentPublicInstance | null,
+): void {
+  if (element === null) {
+    channelRefs.delete(itemId)
+    return
+  }
+  channelRefs.set(itemId, element as InstanceType<typeof ChannelRow>)
+}
+
+/** 定位诊断字段前，先展开对应事件行或通道行。 */
+function prepareFocus(field: string): void {
+  const eventMatch = /^push\.templates\.([^.]+)\./.exec(field)
+  if (eventMatch !== null) {
+    eventRefs.get(eventMatch[1])?.expand()
+    return
+  }
+  const channelMatch = /^push\.push_channel_settings\.channels\[([^\]]+)\]\./
+    .exec(field)
+  if (channelMatch !== null) {
+    channelRefs.get(channelMatch[1])?.expand()
+  }
+}
+
+useFieldFocus({ page: 'push', root, prepare: prepareFocus })
+
 onBeforeUnmount(() => {
   if (addOpen.value) {
     pageModalOpen.value = false
@@ -221,7 +268,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="page" data-page-root="push">
+  <section ref="root" class="page" data-page-root="push">
     <header class="page-heading">
       <h1>推送设置</h1>
     </header>
@@ -252,6 +299,7 @@ onBeforeUnmount(() => {
       >
         <template #default="{ itemId }">
           <ChannelRow
+            :ref="(el) => setChannelRef(itemId, el)"
             :client="client"
             :item-id="itemId"
             :provider="channelProvider(itemId)"
@@ -271,6 +319,7 @@ onBeforeUnmount(() => {
       <EventRow
         v-for="event in EVENTS"
         :key="event.key"
+        :ref="(el) => setEventRef(event.key, el)"
         :client="client"
         :event-key="event.key"
         :title="event.title"

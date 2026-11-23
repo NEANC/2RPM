@@ -7,6 +7,7 @@ import ImageHostRow from '../components/ImageHostRow.vue'
 import RawInput from '../components/RawInput.vue'
 import ReorderList from '../components/ReorderList.vue'
 import TargetRow from '../components/TargetRow.vue'
+import { useFieldFocus } from '../composables/useFieldFocus'
 import { useDraft, type Draft } from '../composables/useDraft'
 
 const props = defineProps<{
@@ -19,6 +20,7 @@ const CONFLICT_MESSAGE = '无法同步截图引用，本次未修改'
 const FAIL_MESSAGE = '操作未完成，请按状态栏提示处理。'
 
 const notice = ref('')
+const root = ref<HTMLElement | null>(null)
 
 const state = computed(() => props.client.state.value)
 const rows = computed<Record<string, string[]>>(
@@ -124,10 +126,12 @@ function onRetentionToggle(event: Event): void {
 function onRetentionDaysInput(value: string): void {
   retentionDays.setInput(value)
 }
+
+useFieldFocus({ page: 'screenshot', root })
 </script>
 
 <template>
-  <section class="page" data-page-root="screenshot">
+  <section ref="root" class="page" data-page-root="screenshot">
     <header class="page-heading">
       <h1>截图设置</h1>
       <div class="actions">

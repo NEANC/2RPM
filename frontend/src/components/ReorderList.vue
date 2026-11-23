@@ -15,30 +15,56 @@ const emit = defineEmits<{
 }>()
 
 const root = ref<HTMLElement | null>(null)
-let restoreField: string | null = null
-let restoreStart: number | null = null
-let restoreEnd: number | null = null
+let lastField: string | null = null
+let lastStart: number | null = null
+let lastEnd: number | null = null
 
 function pad(index: number): string {
   return String(index + 1).padStart(2, '0')
 }
 
-/** 在移动前记录列表内获得焦点的字段，排序后按稳定字段回填焦点与选区。 */
+/** 记录字段元素及其输入选区，供排序后按稳定字段回填。 */
+function recordFocus(element: HTMLElement): void {
+  const field = element.getAttribute('data-field')
+  if (field === null) {
+    return
+  }
+  lastField = field
+  if (element instanceof HTMLInputElement
+      || element instanceof HTMLTextAreaElement) {
+    lastStart = element.selectionStart
+    lastEnd = element.selectionEnd
+    return
+  }
+  lastStart = null
+  lastEnd = null
+}
+
+/** 列表内字段获得焦点时登记，鼠标点击移动按钮前也能保留原输入。 */
+function onFocusIn(event: FocusEvent): void {
+  const target = event.target
+  if (target instanceof HTMLElement && target.getAttribute('data-field') !== null) {
+    recordFocus(target)
+  }
+}
+
+/** 字段失去焦点时补记选区，避免焦点转到按钮后丢失光标位置。 */
+function onFocusOut(event: FocusEvent): void {
+  const target = event.target
+  if (target instanceof HTMLElement && target.getAttribute('data-field') !== null) {
+    recordFocus(target)
+  }
+}
+
+/** 移动前优先读取仍在列表内的字段焦点。 */
 function captureFocus(): void {
   const active = document.activeElement
-  if (active === null || root.value === null || !root.value.contains(active)) {
-    restoreField = null
-    return
+  if (active instanceof HTMLElement
+      && root.value !== null
+      && root.value.contains(active)
+      && active.getAttribute('data-field') !== null) {
+    recordFocus(active)
   }
-  restoreField = active.getAttribute('data-field')
-  if (active instanceof HTMLInputElement
-      || active instanceof HTMLTextAreaElement) {
-    restoreStart = active.selectionStart
-    restoreEnd = active.selectionEnd
-    return
-  }
-  restoreStart = null
-  restoreEnd = null
 }
 
 function move(itemId: string, offset: -1 | 1): void {
@@ -47,15 +73,15 @@ function move(itemId: string, offset: -1 | 1): void {
 }
 
 watch(() => [...props.items], async () => {
-  const field = restoreField
+  const field = lastField
   if (field === null) {
     return
   }
-  const start = restoreStart
-  const end = restoreEnd
-  restoreField = null
-  restoreStart = null
-  restoreEnd = null
+  const start = lastStart
+  const end = lastEnd
+  lastField = null
+  lastStart = null
+  lastEnd = null
   await nextTick()
   const container = root.value
   if (container === null) {
@@ -74,6 +100,9 @@ watch(() => [...props.items], async () => {
         || target instanceof HTMLTextAreaElement)) {
     target.setSelectionRange(start, end ?? start)
   }
+  lastField = null
+  lastStart = null
+  lastEnd = null
 })
 </script>
 
@@ -83,6 +112,8 @@ watch(() => [...props.items], async () => {
     class="reorder-list"
     :data-list="list"
     :aria-label="label"
+    @focusin="onFocusIn"
+    @focusout="onFocusOut"
   >
     <div
       v-for="(itemId, index) in items"
@@ -103,6 +134,7 @@ watch(() => [...props.items], async () => {
           title="上移"
           aria-label="上移"
           :disabled="index === 0"
+          @mousedown.prevent
           @click="move(itemId, -1)"
         >
           ↑
@@ -115,6 +147,7 @@ watch(() => [...props.items], async () => {
           title="下移"
           aria-label="下移"
           :disabled="index === items.length - 1"
+          @mousedown.prevent
           @click="move(itemId, 1)"
         >
           ↓
@@ -125,6 +158,7 @@ watch(() => [...props.items], async () => {
           data-action="list_delete"
           title="删除"
           aria-label="删除"
+          @mousedown.prevent
           @click="emit('delete', itemId)"
         >
           ×
