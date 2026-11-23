@@ -1,0 +1,500 @@
+#!/usr/bin/env python3
+# -_- coding: utf-8 -_-
+"""pywebview 原生宿主：固定 EdgeChromium、系统装饰与统一关闭事务。"""
+
+import ctypes
+import importlib
+import secrets
+import threading
+import webbrowser
+from ctypes import wintypes
+
+TITLE = '2RPM 配置'
+GUI = 'edgechromium'
+
+CONTENT_WIDTH = 900
+CONTENT_HEIGHT = 680
+STATUS_BAR_HEIGHT = 32
+MIN_WIDTH = 480
+MIN_HEIGHT = 360
+
+WEBVIEW2_DOWNLOAD_URL = (
+    'https://developer.microsoft.com/microsoft-edge/webview2/')
+WEBVIEW2_CLIENT_GUID = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+
+MB_OK = 0x00000000
+MB_OKCANCEL = 0x00000001
+MB_ICONERROR = 0x00000010
+MB_ICONWARNING = 0x00000030
+IDOK = 1
+
+_WS_OVERLAPPEDWINDOW = 0x00CF0000
+_SPI_GETWORKAREA = 0x0030
+
+_DARK_BACKGROUND = '#1F1F1F'
+_LIGHT_BACKGROUND = '#FFFFFF'
+
+_WEBVIEW2_TEXT = (
+    '未检测到 Microsoft Edge WebView2 运行时。\n\n'
+    '请安装 WebView2 后重新打开 2RPM 配置界面。\n\n'
+    '点击“确定”打开官方下载页面，点击“取消”退出。'
+)
+
+
+def webview2_installed(webview_module=None):
+    """检查系统是否已安装 Edge WebView2 运行时。
+
+    手工读取 EdgeUpdate 注册表项，避免 pywebview 在缺少运行时的情况下
+    静默回退到 MSHTML。
+
+    Args:
+        webview_module: 已导入的 pywebview 模块，用于读取运行时路径设置。
+
+    Returns:
+        bool: 已安装或显式配置运行时路径时为 True。
+    """
+    settings = (
+        getattr(webview_module, 'settings', None)
+        if webview_module else None)
+    try:
+        if settings is not None and settings.get('WEBVIEW2_RUNTIME_PATH'):
+            return True
+    except Exception:
+        pass
+    try:
+        import winreg
+    except ImportError:
+        return False
+    keys = (
+        (winreg.HKEY_LOCAL_MACHINE,
+         r'SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients'
+         rf'\{WEBVIEW2_CLIENT_GUID}'),
+        (winreg.HKEY_LOCAL_MACHINE,
+         rf'SOFTWARE\Microsoft\EdgeUpdate\Clients\{WEBVIEW2_CLIENT_GUID}'),
+        (winreg.HKEY_CURRENT_USER,
+         rf'SOFTWARE\Microsoft\EdgeUpdate\Clients\{WEBVIEW2_CLIENT_GUID}'),
+    )
+    for hive, path in keys:
+        try:
+            with winreg.OpenKey(hive, path) as key:
+                version, _ = winreg.QueryValueEx(key, 'pv')
+        except OSError:
+            continue
+        if version and str(version) != '0.0.0.0':
+            return True
+    return False
+
+
+def _user32():
+    """返回配置了常用原型的 user32，失败时抛出 OSError。
+
+    Returns:
+        ctypes.WinDLL: user32 句柄。
+    """
+    user32 = ctypes.windll.user32
+    user32.AdjustWindowRectEx.argtypes = [
+        ctypes.POINTER(wintypes.RECT), wintypes.DWORD, wintypes.BOOL,
+        wintypes.DWORD]
+    user32.AdjustWindowRectEx.restype = wintypes.BOOL
+    user32.SystemParametersInfoW.argtypes = [
+        wintypes.UINT, wintypes.UINT, ctypes.c_void_p, wintypes.UINT]
+    user32.SystemParametersInfoW.restype = wintypes.BOOL
+    return user32
+
+
+def native_message_box(text, caption, style):
+    """用系统 MessageBoxW 显示不依赖 WebView 的原生提示。
+
+    Args:
+        text: 提示正文。
+        caption: 标题。
+        style: MessageBox 按钮与图标组合。
+
+    Returns:
+        int: 用户选择的按钮 ID。
+    """
+    user32 = ctypes.windll.user32
+    user32.MessageBoxW.argtypes = [
+        wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.UINT]
+    user32.MessageBoxW.restype = ctypes.c_int
+    return user32.MessageBoxW(None, text, caption, style)
+
+
+def _system_work_area():
+    """返回主显示器可用工作区尺寸。
+
+    Returns:
+        tuple[int, int] | None: 宽高；查询失败时为 None。
+    """
+    try:
+        rect = wintypes.RECT()
+        if not _user32().SystemParametersInfoW(
+                _SPI_GETWORKAREA, 0, ctypes.byref(rect), 0):
+            return None
+        return rect.right - rect.left, rect.bottom - rect.top
+    except Exception:
+        return None
+
+
+def _frame_size(client_width, client_height):
+    """按可缩放系统外框计算目标外框尺寸。
+
+    pywebview 的 width/height 写入 WinForms 的 Form.Size，即外框尺寸。
+
+    Args:
+        client_width: 期望客户区宽度。
+        client_height: 期望客户区高度。
+
+    Returns:
+        tuple[int, int]: 含标题栏与边框的外框尺寸。
+    """
+    rect = wintypes.RECT(0, 0, client_width, client_height)
+    try:
+        if not _user32().AdjustWindowRectEx(
+                ctypes.byref(rect), _WS_OVERLAPPEDWINDOW, False, 0):
+            raise OSError('AdjustWindowRectEx failed')
+        return rect.right - rect.left, rect.bottom - rect.top
+    except Exception:
+        return client_width + 16, client_height + 39
+
+
+class Host:
+    """固定 EdgeChromium 的原生窗口壳，关闭流程统一交给会话事务。"""
+
+    def __init__(self, session, resources, *, webview_module=None,
+                 webview2_probe=None, message_box=None, open_url=None,
+                 work_area=None, watcher_interval=0.1):
+        self._session = session
+        self._resources = resources
+        self._webview_module = webview_module
+        self._webview2_probe = webview2_probe
+        self._message_box = (
+            message_box if message_box is not None else native_message_box)
+        self._open_url = (
+            open_url if open_url is not None else webbrowser.open)
+        self._work_area = work_area
+        self._watcher_interval = watcher_interval
+        self._bridge = None
+        self._window = None
+        self._watcher_stop = None
+        self._navigation_guarded = False
+
+    def run(self, bridge):
+        """启动原生窗口并运行 GUI 事件循环。
+
+        Args:
+            bridge: 唯一暴露给网页的受限桥接。
+        """
+        self._bridge = bridge
+        self._navigation_guarded = False
+        try:
+            webview = (
+                self._webview_module
+                or importlib.import_module('webview'))
+        except Exception:
+            self._report_failure(None)
+            return
+        self._webview_module = webview
+        if not self._webview2_available():
+            self._show_webview2_guide()
+            return
+        try:
+            self._resources.start()
+            width, height = self._window_size()
+            window = webview.create_window(
+                TITLE,
+                url=self._resources.index_url(),
+                js_api=bridge,
+                width=width,
+                height=height,
+                min_size=(min(MIN_WIDTH, width), min(MIN_HEIGHT, height)),
+                resizable=True,
+                frameless=False,
+                confirm_close=False,
+                background_color=self._background_color(),
+            )
+        except Exception as error:
+            self._resources.stop()
+            self._report_failure(error)
+            return
+        self._window = window
+        window.events.closing += self._on_closing
+        window.events.loaded += self._on_loaded
+        self._watcher_stop = threading.Event()
+        watcher = threading.Thread(
+            target=self._watch_exit, name='webgui-exit', daemon=True)
+        watcher.start()
+        try:
+            webview.start(
+                gui=GUI, debug=False, http_server=False, private_mode=True)
+        except Exception as error:
+            self._report_failure(error)
+        finally:
+            self._watcher_stop.set()
+            watcher.join(timeout=1.0)
+            self._window = None
+            self._resources.stop()
+
+    def request_close(self):
+        """让系统关闭入口进入同一 close 事务。
+
+        Returns:
+            bool: 允许关闭窗口时为 True；需保留窗口时为 False。
+        """
+        bridge = self._bridge
+        if bridge is None:
+            return False
+        if self._is_exiting():
+            return True
+        state = self._latest_state(bridge)
+        if state.get('transaction') is not None:
+            return False
+        command = self._close_command(state)
+        if command is None:
+            return False
+        try:
+            reply = bridge.dispatch(command)
+        except Exception:
+            return False
+        return isinstance(reply, dict) and reply.get('code') == 'completed'
+
+    def _on_closing(self):
+        """系统关闭按钮、WM_CLOSE 与 Alt+F4 共用的取消判定。
+
+        Returns:
+            bool: False 取消系统关闭，True 放行销毁窗口。
+        """
+        return self.request_close()
+
+    def _on_loaded(self):
+        """在窗口加载后尽力匹配标题栏明暗，并接管外部顶层导航。"""
+        window = self._window
+        if window is None:
+            return
+        self._apply_title_theme(window)
+        self._guard_navigation(window)
+
+    def _guard_navigation(self, window):
+        """尝试订阅 WebView2 导航事件，只允许停留在本地资源地址。
+
+        pywebview 6.2.1 没有公开可取消的导航事件；这里通过锁定版本的
+        原生控件附加处理器，失败时保持 pywebview 默认行为。
+
+        Args:
+            window: 原生窗口对象。
+        """
+        if self._navigation_guarded:
+            return
+        try:
+            core = window.native.webview.CoreWebView2
+            core.NavigationStarting += self._on_navigation_starting
+        except Exception:
+            return
+        self._navigation_guarded = True
+
+    def _on_navigation_starting(self, sender, args):
+        """取消离开本地入口的顶层导航，http/https 外链交给系统浏览器。
+
+        Args:
+            sender: .NET 事件源。
+            args: 含 Uri 与 Cancel 的导航事件参数。
+        """
+        try:
+            uri = str(args.Uri)
+        except Exception:
+            return
+        if self._is_internal_url(uri):
+            return
+        try:
+            args.Cancel = True
+        except Exception:
+            return
+        open_external = getattr(self._resources, 'open_external', None)
+        if open_external is not None:
+            open_external(uri)
+
+    def _is_internal_url(self, url):
+        """判断地址是否仍位于本窗口的静态资源前缀内。
+
+        Args:
+            url: 待检查地址。
+
+        Returns:
+            bool: 位于本地静态入口内时为 True。
+        """
+        try:
+            base = self._resources.index_url()
+        except Exception:
+            return False
+        return isinstance(url, str) and url.startswith(base)
+
+    def _watch_exit(self):
+        """在事务确认完成后销毁窗口，避免网页拥有窗口控制能力。"""
+        while not self._watcher_stop.wait(self._watcher_interval):
+            window = self._window
+            if window is None:
+                return
+            if self._check_exit(window):
+                return
+
+    def _check_exit(self, window):
+        """检查会话是否已请求退出，是则销毁窗口。
+
+        Args:
+            window: 原生窗口对象。
+
+        Returns:
+            bool: 已请求退出时为 True。
+        """
+        if not self._is_exiting():
+            return False
+        try:
+            window.destroy()
+        except Exception:
+            return True
+        return True
+
+    def _is_exiting(self):
+        """返回会话是否已完成全部退出确认。
+
+        Returns:
+            bool: 已请求宿主退出时为 True。
+        """
+        return bool(getattr(self._session, 'exit_requested', False))
+
+    def _latest_state(self, bridge):
+        """读取桥接最近快照，不触发命令队列。
+
+        Args:
+            bridge: 受限桥接。
+
+        Returns:
+            dict: 最近状态；不可用时为空字典。
+        """
+        try:
+            snapshot = bridge.poll(-1)
+        except Exception:
+            return {}
+        if not isinstance(snapshot, dict):
+            return {}
+        state = snapshot.get('state')
+        return state if isinstance(state, dict) else {}
+
+    def _close_command(self, state):
+        """按当前文档与已确认序号构造 close 动作命令。
+
+        Args:
+            state: 最近状态快照。
+
+        Returns:
+            dict | None: 合法命令；状态缺少身份时为 None。
+        """
+        document = state.get('document')
+        acknowledged = state.get('acknowledged_seq')
+        if not isinstance(document, dict) or type(acknowledged) is not int:
+            return None
+        document_id = document.get('document_id')
+        generation = document.get('generation')
+        if type(document_id) is not str or type(generation) is not int:
+            return None
+        return {
+            'type': 'action',
+            'request_id': f'host-close-{secrets.token_hex(8)}',
+            'document': {
+                'document_id': document_id,
+                'generation': generation,
+            },
+            'acknowledged_seq': acknowledged,
+            'name': 'close',
+            'payload': {},
+        }
+
+    def _webview2_available(self):
+        """执行可注入的 WebView2 探测。
+
+        Returns:
+            bool: 已安装时为 True。
+        """
+        probe = self._webview2_probe
+        if probe is None:
+            probe = lambda: webview2_installed(self._webview_module)
+        try:
+            return bool(probe())
+        except Exception:
+            return False
+
+    def _show_webview2_guide(self):
+        """显示原生安装指引，只在用户确认后打开官方页面。"""
+        if self._message_box(
+                _WEBVIEW2_TEXT, TITLE, MB_OKCANCEL | MB_ICONWARNING) != IDOK:
+            return
+        try:
+            self._open_url(WEBVIEW2_DOWNLOAD_URL)
+        except Exception:
+            return
+
+    def _report_failure(self, error):
+        """把启动失败转为安全原生提示，不展示异常栈。
+
+        Args:
+            error: 启动阶段异常；资源导入失败时为 None。
+        """
+        message = str(error).lower() if error is not None else ''
+        if message and ('webview2' in message or 'edgechromium' in message):
+            self._show_webview2_guide()
+            return
+        self._message_box(
+            '界面初始化失败，请检查系统环境后重试。',
+            TITLE, MB_OK | MB_ICONERROR)
+
+    def _window_size(self):
+        """计算适配当前工作区的外框尺寸。
+
+        Returns:
+            tuple[int, int]: 传给 pywebview 的外框宽高。
+        """
+        width, height = _frame_size(
+            CONTENT_WIDTH, CONTENT_HEIGHT + STATUS_BAR_HEIGHT)
+        work = self._work_area
+        if work is None:
+            work = _system_work_area()
+        if work is not None:
+            width = min(width, work[0])
+            height = min(height, work[1])
+        return max(width, 1), max(height, 1)
+
+    def _background_color(self):
+        """按偏好返回窗口加载前的背景色。
+
+        Returns:
+            str: 十六进制颜色。
+        """
+        preferences = getattr(self._session, 'preferences', None)
+        theme = getattr(preferences, 'theme', 'system')
+        if theme == 'dark':
+            return _DARK_BACKGROUND
+        return _LIGHT_BACKGROUND
+
+    def _apply_title_theme(self, window):
+        """尽力匹配标题栏明暗；没有原生句柄或调用失败时静默保留。
+
+        Args:
+            window: 原生窗口对象。
+        """
+        preferences = getattr(self._session, 'preferences', None)
+        theme = getattr(preferences, 'theme', 'system')
+        if theme not in ('dark', 'light'):
+            return
+        try:
+            hwnd = int(window.native.Handle.ToInt32())
+        except Exception:
+            return
+        try:
+            dark = ctypes.c_int(1 if theme == 'dark' else 0)
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                hwnd, 20, ctypes.byref(dark), ctypes.sizeof(dark))
+            border = ctypes.c_int(2 if theme == 'dark' else 1)
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                hwnd, 38, ctypes.byref(border), ctypes.sizeof(border))
+        except Exception:
+            return

@@ -1,0 +1,385 @@
+#!/usr/bin/env python3
+# -_- coding: utf-8 -_-
+"""原生宿主边界测试：启动分流、固定渲染器、原生装饰与统一关闭事务。"""
+
+import sys
+import types
+
+from modules.webgui import entry
+from modules.webgui.bridge import Bridge
+from modules.webgui.host import WEBVIEW2_DOWNLOAD_URL
+from modules.webgui.host import Host
+
+DOCUMENT = {'document_id': 'a' * 32, 'generation': 1}
+
+
+class FakeEvent:
+    """记录事件处理器的可调用替身。"""
+
+    def __init__(self):
+        self.handlers = []
+
+    def __iadd__(self, handler):
+        self.handlers.append(handler)
+        return self
+
+
+class FakeWindow:
+    """记录销毁次数与事件接线的窗口替身。"""
+
+    def __init__(self):
+        self.events = types.SimpleNamespace(
+            closing=FakeEvent(), loaded=FakeEvent())
+        self.native = None
+        self.destroyed = 0
+
+    def destroy(self):
+        self.destroyed += 1
+
+
+class FakeWebview:
+    """记录建窗与启动参数、可注入启动失败的 pywebview 替身。"""
+
+    def __init__(self, failure=None):
+        self.window = FakeWindow()
+        self.create_calls = []
+        self.start_calls = []
+        self.failure = failure
+
+    def create_window(self, *args, **kwargs):
+        self.create_calls.append((args, kwargs))
+        return self.window
+
+    def start(self, **kwargs):
+        self.start_calls.append(kwargs)
+        if self.failure is not None:
+            raise self.failure
+
+
+class FakeBridge:
+    """以固定回复驱动关闭事务的桥接替身。"""
+
+    def __init__(self, code='confirmation_required'):
+        self.code = code
+        self.commands = []
+        self.transaction = None
+
+    def poll(self, after_version=0):
+        return {
+            'state_version': 1,
+            'state': {
+                'document': dict(DOCUMENT),
+                'acknowledged_seq': 0,
+                'transaction': self.transaction,
+            },
+        }
+
+    def dispatch(self, command):
+        self.commands.append(command)
+        self.transaction = {
+            'id': 'transaction-1',
+            'kind': 'close',
+            'phase': 'awaiting_choice',
+        }
+        return {
+            'request_id': command['request_id'],
+            'status': 'ok',
+            'code': self.code,
+            'state': self.poll()['state'],
+        }
+
+
+class FakeSession:
+    """只提供宿主所需的偏好与退出标记。"""
+
+    def __init__(self, theme='system'):
+        self.exit_requested = False
+        self.preferences = types.SimpleNamespace(theme=theme)
+
+
+class FakeResources:
+    """记录静态服务启动与停止的替身。"""
+
+    def __init__(self, index='http://127.0.0.1:1234/'):
+        self.started = 0
+        self.stopped = 0
+        self.index = index
+        self.opened = []
+
+    def start(self):
+        self.started += 1
+
+    def index_url(self):
+        return self.index
+
+    def stop(self):
+        self.stopped += 1
+
+    def open_external(self, url):
+        self.opened.append(url)
+        return url.startswith(('http://', 'https://'))
+
+
+class FakeDispatcher:
+    """供真实 Bridge 使用的只读调度器替身。"""
+
+    def __init__(self):
+        self.submitted = []
+        self.polled = []
+        self.state = {
+            'document': dict(DOCUMENT),
+            'acknowledged_seq': 0,
+            'transaction': None,
+        }
+
+    def dispatch(self, command):
+        self.submitted.append(command)
+        return {
+            'request_id': command['request_id'],
+            'status': 'ok',
+            'code': 'accepted',
+            'state': self.state,
+        }
+
+    def poll(self, after_version):
+        self.polled.append(after_version)
+        return {'state_version': 1, 'state': self.state}
+
+
+def _host(webview, **kwargs):
+    """按测试默认值构建宿主，避免触碰真实 WebView2 探测。"""
+    kwargs.setdefault('webview2_probe', lambda: True)
+    return Host(
+        FakeSession(), FakeResources(), webview_module=webview, **kwargs)
+
+
+def test_worker_mode_before_gui_import(monkeypatch):
+    fake = types.ModuleType('webview')
+    opened = []
+    fake.start = lambda **kwargs: opened.append(kwargs)
+    monkeypatch.setitem(sys.modules, 'webview', fake)
+    worker_calls = []
+
+    def worker_runner(argv):
+        worker_calls.append(list(argv))
+        return 7
+
+    code = entry.main(
+        ['--internal-worker', '--request-id', '7'],
+        environ={}, worker_runner=worker_runner)
+
+    assert code == 7
+    assert worker_calls == [['--internal-worker', '--request-id', '7']]
+    assert opened == []
+
+
+def test_worker_mode_environment_marker(monkeypatch):
+    fake = types.ModuleType('webview')
+    opened = []
+    fake.start = lambda **kwargs: opened.append(kwargs)
+    monkeypatch.setitem(sys.modules, 'webview', fake)
+    worker_calls = []
+
+    def worker_runner(argv):
+        worker_calls.append(list(argv))
+        return 5
+
+    code = entry.main(
+        [], environ={'2RPM_WEBGUI_WORKER': '1'},
+        worker_runner=worker_runner)
+
+    assert code == 5
+    assert worker_calls == [[]]
+    assert opened == []
+
+
+def test_worker_mode_not_ready_without_worker_module(monkeypatch, capsys):
+    monkeypatch.setitem(sys.modules, 'modules.webgui.worker', None)
+
+    code = entry.main(['--internal-worker'], environ={})
+
+    assert code != 0
+    assert '尚未就绪' in capsys.readouterr().err
+
+
+def test_invalid_arguments_do_not_echo_input(capsys):
+    code = entry.main(['--unknown', 'secret-token'], environ={})
+
+    captured = capsys.readouterr()
+    assert code != 0
+    assert 'secret-token' not in captured.err
+    assert 'secret-token' not in captured.out
+
+
+def test_missing_webview2_native_message():
+    fake = FakeWebview()
+    messages = []
+    opened = []
+    host = _host(
+        fake, webview2_probe=lambda: False,
+        message_box=lambda text, caption, style: messages.append(
+            (text, caption, style)) or 2,
+        open_url=opened.append)
+
+    host.run(FakeBridge())
+
+    assert len(messages) == 1
+    assert 'WebView2' in messages[0][0]
+    assert fake.create_calls == []
+    assert fake.start_calls == []
+    assert opened == []
+
+    messages.clear()
+    host = _host(
+        fake, webview2_probe=lambda: False,
+        message_box=lambda text, caption, style: messages.append(
+            (text, caption, style)) or 1,
+        open_url=opened.append)
+
+    host.run(FakeBridge())
+
+    assert messages
+    assert opened == [WEBVIEW2_DOWNLOAD_URL]
+
+
+def test_webview2_start_failure_shows_native_message():
+    fake = FakeWebview(failure=RuntimeError('WebView2 runtime not found'))
+    messages = []
+    host = _host(
+        fake,
+        message_box=lambda text, caption, style: messages.append(text) or 2)
+
+    host.run(FakeBridge())
+
+    assert len(messages) == 1
+    assert 'WebView2' in messages[0]
+    assert len(fake.start_calls) == 1
+
+
+def test_fixed_edgechromium():
+    fake = FakeWebview()
+    host = _host(fake)
+
+    host.run(FakeBridge())
+
+    assert len(fake.start_calls) == 1
+    assert fake.start_calls[0]['gui'] == 'edgechromium'
+
+
+def test_native_window_decorations():
+    fake = FakeWebview()
+    dispatcher = FakeDispatcher()
+    bridge = Bridge(dispatcher)
+    host = _host(fake)
+    host.run(bridge)
+
+    args, kwargs = fake.create_calls[0]
+    assert args[0] == '2RPM 配置'
+    assert kwargs['frameless'] is False
+    assert kwargs['resizable'] is True
+    assert kwargs['confirm_close'] is False
+    assert kwargs['js_api'] is bridge
+    assert kwargs['url'].startswith('http://127.0.0.1:')
+
+    public = {
+        name for name in dir(bridge)
+        if not name.startswith('_') and callable(getattr(bridge, name))
+    }
+    assert public == {'dispatch', 'poll'}
+    for name in ('minimize', 'maximize', 'close', 'destroy', 'resize',
+                 'reload', 'open_external', 'preview'):
+        assert not hasattr(bridge, name)
+
+
+def test_all_close_paths_share_transaction():
+    fake = FakeWebview()
+    session = FakeSession()
+    bridge = FakeBridge('confirmation_required')
+    host = Host(
+        session, FakeResources(), webview_module=fake,
+        webview2_probe=lambda: True)
+    host.run(bridge)
+
+    handler = fake.window.events.closing.handlers[0]
+    assert len(fake.window.events.closing.handlers) == 1
+    assert handler() is False
+    assert handler() is False
+    assert handler() is False
+
+    assert len(bridge.commands) == 1
+    command = bridge.commands[0]
+    assert command['type'] == 'action'
+    assert command['name'] == 'close'
+    assert command['document'] == DOCUMENT
+    assert command['acknowledged_seq'] == 0
+    assert fake.window.destroyed == 0
+
+    session.exit_requested = True
+    assert host._check_exit(fake.window) is True
+    assert fake.window.destroyed == 1
+
+
+def test_completed_close_allows_window_close():
+    fake = FakeWebview()
+    session = FakeSession()
+    bridge = FakeBridge('completed')
+    host = Host(
+        session, FakeResources(), webview_module=fake,
+        webview2_probe=lambda: True)
+    host.run(bridge)
+
+    handler = fake.window.events.closing.handlers[0]
+
+    assert handler() is True
+    assert len(bridge.commands) == 1
+    assert fake.window.destroyed == 0
+
+
+def test_top_level_navigation_stays_local():
+    fake = FakeWebview()
+    resources = FakeResources()
+    host = Host(
+        FakeSession(), resources, webview_module=fake,
+        webview2_probe=lambda: True)
+    host.run(FakeBridge())
+
+    assert host._is_internal_url('http://127.0.0.1:1234/index.html')
+    assert not host._is_internal_url('https://example.com/page')
+
+    class Args:
+        Uri = 'https://example.com/page'
+        Cancel = False
+
+    args = Args()
+    host._on_navigation_starting(None, args)
+    assert args.Cancel is True
+    assert resources.opened == ['https://example.com/page']
+
+    class LocalArgs:
+        Uri = 'http://127.0.0.1:1234/app.js'
+        Cancel = False
+
+    local = LocalArgs()
+    host._on_navigation_starting(None, local)
+    assert local.Cancel is False
+
+
+def test_window_size_fits_work_area():
+    fake = FakeWebview()
+    host = _host(fake, work_area=(1920, 1040))
+
+    host.run(FakeBridge())
+
+    width = fake.create_calls[0][1]['width']
+    height = fake.create_calls[0][1]['height']
+    assert width >= 900
+    assert height >= 680
+    assert width <= 1920
+    assert height <= 1040
+
+    host = _host(fake, work_area=(800, 600))
+    host.run(FakeBridge())
+    width = fake.create_calls[1][1]['width']
+    height = fake.create_calls[1][1]['height']
+    assert width <= 800
+    assert height <= 600

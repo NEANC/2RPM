@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+# -_- coding: utf-8 -_-
+"""GUI 启动入口：先分流内部 worker 模式，再解析配置并启动原生宿主。"""
+
+import importlib
+import os
+import sys
+from pathlib import Path
+
+from modules.config_document import ConfigReadError
+from modules.config_document import new_document
+from modules.config_document import normalize_config_path
+from modules.config_document import read_document
+from modules.utils import get_program_directory
+from modules.webgui.bridge import Bridge
+from modules.webgui.dispatcher import Dispatcher
+from modules.webgui.resources import Resources
+from modules.webgui.session import Session
+
+WORKER_MODE_ARG = '--internal-worker'
+WORKER_MODE_ENV = '2RPM_WEBGUI_WORKER'
+
+CONFIG_FLAGS = frozenset({'-c', '--config'})
+CONFIG_PREFIX = '--config='
+
+_EXIT_USAGE = 2
+_EXIT_FAILED = 1
+_EXIT_WORKER_PENDING = 3
+
+
+class _ArgumentError(ValueError):
+    """表示命令行参数不合法；消息不含用户输入。"""
+
+
+def _worker_mode(argv, environ):
+    """判断是否应进入内部 worker 分流。
+
+    Args:
+        argv: 不含程序名的参数列表。
+        environ: 环境变量映射。
+
+    Returns:
+        bool: 含内部模式参数或环境标记时为 True。
+    """
+    if WORKER_MODE_ARG in argv:
+        return True
+    value = environ.get(WORKER_MODE_ENV, '')
+    return value != '' and value not in ('0', 'false', 'False')
+
+
+def _parse_arguments(argv):
+    """只接受 GUI 的 -c/--config，不自动创建配置文件。
+
+    Args:
+        argv: 不含程序名的参数列表。
+
+    Returns:
+        str | None: 用户指定的配置路径。
+
+    Raises:
+        _ArgumentError: 出现未知参数、重复配置或缺少取值。
+    """
+    config = None
+    index = 0
+    while index < len(argv):
+        token = argv[index]
+        if token in CONFIG_FLAGS:
+            if index + 1 >= len(argv) or not argv[index + 1]:
+                raise _ArgumentError('参数无效：-c/--config 需要一个配置路径')
+            if config is not None:
+                raise _ArgumentError('参数无效：配置文件只能指定一次')
+            config = argv[index + 1]
+            index += 2
+            continue
+        if token.startswith(CONFIG_PREFIX):
+            value = token[len(CONFIG_PREFIX):]
+            if not value:
+                raise _ArgumentError('参数无效：-c/--config 需要一个配置路径')
+            if config is not None:
+                raise _ArgumentError('参数无效：配置文件只能指定一次')
+            config = value
+            index += 1
+            continue
+        raise _ArgumentError('参数无效：仅支持 -c/--config')
+    return config
+
+
+def _worker_entry(argv, worker_runner):
+    """把内部模式参数交给 worker 入口，绝不导入 WebView。
+
+    Args:
+        argv: 不含程序名的参数列表。
+        worker_runner: 测试注入的 worker 入口。
+
+    Returns:
+        int: worker 返回码；实现缺失时返回非零。
+    """
+    if worker_runner is not None:
+        return worker_runner(list(argv))
+    try:
+        worker = importlib.import_module('modules.webgui.worker')
+    except ModuleNotFoundError:
+        sys.stderr.write('内部 worker 模式尚未就绪\n')
+        return _EXIT_WORKER_PENDING
+    main = getattr(worker, 'main', None)
+    if main is None:
+        sys.stderr.write('内部 worker 模式尚未就绪\n')
+        return _EXIT_WORKER_PENDING
+    return int(main(list(argv)))
+
+
+def _open_document(config_path):
+    """按用户参数读取配置；不自动创建缺失文件。
+
+    Args:
+        config_path: 用户指定的配置路径；None 表示新建空草稿。
+
+    Returns:
+        ConfigDocument: 读取或新建的文档。
+
+    Raises:
+        ConfigReadError: 指定文件不存在或无法读取。
+    """
+    if config_path is None:
+        return new_document()
+    program_dir = Path(get_program_directory())
+    path = normalize_config_path(Path(config_path), program_dir=program_dir)
+    if not path.is_file():
+        raise ConfigReadError('配置文件不存在')
+    return read_document(path)
+
+
+def _run_gui(config_path):
+    """组装会话、调度器、桥接与宿主，并在退出后回收调度器。
+
+    Args:
+        config_path: 用户指定的配置路径。
+
+    Returns:
+        int: 进程返回码。
+    """
+    from modules.webgui.host import Host
+
+    try:
+        document = _open_document(config_path)
+    except ConfigReadError:
+        sys.stderr.write('无法读取配置文件，请检查路径与内容\n')
+        return _EXIT_FAILED
+    session = Session(document, program_dir=get_program_directory())
+    dispatcher = Dispatcher(session)
+    resources = Resources()
+    bridge = Bridge(dispatcher, resources)
+    try:
+        Host(session, resources).run(bridge)
+    finally:
+        dispatcher.close()
+    return 0
+
+
+def main(argv=None, *, environ=None, worker_runner=None):
+    """GUI 主入口：先分流 worker，再启动窗口。
+
+    Args:
+        argv: 不含程序名的参数列表；None 时读取 sys.argv。
+        environ: 环境变量映射；None 时读取 os.environ。
+        worker_runner: 测试注入的 worker 入口。
+
+    Returns:
+        int: 进程返回码。
+    """
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    environment = os.environ if environ is None else environ
+    if _worker_mode(arguments, environment):
+        return _worker_entry(arguments, worker_runner)
+    try:
+        config_path = _parse_arguments(arguments)
+    except _ArgumentError as error:
+        sys.stderr.write(f'{error}\n')
+        return _EXIT_USAGE
+    return _run_gui(config_path)
