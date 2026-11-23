@@ -33,6 +33,10 @@ def _filter_binaries(toc, patterns):
 # 获取当前 spec 文件所在目录
 current_dir = os.path.dirname(os.path.abspath(SPEC))
 
+# 身份版本资源由 tools/build_webgui.py 生成；缺失时保持原有打包行为
+version_file = os.path.join(current_dir, 'build', 'webgui', 'identity_version.txt')
+version_info = version_file if os.path.isfile(version_file) else None
+
 block_cipher = None
 
 a = Analysis(
@@ -212,4 +216,5 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    version=version_info,
 )

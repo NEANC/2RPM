@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 # -_- coding: utf-8 -_-
-"""构建身份、版本资源、staging 清单与构建记录的单元测试。"""
+"""单文件构建结构、身份版本资源、staging 清单与手动 workflow 测试。"""
 
+import ast
 import hashlib
 import json
 import platform
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -14,6 +17,13 @@ from modules.webgui.build_identity import identity_from_json
 from modules.webgui.build_identity import identity_to_json
 from tools import build_webgui
 from tools import stage_webgui
+
+ROOT = Path(__file__).resolve().parents[2]
+GUI_SPEC = ROOT / '2RPM-GUI.spec'
+CLI_SPEC = ROOT / '2RPM.spec'
+WORKFLOW = ROOT / '.github' / 'workflows' / 'build-webgui.yml'
+FRONTEND_DIST = ROOT / 'frontend' / 'dist'
+IDENTITY_VERSION_FILE = ROOT / 'build' / 'webgui' / 'identity_version.txt'
 
 _COMMIT = 'a' * 40
 _VERSION = 'v4.0.0-build.abc'
@@ -281,4 +291,208 @@ def test_dirty_stage_refuses_existing_release(tmp_path):
     with pytest.raises(stage_webgui.StageError):
         stage_webgui.stage(
             tmp_path, version, resource_reader=lambda _path: identity)
+
+
+def _parse(path):
+    """把文件解析为 Python AST。
+
+    Args:
+        path: 待解析的 Python 源文件。
+
+    Returns:
+        ast.Module: 顶层模块节点。
+    """
+    return ast.parse(path.read_text(encoding='utf-8'), filename=str(path))
+
+
+def _execute_spec(path):
+    """在受限命名空间中执行 spec 并记录构建调用参数。
+
+    Args:
+        path: spec 文件路径。
+
+    Returns:
+        dict: 构建函数名到 ``[(args, kwargs), ...]`` 的映射。
+    """
+    recorded = {}
+
+    def recorder(name):
+        def stub(*args, **kwargs):
+            recorded.setdefault(name, []).append((args, kwargs))
+            return SimpleNamespace(
+                pure=[], zipped_data=[], scripts=[], binaries=[], datas=[],
+                zipfiles=[])
+        return stub
+
+    namespace = {
+        'Analysis': recorder('Analysis'),
+        'PYZ': recorder('PYZ'),
+        'EXE': recorder('EXE'),
+        'Path': Path,
+        'SPECPATH': str(ROOT),
+        'SPEC': str(path),
+    }
+    exec(compile(_parse(path), str(path), 'exec'), namespace)
+    return recorded
+
+
+def _strings(tree):
+    """返回 AST 中全部字符串常量的小写形式。
+
+    Args:
+        tree: 已解析的模块。
+
+    Returns:
+        list[str]: 小写字符串常量列表。
+    """
+    return [
+        node.value.lower() for node in ast.walk(tree)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    ]
+
+
+def _called_names(tree):
+    """返回模块中出现的构建调用名集合。
+
+    Args:
+        tree: 已解析的模块。
+
+    Returns:
+        set[str]: 被调用函数的名称集合。
+    """
+    return {
+        node.func.id for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    }
+
+
+def _module_level_imports(tree):
+    """收集模块顶层导入的完整名称。
+
+    Args:
+        tree: 已解析的模块。
+
+    Returns:
+        set[str]: 顶层导入的模块与成员名称。
+    """
+    names = set()
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            names.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ''
+            names.add(module)
+            names.update(f'{module}.{alias.name}' for alias in node.names)
+    return names
+
+
+def test_gui_windowed_onefile_and_dist_only():
+    tree = _parse(GUI_SPEC)
+    calls = _execute_spec(GUI_SPEC)
+
+    args, analysis = calls['Analysis'][0]
+    assert args == (['2RPM_gui.py'],)
+    assert analysis['datas'] == [(str(FRONTEND_DIST), 'frontend/dist')]
+    assert analysis['binaries'] == []
+
+    exe_kwargs = calls['EXE'][0][1]
+    assert exe_kwargs['console'] is False
+    assert 'COLLECT' not in _called_names(tree)
+    version = exe_kwargs['version']
+    assert version is None or Path(str(version)).resolve() == IDENTITY_VERSION_FILE
+
+    excludes = set(analysis['excludes'])
+    assert {
+        'tkinter', 'PyQt5', 'PyQt6', 'PySide2', 'PySide6',
+        'webview.platforms.mshtml',
+    } <= excludes
+
+    for text in _strings(tree):
+        for token in ('node_modules', 'vite', 'localhost',
+                      'http://', 'https://'):
+            assert token not in text, (token, text)
+
+
+def test_worker_dispatch_precedes_webview():
+    entry = ROOT / 'modules' / 'webgui' / 'entry.py'
+    tree = _parse(entry)
+
+    top_level = _module_level_imports(tree)
+    assert not any(
+        name == 'webview' or name.startswith('webview.')
+        for name in top_level)
+    assert 'modules.webgui.host' not in top_level
+
+    functions = {
+        node.name: node for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+    }
+    ordered = {
+        call.func.id: call.lineno
+        for call in ast.walk(functions['_main'])
+        if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+    }
+    assert ordered['_worker_entry'] < ordered['_run_gui']
+
+    run_gui_imports = {
+        node.module for node in ast.walk(functions['_run_gui'])
+        if isinstance(node, ast.ImportFrom)
+    }
+    assert 'modules.webgui.host' in run_gui_imports
+
+    launcher = _parse(ROOT / '2RPM_gui.py')
+    assert not any(
+        name == 'webview' or name.startswith('webview.')
+        for name in _module_level_imports(launcher))
+
+
+def test_manual_workflow_read_only_artifact():
+    text = WORKFLOW.read_text(encoding='utf-8')
+
+    assert 'workflow_dispatch' in text
+    assert 'required: true' in text
+    assert 'contents: read' in text
+    assert 'upload-artifact' in text
+    assert 'if-no-files-found: error' in text
+    assert 'pytest tests' in text
+
+    for token in ('push:', 'pull_request:', 'contents: write',
+                  'action-gh-release', 'download-artifact',
+                  'workflow_run', 'gh release'):
+        assert token not in text, token
+
+    markers = (
+        'run typecheck',
+        'frontend test',
+        'run build',
+        '2RPM.spec',
+        '2RPM-GUI.spec',
+        'tools/stage_webgui.py',
+    )
+    positions = [text.index(marker) for marker in markers]
+    assert positions == sorted(positions)
+    assert text.index('tools/build_webgui.py') < positions[3]
+
+
+def test_cli_console_and_no_gui_dependency():
+    tree = _parse(CLI_SPEC)
+    calls = _execute_spec(CLI_SPEC)
+
+    args, analysis = calls['Analysis'][0]
+    assert args == (['2RPM.py'],)
+    assert {
+        'psutil', 'ruamel.yaml', 'onepush', 'colorama',
+        'pywin32', 'win32evtlog',
+    } <= set(analysis['hiddenimports'])
+
+    exe_kwargs = calls['EXE'][0][1]
+    assert exe_kwargs['console'] is True
+    assert 'COLLECT' not in _called_names(tree)
+    version = exe_kwargs['version']
+    assert version is None or Path(str(version)).resolve() == IDENTITY_VERSION_FILE
+
+    for text in _strings(tree):
+        for token in ('webview', '2rpm_gui', 'frontend'):
+            assert token not in text, (token, text)
+
 

@@ -1,0 +1,73 @@
+name: Build WebGUI
+
+# 仅手动触发：正式 tag 由 version 输入注入，不从基础 VERSION 推断
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '完整版本，例如 v4.0.0-rc.1'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build 2RPM WebGUI
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          architecture: 'x64'
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: 'frontend/package-lock.json'
+
+      - name: Install frontend dependencies
+        run: npm --prefix frontend ci
+
+      - name: Frontend typecheck
+        run: npm --prefix frontend run typecheck
+
+      - name: Frontend tests
+        run: npm --prefix frontend test
+
+      - name: Frontend build
+        run: npm --prefix frontend run build
+
+      - name: Create build environment
+        run: |
+          py -3.12 -m venv .venv-build
+          .\.venv-build\Scripts\python.exe -m pip install -r requirements-webgui-build.lock.txt
+
+      - name: Python tests
+        run: .\.venv-build\Scripts\python.exe -m pytest tests -q --ignore=tests/webgui_desktop
+
+      - name: Write build identity
+        run: .\.venv-build\Scripts\python.exe tools/build_webgui.py --version "${{ inputs.version }}" --commit "${{ github.sha }}"
+
+      - name: Build CLI executable
+        run: .\.venv-build\Scripts\python.exe -m PyInstaller --clean --noconfirm 2RPM.spec
+
+      - name: Build GUI executable
+        run: .\.venv-build\Scripts\python.exe -m PyInstaller --clean --noconfirm 2RPM-GUI.spec
+
+      - name: Stage paired executables
+        run: .\.venv-build\Scripts\python.exe tools/stage_webgui.py --version "${{ inputs.version }}"
+
+      - name: Upload staging artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: 2rpm-pyinstaller-staging
+          path: staging/PyInstaller/**
+          if-no-files-found: error

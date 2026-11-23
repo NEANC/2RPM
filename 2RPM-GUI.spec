@@ -5,6 +5,10 @@ from pathlib import Path
 
 ROOT = Path(SPECPATH).resolve()
 
+# 身份版本资源由 tools/build_webgui.py 生成；缺失时保持原有打包行为
+version_file = ROOT / 'build' / 'webgui' / 'identity_version.txt'
+version_info = str(version_file) if version_file.is_file() else None
+
 analysis = Analysis(
     ['2RPM_gui.py'],
     pathex=[str(ROOT)],
@@ -22,7 +26,18 @@ analysis = Analysis(
     ],
     hookspath=[],
     runtime_hooks=[],
-    excludes=[],
+    excludes=[
+        'tkinter',
+        'PyQt5',
+        'PyQt6',
+        'PySide2',
+        'PySide6',
+        'webview.platforms.cef',
+        'webview.platforms.gtk',
+        'webview.platforms.mshtml',
+        'webview.platforms.qt',
+        'webview.platforms.tk',
+    ],
     noarchive=False,
 )
 
@@ -41,4 +56,5 @@ exe = EXE(
     upx=False,
     console=False,
     disable_windowed_traceback=False,
+    version=version_info,
 )
