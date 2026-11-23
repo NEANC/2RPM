@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+# -_- coding: utf-8 -_-
+"""受限资源测试：dist 根隔离、loopback、预览登记与外链协议。"""
+
+import base64
+import http.client
+from pathlib import Path
+
+import pytest
+
+from modules.webgui.resources import Resources
+
+PNG_BYTES = b'\x89PNG\r\n\x1a\n' + b'2rpm-preview'
+
+
+def _build(tmp_path, opener=None):
+    dist = tmp_path / 'dist'
+    dist.mkdir()
+    (dist / 'index.html').write_text('<html>2RPM</html>', encoding='utf-8')
+    (dist / 'app.js').write_text('console.log(1)', encoding='utf-8')
+    (tmp_path / 'secret.txt').write_text('top-secret', encoding='utf-8')
+    shots = tmp_path / 'shots'
+    shots.mkdir()
+    return Resources(dist, preview_root=shots, opener=opener)
+
+
+@pytest.fixture
+def resources(tmp_path):
+    resource = _build(tmp_path)
+    try:
+        yield resource
+    finally:
+        resource.stop()
+
+
+def _get(resource, path):
+    address, port = resource.server_address
+    connection = http.client.HTTPConnection(address, port, timeout=5)
+    try:
+        connection.request('GET', path)
+        response = connection.getresponse()
+        return response.status, response.read()
+    finally:
+        connection.close()
+
+
+def test_static_entry_serves_dist_root(resources):
+    resources.start()
+
+    assert resources.server_address[0] == '127.0.0.1'
+    status, body = _get(resources, '/')
+    assert status == 200
+    assert b'2RPM' in body
+    status, body = _get(resources, '/app.js')
+    assert status == 200
+    assert b'console.log' in body
+
+
+def test_static_entry_does_not_serve_parent_directory(resources):
+    resources.start()
+
+    for path in ('/secret.txt', '/../secret.txt', '/%2e%2e/secret.txt',
+                 '/..%2fsecret.txt'):
+        status, body = _get(resources, path)
+        assert status == 404
+        assert b'top-secret' not in body
+
+
+def test_static_entry_missing_asset(resources):
+    resources.start()
+
+    assert _get(resources, '/missing.js')[0] == 404
+
+
+def test_start_is_idempotent(resources):
+    first = resources.start()
+    second = resources.start()
+
+    assert first == second
+    assert resources.server_address[0] == '127.0.0.1'
+
+
+def test_preview_returns_registered_data_url(tmp_path):
+    resource = _build(tmp_path)
+    image = tmp_path / 'shots' / 'shot.png'
+    image.write_bytes(PNG_BYTES)
+    try:
+        preview_id = resource.register_preview(image)
+        assert preview_id
+        url = resource.preview(preview_id)
+        assert url.startswith('data:image/png;base64,')
+        assert base64.b64decode(url.split(',', 1)[1]) == PNG_BYTES
+    finally:
+        resource.stop()
+
+
+def test_preview_rejects_unknown_and_out_of_root(tmp_path):
+    resource = _build(tmp_path)
+    inside = tmp_path / 'shots' / 'shot.png'
+    inside.write_bytes(PNG_BYTES)
+    outside = tmp_path / 'outside.png'
+    outside.write_bytes(PNG_BYTES)
+    try:
+        assert resource.register_preview(outside) is None
+        assert resource.preview('../outside.png') is None
+        assert resource.preview('..\\outside.png') is None
+        assert resource.preview('0' * 16) is None
+        assert resource.preview(123) is None
+        assert resource.preview(None) is None
+    finally:
+        resource.stop()
+
+
+def test_preview_rejects_non_image(tmp_path):
+    resource = _build(tmp_path)
+    text = tmp_path / 'shots' / 'note.txt'
+    text.write_text('not an image', encoding='utf-8')
+    try:
+        assert resource.register_preview(text) is None
+    finally:
+        resource.stop()
+
+
+def test_document_switch_clears_previews(tmp_path):
+    resource = _build(tmp_path)
+    image = tmp_path / 'shots' / 'shot.png'
+    image.write_bytes(PNG_BYTES)
+    try:
+        resource.observe_document({'document_id': 'a', 'generation': 1})
+        preview_id = resource.register_preview(image)
+        assert resource.preview(preview_id) is not None
+        resource.observe_document({'document_id': 'a', 'generation': 1})
+        assert resource.preview(preview_id) is not None
+        resource.observe_document({'document_id': 'b', 'generation': 1})
+        assert resource.preview(preview_id) is None
+    finally:
+        resource.stop()
+
+
+def test_external_url_scheme_limited(tmp_path):
+    opened = []
+    resource = _build(tmp_path, opener=opened.append)
+    try:
+        assert resource.open_external('javascript:alert(1)') is False
+        assert resource.open_external('file:///C:/Windows/win.ini') is False
+        assert resource.open_external('data:text/html,hello') is False
+        assert resource.open_external('https://example.com/page') is True
+        assert resource.open_external('http://127.0.0.1:8080/x') is True
+        assert resource.open_external(
+            'https://example.com/\r\nheader') is False
+        assert resource.open_external(None) is False
+        assert opened == ['https://example.com/page',
+                          'http://127.0.0.1:8080/x']
+    finally:
+        resource.stop()
