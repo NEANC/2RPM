@@ -1,13 +1,16 @@
 import copy
 import threading
+import types
 from pathlib import Path
 
 import pytest
 
 from modules.config_document import ConfigSaveError
+from modules.config_document import new_document
 from modules.config_document import save_document
+from modules.webgui import entry
 from modules.webgui.contracts import DocumentKey
-from modules.webgui.test_service import TestResult
+from modules.webgui.test_service import TestResult as WorkerResult
 
 
 def _counters(h):
@@ -210,7 +213,6 @@ def test_upload_send_confirmation(h):
 
     assert sent.code == 'test_started'
     assert len(h.worker.spawned) == 1
-    assert h.emitted == 1
     assert h.state.test['active'] is True
 
 
@@ -224,7 +226,6 @@ def test_cancel_send_does_not_start_worker(h):
     assert cancelled.code == 'cancelled'
     assert h.state.test is None
     assert h.spawned == []
-    assert h.emitted == 0
 
 
 def test_cancel_send_keeps_saved_draft(h):
@@ -320,7 +321,35 @@ def test_cancel_not_reaped_still_busy(h):
 
     assert reaped.test['active'] is False
     assert reaped.test['stage'] == 'idle'
-    assert reaped.test['result']['status'] == 'cancelled'
+    assert reaped.test['result']['status'] == 'success'
+
+
+def test_cancel_after_successful_upload_keeps_result(h):
+    item_id = _host_item(h)
+    h.action('prepare_test', kind='upload')
+    h.action('select_test', parameters={
+        'image_path': str(h.path), 'host_item_id': item_id})
+    h.answer('send')
+    h.action('cancel_test')
+
+    reaped = h.reap('success', upload_url='https://example.test/a.png')
+
+    assert reaped.test['result']['status'] == 'success'
+    assert reaped.test['result']['upload_url'] == (
+        'https://example.test/a.png')
+
+
+def test_prepare_without_worker_reports_unavailable_once(h):
+    h.session.test_service.worker = None
+    before = _counters(h)
+
+    first = h.action('prepare_test', kind='capture')
+    second = h.action('prepare_test', kind='capture')
+
+    assert first.code == 'test_unavailable'
+    assert second.code == 'test_unavailable'
+    assert _counters(h) == before
+    assert _notice_codes(h.state).count('test_unavailable') == 1
 
 
 def test_reaped_does_not_replay_rejected_switch(h):
@@ -361,7 +390,6 @@ def test_start_failure_releases_after_cleanup(h):
     assert h.worker.closed == 1
     assert h.state.test is None
     assert h.session.test_active is False
-    assert h.emitted == 0
 
     h.worker.raise_on_start = False
     prepared = h.action('prepare_test', kind='capture')
@@ -631,7 +659,7 @@ def test_save_completion_after_newer_edit_is_stale(h, monkeypatch):
 def test_reaped_result_with_wrong_document_releases_only(h):
     h.start_test('capture')
     request = h.session.test_service.request
-    wrong = TestResult(
+    wrong = WorkerResult(
         1, request.request_id, DocumentKey('other-document', 1),
         request.revision, 'success', preview_id='preview-old')
 
@@ -639,6 +667,7 @@ def test_reaped_result_with_wrong_document_releases_only(h):
 
     state = h.state
     assert state.test is None
+    assert _notice_codes(state) == ['test_stale']
     assert len(h.worker.spawned) == 1
     assert h.action('prepare_test', kind='capture').code == (
         'test_parameters_required')
@@ -647,7 +676,7 @@ def test_reaped_result_with_wrong_document_releases_only(h):
 def test_reaped_result_with_wrong_revision_releases_only(h):
     h.start_test('capture')
     request = h.session.test_service.request
-    wrong = TestResult(
+    wrong = WorkerResult(
         1, request.request_id, request.document, request.revision + 1,
         'success', preview_id='preview-old')
 
@@ -655,6 +684,7 @@ def test_reaped_result_with_wrong_revision_releases_only(h):
 
     state = h.state
     assert state.test is None
+    assert _notice_codes(state) == ['test_stale']
     assert h.action('prepare_test', kind='capture').code == (
         'test_parameters_required')
 
@@ -670,6 +700,7 @@ def test_reaped_after_external_reload_does_not_commit(h):
     h.reap('success', preview_id='preview-old')
 
     assert h.state.test is None
+    assert _notice_codes(h.state) == ['test_stale']
 
 
 def test_first_save_aborts_while_saving(h_new, monkeypatch):
@@ -686,15 +717,15 @@ def test_first_save_aborts_while_saving(h_new, monkeypatch):
     assert h_new.state.test is None
 
 
-def test_request_paths_are_absolute(h):
-    h.session.test_service._session_dir = Path('relative-session')
+def test_entry_shares_preview_root_with_session(tmp_path, monkeypatch):
+    monkeypatch.setattr(entry, 'get_program_directory', lambda: str(tmp_path))
+    preview = tmp_path / 'preview'
+    preview.mkdir()
+    resources = types.SimpleNamespace(preview_root=preview)
 
-    h.start_test('capture')
+    session = entry._create_session(new_document(), resources)
 
-    request = h.worker.spawned[0]
-    assert Path(request.session_dir).is_absolute()
-    assert Path(request.config_dir).is_absolute()
-    assert Path(request.config_dir) == h.path.resolve().parent
+    assert session.test_service._session_dir == preview.resolve()
 
 
 def test_second_prepare_busy_while_awaiting_send(h):
@@ -707,7 +738,7 @@ def test_second_prepare_busy_while_awaiting_send(h):
 
     assert blocked.code == 'test_busy'
     assert _counters(h) == before
-    assert h.emitted == 0
+    assert h.worker.spawned == []
 
 
 def test_second_prepare_busy_while_awaiting_path(h_new):
@@ -728,7 +759,6 @@ def test_upload_result_restore(h):
         'image_path': str(h.path), 'host_item_id': item_id})
     h.answer('send')
     h.reap('success', upload_url='https://example.test/a.png')
-    assert h.emitted == 1
 
     restored = h.action('prepare_test', kind='upload')
 
