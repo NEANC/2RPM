@@ -1,0 +1,322 @@
+import { computed, ref, type ComputedRef, type Ref } from 'vue'
+
+import type {
+  ActionName,
+  ActionPayload,
+  BridgeCommand,
+  ConfirmPayload,
+  DocumentKey,
+  EditPayload,
+  FieldRef,
+  InputValue,
+  PollResult,
+  Reply,
+  StateView,
+  TransactionView,
+} from './contracts'
+
+export const COMPOSING_MESSAGE = '请先完成输入'
+export const BRIDGE_MISSING_MESSAGE = '无法连接本地桥接，界面功能不可用。请重新启动 2RPM 配置。'
+
+interface BridgeApi {
+  dispatch(command: BridgeCommand): Promise<unknown>
+  poll(afterVersion: number): Promise<unknown>
+}
+
+export interface BridgeTarget {
+  addEventListener?(type: string, listener: () => void): void
+  removeEventListener?(type: string, listener: () => void): void
+  pywebview?: { api?: BridgeApi }
+}
+
+declare global {
+  interface Window {
+    pywebview?: { api?: BridgeApi }
+  }
+}
+
+export class BridgeError extends Error {
+  readonly code: string
+
+  constructor(code: string, message = code) {
+    super(message)
+    this.name = 'BridgeError'
+    this.code = code
+  }
+}
+
+export interface BridgeClient {
+  readonly state: Ref<StateView | null>
+  readonly composing: Ref<boolean>
+  readonly hasPendingInput: ComputedRef<boolean>
+  sendEdit(field: FieldRef, raw: InputValue): Promise<Reply>
+  runAction(name: ActionName, payload?: Record<string, unknown>): Promise<Reply>
+  confirm(transaction: TransactionView, choice: string): Promise<Reply>
+  pollOnce(): Promise<StateView | null>
+  startPolling(intervalMs?: number): void
+  stopPolling(): void
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value)
+}
+
+function isDocumentKey(value: unknown): value is DocumentKey {
+  return isRecord(value)
+    && typeof value.document_id === 'string'
+    && isInteger(value.generation)
+}
+
+function isStateView(value: unknown): value is StateView {
+  if (!isRecord(value)) {
+    return false
+  }
+  return isDocumentKey(value.document)
+    && isInteger(value.revision)
+    && isInteger(value.acknowledged_seq)
+    && isInteger(value.state_version)
+    && isRecord(value.raw)
+    && isRecord(value.rows)
+    && isRecord(value.items)
+    && Array.isArray(value.sensitive)
+    && typeof value.dirty === 'boolean'
+    && typeof value.save_status === 'string'
+    && (value.conflict === null || isRecord(value.conflict))
+    && Array.isArray(value.diagnostics)
+    && (value.transaction === null || isRecord(value.transaction))
+    && (value.test === null || isRecord(value.test))
+}
+
+function parseReply(value: unknown): Reply {
+  if (!isRecord(value)
+      || typeof value.request_id !== 'string'
+      || typeof value.status !== 'string'
+      || typeof value.code !== 'string'
+      || !isStateView(value.state)) {
+    throw new BridgeError('invalid_response', '桥接返回了无法识别的响应')
+  }
+  return value as unknown as Reply
+}
+
+function parsePoll(value: unknown): PollResult | null {
+  if (!isRecord(value) || !isInteger(value.state_version)) {
+    return null
+  }
+  if (value.state !== null && !isStateView(value.state)) {
+    return null
+  }
+  return value as unknown as PollResult
+}
+
+function newRequestId(scope: string): string {
+  return `${scope}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+}
+
+export function createClient(api: BridgeApi): BridgeClient {
+  const state = ref<StateView | null>(null)
+  const composing = ref(false)
+  const pendingEdits = ref(0)
+  const hasPendingInput = computed(
+    () => pendingEdits.value > 0 || composing.value)
+
+  let editSeq = 0
+  let queue: Promise<unknown> = Promise.resolve()
+  let timer: ReturnType<typeof setInterval> | null = null
+
+  function enqueue<T>(job: () => Promise<T>): Promise<T> {
+    const run = queue.then(job, job)
+    queue = run.then(() => undefined, () => undefined)
+    return run
+  }
+
+  function applyState(next: StateView): void {
+    const current = state.value
+    if (current !== null
+        && (current.document.document_id !== next.document.document_id
+            || current.document.generation !== next.document.generation)) {
+      // 新身份重置后端编辑序号，前端也从 1 重新连续发送。
+      editSeq = 0
+    }
+    if (current !== null && next.state_version <= current.state_version) {
+      return
+    }
+    state.value = next
+  }
+
+  function currentDocument(): DocumentKey {
+    if (state.value === null) {
+      throw new BridgeError('not_ready', '桥接尚未返回初始状态')
+    }
+    return state.value.document
+  }
+
+  function sendEdit(field: FieldRef, raw: InputValue): Promise<Reply> {
+    if (composing.value) {
+      return Promise.reject(new BridgeError('composing', COMPOSING_MESSAGE))
+    }
+    if (state.value === null) {
+      return Promise.reject(
+        new BridgeError('not_ready', '桥接尚未返回初始状态'))
+    }
+    const editSeqForSend = ++editSeq
+    pendingEdits.value += 1
+    const job = enqueue(async () => {
+      const command: EditPayload = {
+        type: 'edit',
+        request_id: newRequestId('edit'),
+        document: currentDocument(),
+        edit_seq: editSeqForSend,
+        field,
+        raw,
+      }
+      const reply = parseReply(await api.dispatch(command))
+      applyState(reply.state)
+      return reply
+    })
+    return job.finally(() => {
+      pendingEdits.value = Math.max(0, pendingEdits.value - 1)
+    })
+  }
+
+  function runAction(
+    name: ActionName,
+    payload: Record<string, unknown> = {},
+  ): Promise<Reply> {
+    if (composing.value) {
+      return Promise.reject(new BridgeError('composing', COMPOSING_MESSAGE))
+    }
+    return enqueue(async () => {
+      if (composing.value) {
+        throw new BridgeError('composing', COMPOSING_MESSAGE)
+      }
+      const current = state.value
+      if (current === null) {
+        throw new BridgeError('not_ready', '桥接尚未返回初始状态')
+      }
+      const command: ActionPayload = {
+        type: 'action',
+        request_id: newRequestId('action'),
+        document: current.document,
+        acknowledged_seq: current.acknowledged_seq,
+        name,
+        payload,
+      }
+      const reply = parseReply(await api.dispatch(command))
+      applyState(reply.state)
+      return reply
+    })
+  }
+
+  function confirm(
+    transaction: TransactionView,
+    choice: string,
+  ): Promise<Reply> {
+    return enqueue(async () => {
+      const command: ConfirmPayload = {
+        type: 'confirm',
+        request_id: newRequestId('confirm'),
+        transaction_id: transaction.id,
+        document: transaction.document,
+        revision: transaction.revision,
+        choice,
+      }
+      const reply = parseReply(await api.dispatch(command))
+      applyState(reply.state)
+      return reply
+    })
+  }
+
+  async function pollOnce(): Promise<StateView | null> {
+    try {
+      const afterVersion = state.value?.state_version ?? 0
+      const result = parsePoll(await api.poll(afterVersion))
+      if (result === null) {
+        return null
+      }
+      if (result.state !== null) {
+        applyState(result.state)
+      }
+      return result.state
+    } catch {
+      return null
+    }
+  }
+
+  function startPolling(intervalMs = 200): void {
+    if (timer !== null) {
+      return
+    }
+    timer = setInterval(() => {
+      void pollOnce()
+    }, intervalMs)
+  }
+
+  function stopPolling(): void {
+    if (timer === null) {
+      return
+    }
+    clearInterval(timer)
+    timer = null
+  }
+
+  return {
+    state,
+    composing,
+    hasPendingInput,
+    sendEdit,
+    runAction,
+    confirm,
+    pollOnce,
+    startPolling,
+    stopPolling,
+  }
+}
+
+export function bridgeApi(target: BridgeTarget): BridgeApi | null {
+  const candidate = target.pywebview?.api
+  if (candidate === undefined) {
+    return null
+  }
+  if (typeof candidate.dispatch !== 'function'
+      || typeof candidate.poll !== 'function') {
+    return null
+  }
+  return candidate
+}
+
+export function waitForBridge(
+  target: BridgeTarget | undefined = globalThis.window as unknown as BridgeTarget,
+  timeoutMs = 1000,
+): Promise<BridgeApi | null> {
+  if (target === undefined) {
+    return Promise.resolve(null)
+  }
+  const existing = bridgeApi(target)
+  if (existing !== null) {
+    return Promise.resolve(existing)
+  }
+  const addListener = target.addEventListener?.bind(target)
+  const removeListener = target.removeEventListener?.bind(target)
+  if (addListener === undefined) {
+    return Promise.resolve(null)
+  }
+  return new Promise((resolve) => {
+    let settled = false
+    const finish = (api: BridgeApi | null) => {
+      if (settled) {
+        return
+      }
+      settled = true
+      clearTimeout(timer)
+      removeListener?.('pywebviewready', onReady)
+      resolve(api)
+    }
+    const onReady = () => finish(bridgeApi(target))
+    const timer = setTimeout(() => finish(bridgeApi(target)), timeoutMs)
+    addListener('pywebviewready', onReady)
+  })
+}

@@ -1,0 +1,154 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+
+import { BridgeError, createClient, waitForBridge } from '../src/bridge/client'
+import type { BridgeCommand, FieldRef, Reply, StateView } from '../src/bridge/contracts'
+
+const FIELD: FieldRef = { path: ['log', 'max_log_files'], item_id: null }
+
+function state(overrides: Partial<StateView> = {}): StateView {
+  return {
+    document: { document_id: 'doc-1', generation: 1 },
+    revision: 0,
+    acknowledged_seq: 0,
+    state_version: 1,
+    raw: {},
+    rows: {},
+    items: {},
+    sensitive: [],
+    dirty: false,
+    save_status: 'saved',
+    conflict: null,
+    diagnostics: [],
+    transaction: null,
+    test: null,
+    ...overrides,
+  }
+}
+
+function replyFor(command: BridgeCommand, next: StateView): Reply {
+  return {
+    request_id: command.request_id,
+    status: 'ok',
+    code: 'completed',
+    state: next,
+  }
+}
+
+function editReply(command: BridgeCommand, raw: string, overrides: Partial<StateView> = {}): Reply {
+  const edit = command as Extract<BridgeCommand, { type: 'edit' }>
+  return replyFor(command, state({
+    acknowledged_seq: edit.edit_seq,
+    state_version: edit.edit_seq + 1,
+    raw: { 'log.max_log_files': raw },
+    dirty: true,
+    save_status: 'dirty',
+    ...overrides,
+  }))
+}
+
+afterEach(() => {
+  vi.restoreAllMocks()
+})
+
+describe('桥接客户端', () => {
+  it('两次编辑按序发送且 edit_seq 连续', async () => {
+    const calls: BridgeCommand[] = []
+    const api = {
+      dispatch: async (command: BridgeCommand) => {
+        calls.push(command)
+        return editReply(command, String((command as { raw: string }).raw))
+      },
+      poll: async () => ({ state_version: 1, state: state() }),
+    }
+    const client = createClient(api)
+
+    await client.pollOnce()
+    const first = client.sendEdit(FIELD, '10')
+    const second = client.sendEdit(FIELD, '20')
+    await Promise.all([first, second])
+
+    expect(calls.map((call) => call.type)).toEqual(['edit', 'edit'])
+    expect(calls.map((call) => (call as { edit_seq: number }).edit_seq))
+      .toEqual([1, 2])
+  })
+
+  it('动作等待前一条编辑确认后才派发', async () => {
+    const calls: BridgeCommand[] = []
+    let release: ((value: unknown) => void) | null = null
+    const api = {
+      dispatch: (command: BridgeCommand) => {
+        calls.push(command)
+        if (command.type === 'edit') {
+          return new Promise((resolve) => { release = resolve })
+        }
+        return Promise.resolve(replyFor(command, state({
+          acknowledged_seq: 1,
+          state_version: 3,
+        })))
+      },
+      poll: async () => ({ state_version: 1, state: state() }),
+    }
+    const client = createClient(api)
+
+    await client.pollOnce()
+    const edit = client.sendEdit(FIELD, '30')
+    const action = client.runAction('save', {})
+    await Promise.resolve()
+
+    expect(calls.map((call) => call.type)).toEqual(['edit'])
+    expect(release).not.toBeNull()
+    release!(editReply(calls[0], '30', { state_version: 2 }))
+    await edit
+    await action
+
+    expect(calls.map((call) => call.type)).toEqual(['edit', 'action'])
+    expect((calls[1] as { acknowledged_seq: number }).acknowledged_seq)
+      .toBe(1)
+  })
+
+  it('非法响应抛出错误且不覆盖界面状态', async () => {
+    const api = {
+      dispatch: async () => ({ status: 'ok' }),
+      poll: async () => ({ state_version: 1, state: state() }),
+    }
+    const client = createClient(api)
+
+    await client.pollOnce()
+    const before = client.state.value
+    await expect(client.sendEdit(FIELD, 'x')).rejects.toBeInstanceOf(BridgeError)
+    expect(client.state.value).toBe(before)
+  })
+
+  it('轮询只按更高 state_version 合并，不覆盖新版本', async () => {
+    let current: { state_version: number; state: StateView | null } = {
+      state_version: 5,
+      state: state({ state_version: 5, save_status: 'dirty' }),
+    }
+    const api = {
+      dispatch: async () => ({ status: 'ok' }),
+      poll: async () => current,
+    }
+    const client = createClient(api)
+
+    await client.pollOnce()
+    current = { state_version: 5, state: state({ state_version: 5, save_status: 'saved' }) }
+    await client.pollOnce()
+    expect(client.state.value?.save_status).toBe('dirty')
+
+    current = { state_version: 6, state: state({ state_version: 6, save_status: 'saved' }) }
+    await client.pollOnce()
+    expect(client.state.value?.save_status).toBe('saved')
+  })
+
+  it('桥接缺失时等待超时返回空结果', async () => {
+    vi.useFakeTimers()
+    const target = {
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }
+    const waiting = waitForBridge(target, 200)
+    await vi.advanceTimersByTimeAsync(300)
+    await expect(waiting).resolves.toBeNull()
+    vi.useRealTimers()
+  })
+})
