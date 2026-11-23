@@ -17,6 +17,9 @@ _FORBIDDEN_MODULES = (
     'test_actions',
     'build_identity',
     'staging',
+    'build_webgui',
+    '.github',
+    'workflow',
 )
 
 
