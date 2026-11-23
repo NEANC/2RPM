@@ -710,11 +710,14 @@ class TestService:
         session = self._session
         if event.snapshot.document != session.document_key:
             return
-        if event.outcome == SAVED and not session.dirty:
-            self._after_save(prep.id)
+        if event.outcome != SAVED:
+            self._preparing = None
+            self._refresh()
             return
-        self._preparing = None
-        self._refresh()
+        if session.dirty:
+            self._abort(prep.id, 'test_stale', notice=True)
+            return
+        self._after_save(prep.id)
 
     def on_document_changed(self):
         """文档身份变化时清除旧结果，并在非内部保存时结束准备动作。"""
