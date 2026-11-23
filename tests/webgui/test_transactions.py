@@ -1,3 +1,5 @@
+import threading
+
 from modules.config_document import ConfigSaveError
 from modules.config_document import new_document
 from modules.config_document import read_document
@@ -1190,6 +1192,54 @@ def test_conflict_close_save_success_does_not_revive_menu(h, tmp_path):
     h.session._test = None
     assert h.action('save_as').code == 'path_required'
     h.cancel_picker()
+
+
+def test_close_during_save_returns_busy_then_exits_after_unlock(h):
+    h.action('set_preferences', auto_save=False)
+    h.edit('log.max_log_files', '16')
+    persistence = h.session.persistence
+    real = persistence.saver
+    started = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def saver(document, destination, *, expected_fingerprint):
+        calls.append(destination)
+        started.set()
+        release.wait(timeout=5)
+        return real(
+            document, destination, expected_fingerprint=expected_fingerprint)
+
+    persistence.saver = saver
+    try:
+        assert h.action('save').code == 'saving'
+        assert started.wait(timeout=5), '保存未进入写入阶段'
+
+        busy = h.action('close')
+
+        assert busy.status == 'error'
+        assert busy.code == 'busy'
+        assert h.transaction is None
+        assert len(calls) == 1
+
+        release.set()
+        h.wait_save()
+    finally:
+        release.set()
+        persistence.saver = real
+    h.session.persistence.wait_for_save()
+
+    assert len(calls) == 1
+    assert h.writes == 1
+    assert h.state.dirty is False
+    assert h.state.save_status == 'saved'
+
+    completed = h.action('close')
+
+    assert completed.status == 'ok'
+    assert completed.code == 'completed'
+    assert h.session.exit_requested is True
+    assert h.writes == 1
 
 
 def test_exit_waits_for_save_before_requesting_exit(h):
