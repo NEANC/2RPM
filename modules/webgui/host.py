@@ -4,6 +4,7 @@
 
 import ctypes
 import importlib
+import importlib.metadata
 import secrets
 import threading
 import webbrowser
@@ -30,6 +31,7 @@ WEBVIEW2_CLIENT_KEYS = (
 NET_FRAMEWORK_KEY = r'SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full'
 NET_FRAMEWORK_RELEASE_MIN = 394802
 WEBVIEW2_MIN_BUILD = '86.0.622.0'
+EXPECTED_WEBVIEW_VERSION = '6.2.1'
 
 MB_OK = 0x00000000
 MB_OKCANCEL = 0x00000001
@@ -58,6 +60,23 @@ _NAVIGATION_TEXT = (
     '无法建立本地导航保护，界面已停止启动。\n\n'
     '请检查系统环境后重试。'
 )
+
+_VERSION_TEXT = (
+    '当前 pywebview 版本与锁定版本 6.2.1 不一致，界面已停止启动。\n\n'
+    '请使用锁定的依赖重新安装后重试。'
+)
+
+
+def _installed_webview_version():
+    """读取已安装的 pywebview 发行版本。
+
+    Returns:
+        str: 版本字符串；无法读取时为空字符串。
+    """
+    try:
+        return importlib.metadata.version('pywebview')
+    except Exception:
+        return ''
 
 
 def _is_new_version(current_version, new_version):
@@ -274,6 +293,9 @@ class Host:
             self._report_failure(None)
             return
         self._webview_module = webview
+        if _installed_webview_version() != EXPECTED_WEBVIEW_VERSION:
+            self._show_version_mismatch()
+            return
         if not self._webview2_available():
             self._show_webview2_guide()
             return
@@ -589,6 +611,10 @@ class Host:
             self._open_url(WEBVIEW2_DOWNLOAD_URL)
         except Exception:
             return
+
+    def _show_version_mismatch(self):
+        """提示 pywebview 版本与锁不一致，不误报 WebView2 缺失。"""
+        self._message_box(_VERSION_TEXT, TITLE, MB_OK | MB_ICONERROR)
 
     def _report_failure(self, error):
         """把启动失败转为安全原生提示，不展示异常栈。

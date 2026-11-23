@@ -483,6 +483,27 @@ def test_loaded_guard_fails_closed_when_marshal_fails():
     assert host._on_closing() is True
 
 
+def test_pywebview_version_mismatch_prompts(monkeypatch):
+    monkeypatch.setattr(
+        host_module, '_installed_webview_version', lambda: '6.1.0')
+    fake = FakeWebview()
+    messages = []
+    opened = []
+    host = _host(
+        fake,
+        message_box=lambda text, caption, style: messages.append(text),
+        open_url=opened.append)
+
+    host.run(FakeBridge())
+
+    assert len(messages) == 1
+    assert '版本' in messages[0]
+    assert 'WebView2' not in messages[0]
+    assert fake.create_calls == []
+    assert fake.start_calls == []
+    assert opened == []
+
+
 def test_native_window_decorations():
     fake = FakeWebview()
     dispatcher = FakeDispatcher()
