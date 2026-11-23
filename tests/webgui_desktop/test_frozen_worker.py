@@ -15,7 +15,6 @@ import pytest
 from modules.webgui.contracts import PROTOCOL_VERSION
 from modules.webgui.contracts import DocumentKey
 from modules.webgui.test_service import TestRequest as Request
-from modules.webgui.worker import INTERNAL_MODE_PROBLEM
 from modules.webgui.worker_transport import WorkerTransport
 
 REQUEST_ID = 'test-' + 'f' * 16
@@ -161,9 +160,7 @@ def test_worker_mode_delivers_single_result_without_window(
     assert result.document == DOCUMENT
     assert result.revision == 2
     assert result.status == 'failure'
-    # 业务适配在后续任务接入前，只有真实 worker 读请求后才会返回该占位文案；
-    # 沿用旧宿主包时这里拿到的是传输层的通用失败文案。
-    assert result.problem == INTERNAL_MODE_PROBLEM
+    assert result.channels == []
     assert not any(windows), '内部 worker 不应创建可见窗口'
     assert children == [], '内部 worker 不应启动 WebView2 进程'
     assert transport.active is False

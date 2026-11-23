@@ -81,15 +81,29 @@ def _hold_and_beat(path):
         time.sleep(_HEARTBEAT_SECONDS)
 
 
+def _stream_channels():
+    """返回探针自身标准流的真实空值标志。
+
+    Returns:
+        list[dict]: stdout 与 stderr 是否为 None 的记录。
+    """
+    return [
+        {'stream': 'stdout', 'is_none': sys.stdout is None},
+        {'stream': 'stderr', 'is_none': sys.stderr is None},
+    ]
+
+
 def _write_success(stream, request):
-    """写出唯一成功结果。
+    """写出唯一成功结果并附上标准流真实标志。
 
     Args:
         stream: 结果句柄上的二进制流。
         request: 已校验的请求。
     """
     worker_protocol.write_message(
-        stream.write, worker_protocol.build_result(request, 'success'))
+        stream.write,
+        worker_protocol.build_result(
+            request, 'success', channels=_stream_channels()))
 
 
 def main(argv):
@@ -145,7 +159,8 @@ def main(argv):
         worker_protocol.write_message(
             result_stream.write,
             worker_protocol.build_result(
-                request, 'failure', problem='探针报告失败', solution='请重新测试'))
+                request, 'failure', problem='探针报告失败',
+                solution='请重新测试', channels=_stream_channels()))
         result_stream.close()
         return 0
     _write_success(result_stream, request)

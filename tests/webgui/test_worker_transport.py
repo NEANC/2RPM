@@ -516,3 +516,15 @@ def test_cancel_before_start_is_noop(make_transport):
     transport.start(_request())
 
     assert _reaped(results, done).status == 'success'
+
+
+def test_probe_reports_real_standard_stream_flags(make_transport):
+    transport, results, done = make_transport('echo')
+
+    transport.start(_request())
+    result = _reaped(results, done)
+
+    assert result.channels == [
+        {'stream': 'stdout', 'is_none': False},
+        {'stream': 'stderr', 'is_none': False},
+    ]
