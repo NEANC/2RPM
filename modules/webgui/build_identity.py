@@ -240,7 +240,7 @@ def read_identity_resource(path):
             continue
         try:
             text = raw.decode('utf-8')
-        except UnicodeDecodeError:
+        except (UnicodeDecodeError, AttributeError):
             continue
         identity = identity_from_json(text)
         if identity is not None:

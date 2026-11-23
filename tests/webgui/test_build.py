@@ -199,6 +199,15 @@ def test_version_resource_round_trip_through_real_pe(tmp_path):
     assert build_identity.read_identity_resource(target) == identity
 
 
+def test_read_identity_resource_ignores_non_bytes(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        build_identity, '_read_resource_bytes', lambda _path: 'invalid')
+    monkeypatch.setattr(
+        build_identity, '_read_version_string', lambda _path: None)
+
+    assert build_identity.read_identity_resource(tmp_path / '2RPM.exe') is None
+
+
 def test_read_identity_resource_reads_version_string(monkeypatch, tmp_path):
     identity = _identity(_VERSION)
     monkeypatch.setattr(build_identity, '_read_resource_bytes', lambda _path: None)
@@ -316,6 +325,19 @@ def test_stage_rejects_damaged_identity_file(tmp_path):
 
     with pytest.raises(stage_webgui.StageError):
         stage_webgui.stage(tmp_path, _VERSION)
+
+
+def test_stage_reports_release_write_failure(tmp_path, monkeypatch):
+    identity = _prepare_root(tmp_path, _VERSION)
+
+    def fail(_directory):
+        raise OSError('locked')
+
+    monkeypatch.setattr(stage_webgui, '_clear_release', fail)
+
+    with pytest.raises(stage_webgui.StageError):
+        stage_webgui.stage(
+            tmp_path, _VERSION, resource_reader=lambda _path: identity)
 
 
 def test_stage_rejects_version_mismatch(tmp_path):

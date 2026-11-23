@@ -182,7 +182,7 @@ def _clear_release(directory):
     for pattern in patterns:
         for path in directory.glob(pattern):
             if path.is_file():
-                path.unlink()
+                path.unlink(missing_ok=True)
 
 
 def _stage_directory(directory, sources, targets, record, *,
@@ -199,17 +199,20 @@ def _stage_directory(directory, sources, targets, record, *,
     Returns:
         dict: 写入的清单。
     """
-    if clear:
-        _clear_release(directory)
-    files = [
-        _copy(source, directory / name)
-        for source, name in zip(sources, targets)
-    ]
-    manifest = manifest_for(record, files)
-    _write_json(directory / 'manifest.json', manifest)
-    _write_text(
-        directory / 'SHA256SUMS.txt',
-        ''.join(f'{item["sha256"]}  {item["name"]}\n' for item in files))
+    try:
+        if clear:
+            _clear_release(directory)
+        files = [
+            _copy(source, directory / name)
+            for source, name in zip(sources, targets)
+        ]
+        manifest = manifest_for(record, files)
+        _write_json(directory / 'manifest.json', manifest)
+        _write_text(
+            directory / 'SHA256SUMS.txt',
+            ''.join(f'{item["sha256"]}  {item["name"]}\n' for item in files))
+    except OSError:
+        raise StageError(f'无法写入 staging 目录：{directory.name}') from None
     return manifest
 
 
