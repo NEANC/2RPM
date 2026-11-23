@@ -1,13 +1,18 @@
 import copy
+import threading
+from pathlib import Path
 
 import pytest
 
 from modules.config_document import ConfigSaveError
+from modules.config_document import save_document
+from modules.webgui.contracts import DocumentKey
+from modules.webgui.test_service import TestResult
 
 
 def _counters(h):
-    """返回写盘、宿主选择器与进程启动的当前计数。"""
-    return (h.writes, len(h.dialogs.requests), len(h.spawned))
+    """返回全部写盘、宿主选择器与进程启动的当前计数。"""
+    return (h.total_writes, len(h.dialogs.requests), len(h.spawned))
 
 
 def _notice_codes(state):
@@ -164,10 +169,12 @@ def test_prepare_allows_own_first_save_only(h_new):
         assert blocked.code == 'test_busy'
         assert _counters(h_new) == before
 
-    saved = h_new.test_pick(h_new.path)
+    target = h_new.path.with_name('picked.yaml')
+    saved = h_new.test_pick(target)
 
     assert saved.code == 'test_parameters_required'
-    assert h_new.writes == 1
+    assert target.exists()
+    assert h_new.total_writes == 1
     assert h_new.dialogs.requests == ['save_as']
     assert h_new.state.test['phase'] == 'awaiting_parameters'
     assert h_new.state.document.generation == 2
@@ -203,6 +210,7 @@ def test_upload_send_confirmation(h):
 
     assert sent.code == 'test_started'
     assert len(h.worker.spawned) == 1
+    assert h.emitted == 1
     assert h.state.test['active'] is True
 
 
@@ -216,6 +224,7 @@ def test_cancel_send_does_not_start_worker(h):
     assert cancelled.code == 'cancelled'
     assert h.state.test is None
     assert h.spawned == []
+    assert h.emitted == 0
 
 
 def test_cancel_send_keeps_saved_draft(h):
@@ -352,6 +361,7 @@ def test_start_failure_releases_after_cleanup(h):
     assert h.worker.closed == 1
     assert h.state.test is None
     assert h.session.test_active is False
+    assert h.emitted == 0
 
     h.worker.raise_on_start = False
     prepared = h.action('prepare_test', kind='capture')
@@ -454,3 +464,239 @@ def test_state_exposes_stage_and_result(h):
     assert reaped.test['result']['status'] == 'failure'
     assert reaped.test['result']['problem'] == '网络不可用'
     assert reaped.test['result']['solution'] == '稍后重试'
+
+
+def test_conflict_menu_restricts_choices_while_test_active(h):
+    h.action('set_preferences', auto_save=False)
+    h.start_test('capture')
+    h.edit('log.max_log_files', '16')
+    h.external_write(_changed_text(h))
+    h.advance(1000)
+    assert h.transaction['kind'] == 'conflict'
+
+    for choice in ('save_as', 'reload'):
+        before = _counters(h)
+        rejected = h.answer(choice)
+        assert rejected.status == 'error'
+        assert rejected.code == 'test_active'
+        assert _counters(h) == before
+        assert h.transaction['kind'] == 'conflict'
+        assert h.state.test['active'] is True
+
+    deferred = h.answer('defer')
+
+    assert deferred.code == 'deferred'
+    assert h.transaction['kind'] == 'conflict'
+    assert h.state.test['active'] is True
+
+
+def test_external_reload_clears_previous_result(h):
+    h.start_test('capture')
+    h.reap('success', preview_id='preview-old')
+    assert h.state.test['result']['preview_id'] == 'preview-old'
+
+    h.external_write(_changed_text(h))
+    h.advance(1000)
+
+    assert h.state.test is None
+    again = h.action('prepare_test', kind='capture')
+    assert again.code == 'test_parameters_required'
+
+
+def test_save_as_clears_previous_result(h, tmp_path):
+    h.start_test('capture')
+    h.reap('success', preview_id='preview-old')
+    target = tmp_path / 'copy.yaml'
+
+    h.action('save_as')
+    completed = h.pick(target)
+
+    assert completed.code == 'completed'
+    assert h.state.test is None
+    again = h.action('prepare_test', kind='capture')
+    assert again.code == 'test_parameters_required'
+
+
+def _host_item(h):
+    return h.state.rows['push.screenshot.image_host'][0]
+
+
+def test_unknown_stable_item_rejected_at_select(h):
+    h.action('prepare_test', kind='upload')
+    before = _counters(h)
+
+    reply = h.action('select_test', parameters={
+        'image_path': str(h.path), 'host_item_id': 'missing-item'})
+
+    assert reply.status == 'error'
+    assert reply.code == 'invalid_test_parameters'
+    assert _counters(h) == before
+    assert h.emitted == 0
+
+
+def test_relative_image_path_rejected_at_select(h):
+    h.action('prepare_test', kind='upload')
+    before = _counters(h)
+
+    reply = h.action('select_test', parameters={'image_path': 'relative.png'})
+
+    assert reply.status == 'error'
+    assert reply.code == 'invalid_test_parameters'
+    assert _counters(h) == before
+
+
+def test_stable_item_removed_before_send_is_stale(h):
+    item_id = _host_item(h)
+    h.action('prepare_test', kind='upload')
+    h.action('select_test', parameters={
+        'image_path': str(h.path), 'host_item_id': item_id})
+    assert h.state.test['phase'] == 'awaiting_send'
+
+    h.remove_item(('push', 'screenshot', 'image_host'), item_id)
+    before = _counters(h)
+    stale = h.answer('send')
+
+    assert stale.status == 'error'
+    assert stale.code == 'test_stale'
+    assert _counters(h) == before
+    assert h.state.test is None
+    assert h.emitted == 0
+
+
+def test_missing_image_file_before_send_is_stale(h, tmp_path):
+    image = tmp_path / 'upload.png'
+    image.write_bytes(b'image')
+    h.action('prepare_test', kind='upload')
+    h.action('select_test', parameters={'image_path': str(image)})
+    assert h.state.test['phase'] == 'awaiting_send'
+
+    image.unlink()
+    before = _counters(h)
+    stale = h.answer('send')
+
+    assert stale.code == 'test_stale'
+    assert _counters(h) == before
+    assert h.emitted == 0
+
+
+def test_save_completion_after_newer_edit_is_stale(h, monkeypatch):
+    started = threading.Event()
+    release = threading.Event()
+
+    def blocking_saver(document, path, *, expected_fingerprint):
+        started.set()
+        assert release.wait(5.0)
+        return save_document(
+            document, path, expected_fingerprint=expected_fingerprint)
+
+    monkeypatch.setattr(h.session.persistence, 'saver', blocking_saver)
+    h.edit('log.max_log_files', '16')
+    prepared = h.action('prepare_test', kind='capture')
+    assert prepared.code == 'test_saving'
+    try:
+        assert started.wait(5.0)
+        assert h.edit('log.max_log_files', '17').status == 'ok'
+    finally:
+        release.set()
+    h.wait_save()
+
+    state = h.state
+    assert state.test is None
+    assert _notice_codes(state) == ['test_stale']
+    assert h.spawned == []
+    assert h.emitted == 0
+
+
+def test_reaped_result_with_wrong_document_releases_only(h):
+    h.start_test('capture')
+    request = h.session.test_service.request
+    wrong = TestResult(
+        1, request.request_id, DocumentKey('other-document', 1),
+        request.revision, 'success', preview_id='preview-old')
+
+    h.dispatcher.post(wrong)
+
+    state = h.state
+    assert state.test['active'] is False
+    assert state.test['result'] is None
+    assert len(h.worker.spawned) == 1
+
+
+def test_reaped_result_with_wrong_revision_releases_only(h):
+    h.start_test('capture')
+    request = h.session.test_service.request
+    wrong = TestResult(
+        1, request.request_id, request.document, request.revision + 1,
+        'success', preview_id='preview-old')
+
+    h.dispatcher.post(wrong)
+
+    state = h.state
+    assert state.test['active'] is False
+    assert state.test['result'] is None
+
+
+def test_first_save_aborts_while_saving(h_new, monkeypatch):
+    h_new.action('prepare_test', kind='capture')
+    monkeypatch.setattr(
+        h_new.session.persistence, 'is_saving', lambda: True)
+    before = _counters(h_new)
+
+    reply = h_new.test_pick(h_new.path)
+
+    assert reply.status == 'error'
+    assert reply.code == 'busy'
+    assert _counters(h_new) == before
+    assert h_new.state.test is None
+
+
+def test_request_paths_are_absolute(h):
+    h.session.test_service._session_dir = Path('relative-session')
+
+    h.start_test('capture')
+
+    request = h.worker.spawned[0]
+    assert Path(request.session_dir).is_absolute()
+    assert Path(request.config_dir).is_absolute()
+    assert Path(request.config_dir) == h.path.resolve().parent
+
+
+def test_second_prepare_busy_while_awaiting_send(h):
+    h.action('prepare_test', kind='upload')
+    h.action('select_test', parameters={'image_path': str(h.path)})
+    assert h.state.test['phase'] == 'awaiting_send'
+    before = _counters(h)
+
+    blocked = h.action('prepare_test', kind='capture')
+
+    assert blocked.code == 'test_busy'
+    assert _counters(h) == before
+    assert h.emitted == 0
+
+
+def test_second_prepare_busy_while_awaiting_path(h_new):
+    h_new.action('prepare_test', kind='capture')
+    assert h_new.state.test['phase'] == 'awaiting_path'
+    before = _counters(h_new)
+
+    blocked = h_new.action('prepare_test', kind='upload')
+
+    assert blocked.code == 'test_busy'
+    assert _counters(h_new) == before
+
+
+def test_upload_result_restore(h):
+    item_id = _host_item(h)
+    h.action('prepare_test', kind='upload')
+    h.action('select_test', parameters={
+        'image_path': str(h.path), 'host_item_id': item_id})
+    h.answer('send')
+    h.reap('success', upload_url='https://example.test/a.png')
+    assert h.emitted == 1
+
+    restored = h.action('prepare_test', kind='upload')
+
+    assert restored.code == 'test_result_available'
+    assert len(h.worker.spawned) == 1
+    assert h.state.test['result']['upload_url'] == (
+        'https://example.test/a.png')

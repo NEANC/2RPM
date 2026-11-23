@@ -105,7 +105,7 @@ class Harness:
     """包装真实会话与调度器的测试驱动，辅助方法均走桥接命令。"""
 
     def __init__(self, path, session, dispatcher, clock, writes, dialogs,
-                 worker=None):
+                 worker=None, total_writes=None):
         self.path = path
         self.session = session
         self.dispatcher = dispatcher
@@ -114,6 +114,8 @@ class Harness:
         self.worker = worker if worker is not None else FakeWorker()
         self.cli = FakeCli()
         self._writes = writes
+        self._total_writes = (
+            total_writes if total_writes is not None else writes)
         self._digest = self._digest_of()
         self._request_ids = itertools.count(1)
 
@@ -147,9 +149,33 @@ class Harness:
         return self.cli.spawned + self.worker.spawned
 
     @property
+    def total_writes(self):
+        """返回全部 YAML 写入次数，覆盖另存为到其他路径的情况。"""
+        self._sync()
+        return len(self._total_writes)
+
+    @property
+    def emitted(self):
+        """返回已授权的真实外发次数，作为零外发断言。"""
+        return self.session.test_service.emissions
+
+    @property
     def transaction(self):
         """返回当前事务快照；没有活动事务时为 None。"""
         return self.state.transaction
+
+    def remove_item(self, list_path, item_id):
+        """模拟列表结构删除稳定项，供列表编辑接线前的准备复验用例。
+
+        Args:
+            list_path: 列表真实路径。
+            item_id: 要移除的稳定行身份。
+        """
+        key = '.'.join(list_path)
+        rows = dict(self.session._rows)
+        rows[key] = tuple(value for value in rows[key] if value != item_id)
+        self.session._rows = rows
+        self.session.touch()
 
     def _sync(self, atomic_before=None):
         digest = self._digest_of()
@@ -343,8 +369,15 @@ class Harness:
         self._digest = hashlib.sha256(self.path.read_bytes()).hexdigest()
 
 
-def _install_write_counter(monkeypatch, path, writes):
-    """统计安装到目标配置路径的替换与重命名，作为应用写盘次数。"""
+def _install_write_counter(monkeypatch, path, writes, total):
+    """统计配置文件写入：目标路径计数与全部 YAML 写入计数。
+
+    Args:
+        monkeypatch: pytest 的猴子补丁对象。
+        path: 用于既有断言的原始配置路径。
+        writes: 仅记录写入原始配置路径的列表。
+        total: 记录所有 YAML 目标路径写入的列表。
+    """
 
     import modules.config_document as document_module
 
@@ -353,8 +386,10 @@ def _install_write_counter(monkeypatch, path, writes):
 
     def counting(real):
         def wrapper(source, destination, *args, **kwargs):
-            if Path(destination) == path:
-                writes.append(str(destination))
+            if Path(destination).suffix.lower() in ('.yaml', '.yml'):
+                total.append(str(destination))
+                if Path(destination) == path:
+                    writes.append(str(destination))
             return real(source, destination, *args, **kwargs)
         return wrapper
 
@@ -382,7 +417,8 @@ def _make_harness(tmp_path, monkeypatch, document, path):
         Harness: 可驱动真实调度器的测试驱动。
     """
     writes = []
-    _install_write_counter(monkeypatch, path, writes)
+    total_writes = []
+    _install_write_counter(monkeypatch, path, writes, total_writes)
     clock = ManualClock()
     dialogs = FakeSelector()
     worker = FakeWorker()
@@ -391,7 +427,9 @@ def _make_harness(tmp_path, monkeypatch, document, path):
         dialogs=dialogs, program_dir=tmp_path, test_worker=worker,
         session_dir=tmp_path)
     dispatcher = Dispatcher(session)
-    return Harness(path, session, dispatcher, clock, writes, dialogs, worker)
+    return Harness(
+        path, session, dispatcher, clock, writes, dialogs, worker,
+        total_writes)
 
 
 @pytest.fixture
