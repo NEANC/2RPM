@@ -1,8 +1,10 @@
+import { existsSync, readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import App from '../src/App.vue'
-import appCss from '../src/styles/app.css?raw'
 import type { BridgeCommand, Reply, StateView } from '../src/bridge/contracts'
 
 const wrappers: VueWrapper[] = []
@@ -208,7 +210,13 @@ describe('最小纵向链路', () => {
     expect(wrapper.find('.app-shell + .status-bar').exists()).toBe(true)
     expect(wrapper.find('.status-bar button').exists()).toBe(false)
 
-    const css = appCss
+    const candidates = [
+      resolve(process.cwd(), 'src', 'styles', 'app.css'),
+      resolve(process.cwd(), 'frontend', 'src', 'styles', 'app.css'),
+    ]
+    const cssPath = candidates.find((candidate) => existsSync(candidate))
+    expect(cssPath).toBeDefined()
+    const css = readFileSync(cssPath!, 'utf-8')
     expect(css).toMatch(/\.status-bar\s*\{[^}]*flex:\s*0 0 auto/)
     expect(css).toMatch(/\.content\s*\{[^}]*overflow-y:\s*auto/)
     expect(css).not.toContain('-webkit-app-region')
