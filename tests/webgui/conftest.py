@@ -56,6 +56,48 @@ class FakeSelector:
         return self._responses.pop(0) if self._responses else None
 
 
+class FakeOpener:
+    """目录或 URL 打开器的可编程替身，只记录调用并在需要时模拟失败。"""
+
+    def __init__(self):
+        self.calls = []
+        self.fail = False
+
+    def __call__(self, value):
+        """记录一次打开请求；fail 为 True 时模拟系统打开失败。
+
+        Args:
+            value: 目录路径或 URL 字符串。
+
+        Raises:
+            OSError: fail 为 True 时模拟打开失败。
+        """
+        if self.fail:
+            raise OSError('打开失败')
+        self.calls.append(str(value))
+
+
+class FakeWindowLister:
+    """可见窗口标题列举替身，按预设标题返回并在需要时模拟枚举失败。"""
+
+    def __init__(self):
+        self.titles = []
+        self.fail = False
+
+    def __call__(self):
+        """返回预设标题列表；fail 为 True 时模拟枚举异常。
+
+        Returns:
+            list[str]: 预设的窗口标题。
+
+        Raises:
+            OSError: fail 为 True 时模拟枚举失败。
+        """
+        if self.fail:
+            raise OSError('窗口枚举失败')
+        return list(self.titles)
+
+
 class FakeWorker:
     """测试 worker 替身，只记录启动与回收请求，不创建真实进程。"""
 
@@ -105,13 +147,20 @@ class Harness:
     """包装真实会话与调度器的测试驱动，辅助方法均走桥接命令。"""
 
     def __init__(self, path, session, dispatcher, clock, writes, dialogs,
-                 worker=None, total_writes=None):
+                 worker=None, total_writes=None, open_directory=None,
+                 open_url=None, windows=None):
         self.path = path
         self.session = session
         self.dispatcher = dispatcher
         self.clock = clock
         self.dialogs = dialogs
+        self.selector = dialogs
         self.worker = worker if worker is not None else FakeWorker()
+        self.open_directory = (
+            open_directory if open_directory is not None else FakeOpener())
+        self.open_url = open_url if open_url is not None else FakeOpener()
+        self.windows = (
+            windows if windows is not None else FakeWindowLister())
         self.cli = FakeCli()
         self._writes = writes
         self._total_writes = (
@@ -417,14 +466,18 @@ def _make_harness(tmp_path, monkeypatch, document, path):
     clock = ManualClock()
     dialogs = FakeSelector()
     worker = FakeWorker()
+    open_directory = FakeOpener()
+    open_url = FakeOpener()
+    windows = FakeWindowLister()
     session = Session(
         document, clock=clock, preferences_path=tmp_path / 'gui.ini',
         dialogs=dialogs, program_dir=tmp_path, test_worker=worker,
-        session_dir=tmp_path)
+        session_dir=tmp_path, directory_opener=open_directory,
+        url_opener=open_url, window_lister=windows)
     dispatcher = Dispatcher(session)
     return Harness(
         path, session, dispatcher, clock, writes, dialogs, worker,
-        total_writes)
+        total_writes, open_directory, open_url, windows)
 
 
 @pytest.fixture
