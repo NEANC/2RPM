@@ -19,7 +19,6 @@ from modules.webgui.contracts import STATUS_ERROR
 from modules.webgui.contracts import STATUS_OK
 from modules.webgui.contracts import Reply
 from modules.webgui.contracts import document_key_to_dict
-from modules.webgui.persistence import FAILED
 from modules.webgui.persistence import NEEDS_PATH
 from modules.webgui.persistence import SAVED
 from modules.webgui.persistence import SAVING
