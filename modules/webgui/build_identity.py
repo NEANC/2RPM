@@ -157,7 +157,7 @@ def _read_version_string(path):
         path: 候选程序路径。
 
     Returns:
-        str | None: 身份串原文；缺失、不可读或非 PE 时为 None。
+        bytes | None: 身份串 UTF-8 字节；缺失、不可读或非 PE 时为 None。
     """
     try:
         version = ctypes.WinDLL('version', use_last_error=True)
@@ -215,7 +215,7 @@ def _read_version_string(path):
         value = query_text(
             f'\\StringFileInfo\\{table}\\{IDENTITY_RESOURCE_NAME}')
         if value:
-            return value
+            return value.encode('utf-8')
     return None
 
 

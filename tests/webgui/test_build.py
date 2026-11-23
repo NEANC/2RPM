@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from modules.version import VERSION
+from modules.webgui import build_identity
 from modules.webgui.build_identity import BuildIdentity
 from modules.webgui.build_identity import identity_from_json
 from modules.webgui.build_identity import identity_to_json
@@ -169,6 +170,17 @@ def test_version_resource_text_keeps_identity():
     file_info = next(call for name, call in calls if name == 'FixedFileInfo')
     assert file_info.kwargs['filevers'] == (4, 0, 0, 0)
     assert file_info.kwargs['prodvers'] == (4, 0, 0, 0)
+
+
+def test_read_identity_resource_reads_version_string(monkeypatch, tmp_path):
+    identity = _identity(_VERSION)
+    monkeypatch.setattr(build_identity, '_read_resource_bytes', lambda _path: None)
+    monkeypatch.setattr(
+        build_identity, '_read_version_string',
+        lambda _path: identity_to_json(identity).encode('utf-8'))
+
+    assert build_identity.read_identity_resource(
+        tmp_path / '2RPM.exe') == identity
 
 
 def _prepare_root(root, version, *, dirty=False):
