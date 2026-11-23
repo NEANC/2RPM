@@ -3,7 +3,10 @@
 """冻结 worker 门槛：无控制台、专用 IPC、8 MiB 取消与不额外开窗。"""
 
 import ctypes
+import os
 import struct
+import subprocess
+import sys
 import threading
 import time
 from ctypes import wintypes
@@ -12,10 +15,16 @@ from pathlib import Path
 import psutil
 import pytest
 
+from modules.webgui import worker_protocol
 from modules.webgui.contracts import PROTOCOL_VERSION
 from modules.webgui.contracts import DocumentKey
 from modules.webgui.test_service import TestRequest as Request
 from modules.webgui.worker_transport import WorkerTransport
+from modules.webgui.worker_transport import _close_handle
+from modules.webgui.worker_transport import _create_pipe
+from modules.webgui.worker_transport import _parent_fd
+from modules.webgui.worker_transport import _set_inheritable
+from modules.webgui.worker_transport import _write_all
 
 REQUEST_ID = 'test-' + 'f' * 16
 DOCUMENT = DocumentKey('a' * 32, 6)
@@ -126,8 +135,110 @@ def _wait_reaped(done, results, timeout=20.0):
     return results[0]
 
 
+def _run_raw_worker(command, request, cwd=None, timeout=20.0):
+    """用专用管道运行 worker 命令并读回原始结果帧。
+
+    Args:
+        command: 可执行文件与可选参数前缀。
+        request: 测试请求。
+        cwd: worker 工作目录；None 时沿用 transport 默认。
+        timeout: 进程退出等待秒数。
+
+    Returns:
+        tuple[int, list[dict]]: 退出码与读到的全部结果消息。
+    """
+    request_child, request_parent = _create_pipe()
+    result_parent, result_child = _create_pipe()
+    request_fd = None
+    result_fd = None
+    process = None
+    try:
+        _set_inheritable(request_parent, False)
+        _set_inheritable(result_parent, False)
+        request_fd = _parent_fd(request_parent, os.O_WRONLY)
+        result_fd = _parent_fd(result_parent, os.O_RDONLY)
+        transport = WorkerTransport(command=command, cwd=cwd)
+        process = transport._spawn(request_child, result_child)
+        _close_handle(request_child)
+        request_child = None
+        _close_handle(result_child)
+        result_child = None
+        _write_all(
+            request_fd,
+            worker_protocol.encode_message(
+                worker_protocol.build_request(request)))
+        os.close(request_fd)
+        request_fd = None
+        frames = []
+        while True:
+            message = worker_protocol.read_message(
+                lambda size: os.read(result_fd, size))
+            if message is None:
+                break
+            frames.append(message)
+        os.close(result_fd)
+        result_fd = None
+        try:
+            process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+        return process.returncode, frames
+    finally:
+        for fd in (request_fd, result_fd):
+            if fd is not None:
+                os.close(fd)
+        for handle in (request_child, result_child):
+            if handle:
+                _close_handle(handle)
+        if process is not None and process.poll() is None:
+            process.kill()
+            process.wait()
+
+
+def _assert_worker_protocol_reply(command, request, cwd=None):
+    """断言命令返回唯一协议帧与匹配的三元身份。
+
+    Args:
+        command: 可执行文件与可选参数前缀。
+        request: 测试请求。
+        cwd: worker 工作目录。
+
+    Returns:
+        dict: 已校验的终态字段。
+    """
+    exit_code, frames = _run_raw_worker(command, request, cwd=cwd)
+    assert exit_code == 0, f'worker 退出码非零：{exit_code}'
+    assert len(frames) == 1, frames
+    outcome = worker_protocol.parse_result(frames[0], request)
+    assert outcome is not None, '结果不是版本 1 协议帧或身份不匹配'
+    assert outcome['request_id'] == request.request_id
+    assert outcome['document'] == {
+        'document_id': request.document.document_id,
+        'generation': request.document.generation,
+    }
+    assert outcome['revision'] == request.revision
+    return outcome
+
+
 def test_worker_smoke_exe_is_windowed_gui(worker_smoke_exe):
     assert _pe_subsystem(worker_smoke_exe) == _IMAGE_SUBSYSTEM_WINDOWS_GUI
+
+
+def test_frozen_worker_returns_protocol_frame(worker_smoke_exe):
+    outcome = _assert_worker_protocol_reply(
+        [str(worker_smoke_exe)], _request(),
+        cwd=str(Path(worker_smoke_exe).parent))
+
+    assert outcome['status'] in ('success', 'failure')
+    assert outcome['channels'] == []
+
+
+def test_gate_rejects_package_without_worker_support():
+    command = [sys.executable, '-c', 'raise SystemExit(9)']
+
+    with pytest.raises(AssertionError):
+        _assert_worker_protocol_reply(command, _request())
 
 
 def test_worker_mode_delivers_single_result_without_window(
