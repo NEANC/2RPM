@@ -10,6 +10,7 @@
   --accent-text: #000000;
   --danger: #ff99a4;
   --warning: #fce100;
+  --success: #6ccb5f;
   --mask: #1b1b1b;
   --status-height: 28px;
 }
@@ -25,6 +26,7 @@
   --accent-text: #ffffff;
   --danger: #c42b1c;
   --warning: #9d5d00;
+  --success: #0f7b0f;
   --mask: #ededed;
   --status-height: 28px;
 }
