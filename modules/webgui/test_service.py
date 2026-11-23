@@ -672,8 +672,14 @@ class TestService:
         self._refresh()
 
     def on_document_changed(self):
-        """外部重载或切换文档时立即结束准备动作。"""
-        if self._internal_switch or self._preparing is None:
+        """文档身份变化时清除旧结果，并在非内部保存时结束准备动作。"""
+        had_result = self._result is not None or self._visible
+        self._result = None
+        self._result_kind = None
+        self._visible = False
+        if self._preparing is None or self._internal_switch:
+            if had_result:
+                self._refresh()
             return
         self._preparing = None
         self._session.notify(STALE_NOTICE, STALE_MESSAGE)
