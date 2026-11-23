@@ -421,3 +421,36 @@ def test_start_failure_after_spawn_allows_restart(
 
     assert _reaped(results, done).status == 'success'
     assert transport.active is False
+
+
+def test_pipe_inheritance_failure_releases_parent_handles(
+        make_transport, monkeypatch):
+    transport, results, done = make_transport('echo')
+    transport.start(_request())
+    assert _reaped(results, done).status == 'success'
+    results.clear()
+    done.clear()
+    handles_before = _handle_count()
+
+    real_set_inheritable = transport_module._set_inheritable
+    calls = []
+
+    def flaky_set_inheritable(handle, inheritable):
+        calls.append(handle)
+        if len(calls) == 1:
+            raise OSError('模拟继承设置失败')
+        return real_set_inheritable(handle, inheritable)
+
+    monkeypatch.setattr(
+        transport_module, '_set_inheritable', flaky_set_inheritable)
+
+    with pytest.raises(OSError):
+        transport.start(_request())
+
+    assert transport.active is False
+    assert _handle_count() <= handles_before
+    assert not _worker_threads()
+
+    transport.start(_request())
+
+    assert _reaped(results, done).status == 'success'

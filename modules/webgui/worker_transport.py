@@ -401,6 +401,7 @@ class WorkerTransport:
             _close_handle(request_parent)
             raise
         request_fd = None
+        result_fd = None
         try:
             _set_inheritable(request_parent, False)
             _set_inheritable(result_parent, False)
@@ -411,7 +412,10 @@ class WorkerTransport:
                 _close_handle(request_parent)
             else:
                 os.close(request_fd)
+            if result_fd is None:
                 _close_handle(result_parent)
+            else:
+                os.close(result_fd)
             _close_handle(request_child)
             _close_handle(result_child)
             raise
