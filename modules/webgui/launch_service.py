@@ -457,8 +457,14 @@ class LaunchService:
                 or verified.tree != saved.tree):
             self._clear()
             return self._error(request_id, 'launch_stale')
-        session.adopt_saved(saved, session.document_key, session.revision)
+        self._internal_switch = True
+        try:
+            session.adopt_switched(saved, 'save_as')
+        finally:
+            self._internal_switch = False
         session.persistence.note_saved(saved.fingerprint)
+        pending.document = session.document_key
+        pending.revision = session.revision
         pending.fingerprint = saved.fingerprint
         try:
             candidate = analyze_config(

@@ -170,6 +170,7 @@ def test_normalization_confirm_saves_and_launches(h):
     assert h.total_writes == 1
     assert len(h.cli.spawned) == 1
     assert 'private_section' not in h.path.read_text(encoding='utf-8')
+    assert 'private_section' not in h.session.draft_document.tree
 
 
 def test_normalization_changes_hide_sensitive_paths(make_harness, tmp_path):
