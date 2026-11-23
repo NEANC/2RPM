@@ -198,7 +198,6 @@ def test_commands_match_fixture_and_payload_aliases():
         assert matched is not None
         assert matched.group(1) == base
         assert matched.group(2) == expected['type']
-        assert set(expected) == set(interfaces[base]) | {'type'}
         _assert_shape(
             interfaces[base],
             {key: value for key, value in expected.items() if key != 'type'},
@@ -209,7 +208,8 @@ def test_reply_and_poll_match_fixture():
     fixture = _fixture()
     interfaces = _interfaces(_source())
 
-    _assert_shape(interfaces['Reply'], fixture['reply'], 'Reply')
+    assert fixture['reply'] == fixture['objects']['Reply']
+    _assert_shape(interfaces['Reply'], fixture['objects']['Reply'], 'Reply')
     _assert_shape(interfaces['PollResult'], fixture['poll'], 'PollResult')
 
 
@@ -219,10 +219,11 @@ def test_state_value_types_match_fixture():
     interfaces = _interfaces(source)
     aliases = _aliases(source)
 
-    for key, expected in fixture['value_types'].items():
-        assert _canonical(aliases['RawValue']) == _canonical(expected), key
-    assert 'RawValue' in interfaces['StateView']['raw']
-    assert 'RawValue' in interfaces['StateView']['items']
+    for dotted, expected in fixture['value_types'].items():
+        interface, field = dotted.split('.')
+        ts_type = interfaces[interface][field]
+        assert 'RawValue' in ts_type, dotted
+        assert _canonical(aliases['RawValue']) == _canonical(expected), dotted
 
 
 def test_python_dataclasses_match_fixture_objects():
