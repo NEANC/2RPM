@@ -174,6 +174,24 @@ def test_normalization_confirm_saves_and_launches(h):
     assert 'private_section' not in h.session.draft_document.tree
 
 
+def test_normalization_save_exception_clears_pending(h, monkeypatch):
+    _add_unknown(h)
+    assert h.action('launch_cli').code == 'normalize_required'
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError('private-value')
+
+    monkeypatch.setattr(h.session.persistence, 'saver', boom)
+
+    reply = h.answer('confirm')
+
+    assert reply.status == 'error'
+    assert reply.code == 'launch_stale'
+    assert h.state.launch is None
+    assert h.cli.spawned == []
+    assert 'private-value' not in repr(reply.state)
+
+
 def test_normalization_changes_hide_sensitive_paths(make_harness, tmp_path):
     path = tmp_path / 'config.yaml'
     path.write_text(

@@ -456,8 +456,7 @@ class LaunchService:
             saved = session.persistence.saver(
                 normalized, Path(path), expected_fingerprint=disk.fingerprint)
             verified = read_document(Path(path))
-        except (ConfigConflictError, ConfigSaveError, ConfigReadError,
-                OSError):
+        except Exception:
             self._clear()
             return self._error(request_id, 'launch_stale')
         if (verified.fingerprint != saved.fingerprint
