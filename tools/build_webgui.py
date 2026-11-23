@@ -208,7 +208,6 @@ def version_resource_text(version, identity_json):
         ('FileVersion', version),
         ('ProductVersion', version),
         ('ProductName', '2RPM'),
-        ('FileDescription', '2RPM Configuration GUI'),
     )
     strings = ',\n            '.join(
         f'StringStruct({name!r}, {value!r})' for name, value in entries)
