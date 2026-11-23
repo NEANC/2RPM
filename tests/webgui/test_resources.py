@@ -292,28 +292,36 @@ def test_register_preview_id_short_circuits_known_id(monkeypatch, tmp_path):
 
 
 def test_bridge_registers_preview_and_document_switch_clears(tmp_path):
-    """桥接从测试结果登记预览，文档切换后同一标识不可再取。"""
+    """桥接从连续轮询状态登记预览，文档切换后同一标识不可再取。"""
     resource = _build(tmp_path)
     preview_id = 'e1f2a3b4c5d60789'
     (tmp_path / 'shots' / f'{preview_id}.jpg').write_bytes(PNG_BYTES)
 
     class Dispatcher:
-        """返回带测试预览标识的固定状态。"""
+        """首次返回文档 a 的预览，随后返回文档 b 且不带结果。"""
+
+        def __init__(self):
+            self.version = 0
 
         def poll(self, after_version):
-            return {
-                'state_version': 1,
-                'state': {
+            self.version += 1
+            if self.version == 1:
+                state = {
                     'document': {'document_id': 'a', 'generation': 1},
                     'test': {'result': {'preview_id': preview_id}},
-                },
-            }
+                }
+            else:
+                state = {
+                    'document': {'document_id': 'b', 'generation': 1},
+                    'test': None,
+                }
+            return {'state_version': self.version, 'state': state}
 
     bridge = Bridge(Dispatcher(), resource)
     try:
         bridge.poll(0)
         assert bridge.preview(preview_id).startswith('data:image/jpeg;base64,')
-        resource.observe_document({'document_id': 'b', 'generation': 1})
+        bridge.poll(1)
         assert bridge.preview(preview_id) is None
     finally:
         resource.stop()

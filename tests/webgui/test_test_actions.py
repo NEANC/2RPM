@@ -535,6 +535,91 @@ def test_upload_rejects_relative_or_missing_image(
     uploaded.assert_not_called()
 
 
+def test_notify_accepts_legacy_channel_without_provider(monkeypatch, tmp_path):
+    """旧式无 provider 通道仍经解析器发送并报告实际渠道。"""
+    config = _config(channels=[{'serverchan': 'synthetic-key'}])
+    sent = []
+
+    def sender(snapshot, _key, **_kwargs):
+        """记录真实解析出的单通道并返回成功。"""
+        channel = snapshot['push']['push_channel_settings']['channels'][0]
+        sent.append(copy.deepcopy(channel))
+        return [('serverchan', True)]
+
+    monkeypatch.setattr(test_actions, 'send_notification', sender)
+
+    result = test_actions.run_test(_request(tmp_path, 'notify', config=config))
+
+    assert result.status == 'success'
+    assert sent[0]['provider'] == 'serverchan'
+    assert 'synthetic-key' in sent[0].values()
+    assert result.channels == [{
+        'index': 0, 'provider': 'serverchan', 'status': 'success',
+        'reason': ''}]
+    assert 'synthetic-key' not in repr(result)
+
+
+def test_notify_uses_fixed_message_for_disabled_invalid_template(
+        monkeypatch, tmp_path):
+    """用户模板关闭且含非法变量时仍逐通道发送固定测试消息。"""
+    config = _config(channels=[
+        {'provider': 'bark', 'key': 'first-key'},
+        {'provider': 'serverchan', 'sckey': 'second-key'},
+    ], template={
+        'enable': False, 'capture_screenshot': True,
+        'title': '{broken}', 'content': '<b>用户HTML</b> {unknown}'})
+    before = copy.deepcopy(config)
+    sent = []
+
+    def sender(snapshot, _key, **_kwargs):
+        """记录固定测试模板并返回成功。"""
+        template = snapshot['push']['templates']['on_end']
+        sent.append((template['title'], template['content']))
+        return [('ok', True)]
+
+    monkeypatch.setattr(test_actions, 'send_notification', sender)
+
+    result = test_actions.run_test(_request(tmp_path, 'notify', config=config))
+
+    assert result.status == 'success'
+    assert sent == [('2RPM推送测试', '这是一个测试，当你收到时表明一切正常。')] * 2
+    assert config == before
+    assert '<b>用户HTML</b>' not in repr(result)
+
+
+def test_upload_does_not_run_other_actions_or_rewrite_yaml(
+        monkeypatch, tmp_path):
+    """上传不截图、不通知、不清理、不监视、不执行外部动作，也不改 YAML。"""
+    import modules.monitor as monitor
+    import modules.screenshot.pipeline as pipeline
+    import modules.screenshot.retention as retention
+    import modules.utils as utils
+
+    yaml_path = tmp_path / 'config.yaml'
+    original = b'push:\n  templates: untouched\n'
+    yaml_path.write_bytes(original)
+    image = tmp_path / 'photo.png'
+    image.write_bytes(b'image-data')
+    config = _config()
+    before = copy.deepcopy(config)
+    monkeypatch.setattr(test_actions, 'upload_with_fallback', Mock(
+        return_value=UploadResult(
+            True, 'wmimg', 'https://images.example/photo.png', (), ())))
+    for module, name in (
+            (test_actions, 'capture'), (test_actions, 'send_notification'),
+            (retention, 'cleanup_retention'), (monitor, 'monitor_processes'),
+            (utils, 'run_external_action'), (pipeline, 'capture')):
+        monkeypatch.setattr(module, name, _forbidden)
+
+    result = test_actions.run_test(_request(tmp_path, 'upload', {
+        'image_path': str(image), 'host': {'provider': 'wmimg'}}, config=config))
+
+    assert result.status == 'success'
+    assert result.upload_url == 'https://images.example/photo.png'
+    assert yaml_path.read_bytes() == original
+    assert config == before
+
+
 def test_upload_real_registry_calls_only_selected_host(
         monkeypatch, tmp_path):
     """真实注册表分发只调用所选图床，失败也不尝试其他图床。"""
@@ -563,7 +648,7 @@ def test_upload_rejects_image_host_error(monkeypatch, tmp_path):
     image = tmp_path / 'image.jpg'
     image.write_bytes(b'image-data')
 
-    def fail(_bytes, _name, _hosts, **_kwargs):
+    def fail(_bytes, _name, _token, _options, **_kwargs):
         raise ImageHostError('upload_failed', '')
 
     monkeypatch.setitem(registry.UPLOADERS, 'wmimg', fail)
