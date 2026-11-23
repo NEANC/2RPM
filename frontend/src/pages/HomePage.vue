@@ -2,7 +2,6 @@
 import { computed, ref } from 'vue'
 
 import { BridgeError, type BridgeClient } from '../bridge/client'
-import NumberInput from '../components/NumberInput.vue'
 import RawInput from '../components/RawInput.vue'
 import { useDraft } from '../composables/useDraft'
 
@@ -57,9 +56,10 @@ async function save(): Promise<void> {
       <p class="hint">
         输入会按顺序提交给后端确认；保存节奏由后端调度，页面不自行计时。
       </p>
-      <NumberInput
+      <RawInput
         label="最大日志文件数量"
         field="log.max_log_files"
+        inputmode="numeric"
         :model-value="maxFilesText"
         @input="maxFiles.setInput"
         @compositionstart="maxFiles.beginComposition"

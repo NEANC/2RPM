@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import RawInput from './RawInput.vue'
+
 defineProps<{
   modelValue: string
   label: string
@@ -11,29 +13,17 @@ const emit = defineEmits<{
   (event: 'compositionstart'): void
   (event: 'compositionend', value: string): void
 }>()
-
-function onInput(event: Event): void {
-  emit('input', (event.target as HTMLInputElement).value)
-}
-
-function onCompositionEnd(event: CompositionEvent): void {
-  emit('compositionend', (event.target as HTMLInputElement).value)
-}
 </script>
 
 <template>
-  <label class="field">
-    <span class="field-label">{{ label }}</span>
-    <input
-      class="control"
-      type="text"
-      inputmode="numeric"
-      :data-field="field"
-      :value="modelValue"
-      :disabled="disabled"
-      @input="onInput"
-      @compositionstart="emit('compositionstart')"
-      @compositionend="onCompositionEnd"
-    />
-  </label>
+  <RawInput
+    :model-value="modelValue"
+    :label="label"
+    :field="field"
+    :disabled="disabled"
+    inputmode="numeric"
+    @input="emit('input', $event)"
+    @compositionstart="emit('compositionstart')"
+    @compositionend="emit('compositionend', $event)"
+  />
 </template>

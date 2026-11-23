@@ -3,6 +3,7 @@ defineProps<{
   modelValue: string
   label: string
   field: string
+  inputmode?: 'text' | 'numeric'
   disabled?: boolean
 }>()
 
@@ -27,6 +28,7 @@ function onCompositionEnd(event: CompositionEvent): void {
     <input
       class="control"
       type="text"
+      :inputmode="inputmode ?? 'text'"
       :data-field="field"
       :value="modelValue"
       :disabled="disabled"
