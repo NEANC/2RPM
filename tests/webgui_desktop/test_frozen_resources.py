@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+# -_- coding: utf-8 -_-
+"""冻结 GUI 资源与生命周期：PE 子系统、配对身份、解包与冷启动。"""
+
+import io
+import subprocess
+import time
+
+from desktop_support import GUI_TITLE
+from desktop_support import IMAGE_SUBSYSTEM_CONSOLE
+from desktop_support import IMAGE_SUBSYSTEM_WINDOWS_GUI
+from desktop_support import MeiSampler
+from desktop_support import conhost_children
+from desktop_support import has_attached_console
+from desktop_support import mei_dirs
+from desktop_support import new_mei_dirs
+from desktop_support import pe_subsystem
+from desktop_support import post_close
+from desktop_support import record_metric
+from desktop_support import restricted_env
+from desktop_support import terminate
+from desktop_support import unexpected_runtime_children
+from desktop_support import wait_exit
+from desktop_support import wait_for_window
+from desktop_support import webview_children
+from desktop_support import window_owner
+from modules.config import _make_write_yaml
+from modules.config import get_default_config
+from modules.webgui.build_identity import read_identity_resource
+
+
+def _write_clean_config(path):
+    """写入一份可被冻结 GUI 直接打开的完整配置。
+
+    Args:
+        path: 目标配置文件路径。
+    """
+    stream = io.StringIO()
+    _make_write_yaml().dump(
+        get_default_config(for_file_creation=True), stream)
+    path.write_text(stream.getvalue(), encoding='utf-8')
+
+
+def _launch_gui(executable, cwd, arguments=()):
+    """以收敛环境启动冻结 GUI，不重定向到管道。
+
+    Args:
+        executable: GUI 可执行文件路径。
+        cwd: 无关工作目录。
+        arguments: 附加参数序列。
+
+    Returns:
+        subprocess.Popen: 已启动的 GUI 进程。
+    """
+    return subprocess.Popen(
+        [str(executable), *arguments], cwd=str(cwd), env=restricted_env(),
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL)
+
+
+def _wait_mei_cleared(baseline, timeout=5.0):
+    """等待本次启动的解包目录被清理。
+
+    Args:
+        baseline: 启动前的解包目录集合。
+        timeout: 最长等待秒数。
+
+    Returns:
+        set: 仍未清理的解包目录。
+    """
+    deadline = time.monotonic() + timeout
+    remaining = new_mei_dirs(baseline)
+    while remaining and time.monotonic() < deadline:
+        time.sleep(0.1)
+        remaining = new_mei_dirs(baseline)
+    return remaining
+
+
+def test_pair_identities_and_subsystems(paired_package):
+    gui = paired_package['gui']
+    cli = paired_package['cli']
+
+    assert pe_subsystem(gui) == IMAGE_SUBSYSTEM_WINDOWS_GUI
+    assert pe_subsystem(cli) == IMAGE_SUBSYSTEM_CONSOLE
+
+    gui_identity = read_identity_resource(gui)
+    cli_identity = read_identity_resource(cli)
+    assert gui_identity is not None and cli_identity is not None
+    assert gui_identity == cli_identity
+    assert gui_identity == paired_package['identity']
+    assert gui_identity.tool == 'PyInstaller'
+
+
+def test_frozen_gui_loads_dist_from_copied_package(paired_package):
+    gui = paired_package['gui']
+    cwd = paired_package['cwd']
+    baseline = mei_dirs()
+    sampler = MeiSampler(baseline)
+    sampler.start()
+    started = time.monotonic()
+    process = _launch_gui(gui, cwd)
+    try:
+        hwnd, _ = wait_for_window(
+            process.pid, GUI_TITLE, timeout=20.0, require_webview2=True)
+        cold_ms = (time.monotonic() - started) * 1000
+        assert hwnd is not None, '冻结 GUI 未在 20s 内显示窗口与 WebView2'
+        assert webview_children(process.pid), '未出现 msedgewebview2 子进程'
+        assert not unexpected_runtime_children(process.pid), (
+            f'进程树出现解释器或开发服务器：{unexpected_runtime_children(process.pid)}')
+        sampler.stop()
+
+        record_metric('gui_cold_start_ms', round(cold_ms, 1))
+        record_metric('gui_exe_bytes', gui.stat().st_size)
+        record_metric('gui_mei_peak_bytes', sampler.peak)
+        record_metric('gui_webview_processes', len(webview_children(process.pid)))
+
+        assert post_close(hwnd), 'WM_CLOSE 投递失败'
+        assert wait_exit(process, 15.0), '空草稿关闭未在 15s 内退出'
+
+        remaining = _wait_mei_cleared(baseline)
+        record_metric('gui_mei_remaining_after_empty_close', len(remaining))
+        assert not remaining, f'空草稿退出后未清理解包目录：{remaining}'
+    finally:
+        terminate(process)
+        sampler.stop()
+
+
+def test_frozen_gui_windowed_has_no_attached_console(paired_package):
+    gui = paired_package['gui']
+    cwd = paired_package['cwd']
+    config = cwd / '干净 配置.yaml'
+    _write_clean_config(config)
+    baseline = mei_dirs()
+    process = _launch_gui(gui, cwd, ('-c', str(config)))
+    try:
+        hwnd, _ = wait_for_window(
+            process.pid, GUI_TITLE, timeout=20.0, require_webview2=True)
+        assert hwnd is not None, '干净配置的冻结 GUI 未显示窗口'
+        assert pe_subsystem(gui) == IMAGE_SUBSYSTEM_WINDOWS_GUI
+        assert conhost_children(process.pid) == [], '窗口进程出现 conhost 子进程'
+        app_pid = window_owner(hwnd)
+        assert has_attached_console(app_pid) is False, '窗口进程附加了控制台'
+
+        assert post_close(hwnd), 'WM_CLOSE 投递失败'
+        assert wait_exit(process, 15.0), '干净配置关闭未在 15s 内退出'
+    finally:
+        terminate(process)
+
+    remaining = _wait_mei_cleared(baseline)
+    record_metric('gui_mei_remaining_after_exit', len(remaining))
+    assert not remaining, f'退出后未清理解包目录：{remaining}'
