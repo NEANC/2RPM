@@ -141,20 +141,26 @@ export function createClient(api: BridgeApi): BridgeClient {
     return run
   }
 
+  function sameDocument(left: DocumentKey, right: DocumentKey): boolean {
+    return left.document_id === right.document_id
+      && left.generation === right.generation
+  }
+
   function nextEditSeq(document: DocumentKey): number {
-    if (editDocument === null
-        || editDocument.document_id !== document.document_id
-        || editDocument.generation !== document.generation) {
+    if (editDocument === null || !sameDocument(editDocument, document)) {
       // 新身份从 1 重新连续编号；序号在任务执行时按当前文档分配。
       editDocument = document
       editSeq = 0
     }
-    editSeq += 1
-    return editSeq
+    return editSeq + 1
   }
 
-  function syncEditCursor(snapshot: StateView): void {
-    // 后端只在成功编辑后推进 acknowledged_seq；被拒后必须回退到该序号。
+  function applyEditReply(snapshot: StateView): void {
+    if (editDocument !== null && sameDocument(editDocument, snapshot.document)) {
+      // 同文档只前进不回退，避免更旧回复让下一笔序号重复。
+      editSeq = Math.max(editSeq, snapshot.acknowledged_seq)
+      return
+    }
     editDocument = snapshot.document
     editSeq = snapshot.acknowledged_seq
   }
@@ -193,17 +199,10 @@ export function createClient(api: BridgeApi): BridgeClient {
         field,
         raw,
       }
-      try {
-        const reply = parseReply(await api.dispatch(command))
-        syncEditCursor(reply.state)
-        applyState(reply.state)
-        return reply
-      } catch (error) {
-        if (state.value !== null) {
-          syncEditCursor(state.value)
-        }
-        throw error
-      }
+      const reply = parseReply(await api.dispatch(command))
+      applyEditReply(reply.state)
+      applyState(reply.state)
+      return reply
     })
     return job.finally(() => {
       pendingEdits.value = Math.max(0, pendingEdits.value - 1)

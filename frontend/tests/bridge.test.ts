@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { BridgeError, createClient, waitForBridge } from '../src/bridge/client'
+import { isDocumentKey } from '../src/bridge/contracts'
 import type { BridgeCommand, FieldRef, Reply, StateView } from '../src/bridge/contracts'
 
 const FIELD: FieldRef = { path: ['log', 'max_log_files'], item_id: null }
@@ -340,5 +341,38 @@ describe('桥接客户端', () => {
     const sequences = calls.map(
       (call) => (call as { edit_seq: number }).edit_seq)
     expect(sequences).toEqual([1, 2, 2])
+  })
+
+  it('同文档更旧回复不会让编辑序号回退', async () => {
+    const calls: BridgeCommand[] = []
+    let version = 1
+    const api = {
+      dispatch: async (command: BridgeCommand) => {
+        calls.push(command)
+        const edit = command as { edit_seq: number }
+        version += 1
+        return replyFor(command, state({
+          acknowledged_seq: edit.edit_seq === 2 ? 0 : edit.edit_seq,
+          state_version: version,
+        }))
+      },
+      poll: async () => ({ state_version: version, state: state() }),
+    }
+    const client = createClient(api)
+
+    await client.pollOnce()
+    await client.sendEdit(FIELD, '1')
+    await client.sendEdit(FIELD, '2')
+    await client.sendEdit(FIELD, '3')
+
+    const sequences = calls.map(
+      (call) => (call as { edit_seq: number }).edit_seq)
+    expect(sequences).toEqual([1, 2, 2])
+  })
+
+  it('文档身份校验拒绝小数代次与空 ID', () => {
+    expect(isDocumentKey({ document_id: 'doc', generation: 1.5 })).toBe(false)
+    expect(isDocumentKey({ document_id: '', generation: 1 })).toBe(false)
+    expect(isDocumentKey({ document_id: 'doc', generation: 1 })).toBe(true)
   })
 })

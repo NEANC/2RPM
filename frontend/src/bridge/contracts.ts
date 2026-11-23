@@ -66,7 +66,8 @@ export function isDocumentKey(value: unknown): value is DocumentKey {
   }
   const candidate = value as Record<string, unknown>
   return typeof candidate.document_id === 'string'
-    && typeof candidate.generation === 'number'
+    && candidate.document_id !== ''
+    && Number.isInteger(candidate.generation)
 }
 
 export interface FieldRef {
