@@ -482,3 +482,37 @@ def test_pipe_inheritance_failure_releases_parent_handles(
     transport.start(_request())
 
     assert _reaped(results, done).status == 'success'
+
+
+def test_terminate_escalates_to_kill():
+    transport = WorkerTransport(grace_seconds=0.1)
+    calls = []
+
+    class FakeProcess:
+        """记录 terminate/wait/kill 顺序的进程替身。"""
+
+        def terminate(self):
+            calls.append('terminate')
+
+        def wait(self, timeout=None):
+            calls.append(('wait', timeout))
+            if timeout is not None and 'kill' not in calls:
+                raise subprocess.TimeoutExpired('worker', timeout)
+            return 1
+
+        def kill(self):
+            calls.append('kill')
+
+    transport._terminate(FakeProcess())
+
+    assert calls == [
+        'terminate', ('wait', 0.1), 'kill', ('wait', None)]
+
+
+def test_cancel_before_start_is_noop(make_transport):
+    transport, results, done = make_transport('echo')
+
+    transport.cancel(REQUEST_ID)
+    transport.start(_request())
+
+    assert _reaped(results, done).status == 'success'
