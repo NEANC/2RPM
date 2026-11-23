@@ -1,0 +1,315 @@
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+
+import App from '../src/App.vue'
+import appCss from '../src/styles/app.css?raw'
+import type { BridgeCommand, Reply, StateView } from '../src/bridge/contracts'
+
+const wrappers: VueWrapper[] = []
+
+const STATUS_CASES: ReadonlyArray<[string, string]> = [
+  ['saved', '已保存'],
+  ['dirty', '未保存'],
+  ['saving', '保存中'],
+  ['failed', '保存失败'],
+  ['conflict', '外部冲突'],
+  ['unreadable', '磁盘版本未载入'],
+]
+
+function state(overrides: Partial<StateView> = {}): StateView {
+  return {
+    document: { document_id: 'doc-1', generation: 1 },
+    revision: 0,
+    acknowledged_seq: 0,
+    state_version: 1,
+    raw: { 'log.max_log_files': '15' },
+    rows: {},
+    items: {},
+    sensitive: [],
+    dirty: false,
+    save_status: 'saved',
+    conflict: null,
+    diagnostics: [],
+    transaction: null,
+    test: null,
+    ...overrides,
+  }
+}
+
+function transaction(overrides: Record<string, unknown> = {}) {
+  return {
+    id: 'tx-1',
+    kind: 'close',
+    document: { document_id: 'doc-1', generation: 1 },
+    revision: 1,
+    phase: 'awaiting_choice',
+    choice: null,
+    expected_fingerprint: null,
+    options: ['save', 'discard', 'cancel'],
+    path: null,
+    ...overrides,
+  }
+}
+
+function replyFor(command: BridgeCommand, next: StateView): Reply {
+  return {
+    request_id: command.request_id,
+    status: 'ok',
+    code: 'completed',
+    state: next,
+  }
+}
+
+async function mountApp(api: {
+  dispatch: (command: BridgeCommand) => Promise<unknown>
+  poll: (afterVersion: number) => Promise<unknown>
+}) {
+  window.pywebview = { api }
+  const wrapper = mount(App)
+  wrappers.push(wrapper)
+  await flushPromises()
+  return wrapper
+}
+
+function statusText(wrapper: VueWrapper) {
+  return wrapper.find('.status-state').text()
+}
+
+function numberInput(wrapper: VueWrapper) {
+  return wrapper.find('input[data-field="log.max_log_files"]')
+}
+
+afterEach(() => {
+  while (wrappers.length > 0) {
+    wrappers.pop()?.unmount()
+  }
+  delete window.pywebview
+  vi.useRealTimers()
+  vi.restoreAllMocks()
+})
+
+describe('最小纵向链路', () => {
+  it('编辑真实字段后显示未保存，保存失败后显示保存失败', async () => {
+    let current = state()
+    const dispatch = vi.fn(async (command: BridgeCommand) => {
+      if (command.type === 'edit') {
+        current = state({
+          state_version: 2,
+          acknowledged_seq: 1,
+          raw: { 'log.max_log_files': String(command.raw) },
+          dirty: true,
+          save_status: 'dirty',
+        })
+        return replyFor(command, current)
+      }
+      current = state({
+        state_version: 3,
+        acknowledged_seq: 1,
+        raw: { 'log.max_log_files': '30' },
+        dirty: true,
+        save_status: 'failed',
+      })
+      return {
+        request_id: command.request_id,
+        status: 'error',
+        code: 'save_failed',
+        state: current,
+      }
+    })
+    const wrapper = await mountApp({
+      dispatch,
+      poll: async () => ({ state_version: current.state_version, state: current }),
+    })
+
+    expect((numberInput(wrapper).element as HTMLInputElement).value).toBe('15')
+    await numberInput(wrapper).setValue('30')
+    await flushPromises()
+    expect(statusText(wrapper)).toBe('未保存')
+
+    await wrapper.find('button[data-action="save"]').trigger('click')
+    await flushPromises()
+    expect(statusText(wrapper)).toBe('保存失败')
+  })
+
+  it('冲突提示可见且状态栏显示外部冲突', async () => {
+    const conflictState = state({
+      state_version: 2,
+      save_status: 'conflict',
+      dirty: true,
+      conflict: { code: 'external_change', message: '磁盘文件已被外部修改。' },
+      transaction: transaction({
+        kind: 'conflict',
+        options: ['reload', 'save_as', 'defer'],
+        expected_fingerprint: 'abc',
+      }),
+    })
+    const wrapper = await mountApp({
+      dispatch: async (command) => replyFor(command, conflictState),
+      poll: async () => ({ state_version: 2, state: conflictState }),
+    })
+
+    expect(statusText(wrapper)).toBe('外部冲突')
+    const dialog = wrapper.find('.modal')
+    expect(dialog.exists()).toBe(true)
+    expect(dialog.text()).toContain('外部冲突')
+    expect(dialog.text()).toContain('磁盘文件已被外部修改。')
+  })
+
+  it('退出确认可见且取消通过桥接确认', async () => {
+    const closeState = state({
+      state_version: 2,
+      dirty: true,
+      save_status: 'dirty',
+      transaction: transaction(),
+    })
+    const dispatch = vi.fn(async (command: BridgeCommand) =>
+      replyFor(command, state({ state_version: 3 })))
+    const wrapper = await mountApp({
+      dispatch,
+      poll: async () => ({ state_version: 2, state: closeState }),
+    })
+
+    const dialog = wrapper.find('.modal')
+    expect(dialog.text()).toContain('退出确认')
+
+    const cancel = dialog.findAll('button').find((button) => button.text() === '取消')
+    expect(cancel).toBeDefined()
+    await cancel!.trigger('click')
+    await flushPromises()
+
+    const confirm = dispatch.mock.calls
+      .map((call) => call[0] as BridgeCommand)
+      .find((command) => command.type === 'confirm') as {
+        transaction_id: string
+        choice: string
+        document: { document_id: string }
+        revision: number
+      }
+    expect(confirm.transaction_id).toBe('tx-1')
+    expect(confirm.choice).toBe('cancel')
+    expect(confirm.document.document_id).toBe('doc-1')
+    expect(confirm.revision).toBe(1)
+  })
+
+  it('不绘制窗口按钮与拖动区，状态栏独占一行', async () => {
+    const wrapper = await mountApp({
+      dispatch: async (command) => replyFor(command, state()),
+      poll: async () => ({ state_version: 1, state: state() }),
+    })
+
+    expect(wrapper.find('.window-controls').exists()).toBe(false)
+    expect(wrapper.find('[data-drag-region]').exists()).toBe(false)
+    const labels = wrapper.findAll('button').map((button) => button.text())
+    expect(labels).not.toContain('最小化')
+    expect(labels).not.toContain('最大化')
+    expect(labels).not.toContain('还原')
+    expect(labels).not.toContain('关闭')
+
+    expect(wrapper.find('.app-shell + .status-bar').exists()).toBe(true)
+    expect(wrapper.find('.status-bar button').exists()).toBe(false)
+
+    const css = appCss
+    expect(css).toMatch(/\.status-bar\s*\{[^}]*flex:\s*0 0 auto/)
+    expect(css).toMatch(/\.content\s*\{[^}]*overflow-y:\s*auto/)
+    expect(css).not.toContain('-webkit-app-region')
+    expect(css).not.toContain('backdrop-filter')
+  })
+
+  it.each(STATUS_CASES)('状态栏映射后端状态 %s', async (code, label) => {
+    const wrapper = await mountApp({
+      dispatch: async (command) => replyFor(command, state({ save_status: code })),
+      poll: async () => ({
+        state_version: 1,
+        state: state({ save_status: code }),
+      }),
+    })
+
+    expect(statusText(wrapper)).toBe(label)
+  })
+
+  it.each(STATUS_CASES)(
+    '未确认输入只把已保存降级为未保存（%s）',
+    async (code, label) => {
+      const dispatch = vi.fn(() => new Promise<never>(() => {}))
+      const wrapper = await mountApp({
+        dispatch,
+        poll: async () => ({
+          state_version: 1,
+          state: state({ save_status: code }),
+        }),
+      })
+
+      await numberInput(wrapper).setValue('99')
+      await flushPromises()
+
+      expect(statusText(wrapper)).toBe(code === 'saved' ? '未保存' : label)
+    })
+
+  it.each(STATUS_CASES)(
+    '中文组合输入只把已保存降级为未保存（%s）',
+    async (code, label) => {
+      const wrapper = await mountApp({
+        dispatch: async (command) => replyFor(command, state({ save_status: code })),
+        poll: async () => ({
+          state_version: 1,
+          state: state({ save_status: code }),
+        }),
+      })
+
+      await numberInput(wrapper).trigger('compositionstart')
+      await flushPromises()
+
+      expect(statusText(wrapper)).toBe(code === 'saved' ? '未保存' : label)
+    })
+
+  it('文件信息只在身份切换成功后更新', async () => {
+    const scripts: StateView[] = [
+      state({ state_version: 1 }),
+      state({
+        state_version: 2,
+        transaction: transaction({
+          kind: 'save_as',
+          options: ['cancel'],
+          phase: 'awaiting_path',
+          path: 'D:\\Configs\\2RPM\\custom.yaml',
+        }),
+      }),
+      state({
+        state_version: 3,
+        document: { document_id: 'doc-2', generation: 1 },
+      }),
+    ]
+    let index = 0
+    const wrapper = await mountApp({
+      dispatch: async (command) => replyFor(command, scripts[0]),
+      poll: async () => {
+        const next = scripts[Math.min(index, scripts.length - 1)]
+        index += 1
+        return { state_version: next.state_version, state: next }
+      },
+    })
+
+    expect(wrapper.find('.status-file').text()).toBe('未保存的新配置')
+
+    await (wrapper.vm as unknown as { refresh: () => Promise<void> }).refresh()
+    await flushPromises()
+    expect(wrapper.find('.status-file').text()).toBe('未保存的新配置')
+
+    await (wrapper.vm as unknown as { refresh: () => Promise<void> }).refresh()
+    await flushPromises()
+    expect(wrapper.find('.status-file').text()).toBe('custom.yaml')
+    expect(wrapper.find('.status-file').attributes('title'))
+      .toBe('D:\\Configs\\2RPM\\custom.yaml')
+  })
+
+  it('桥接缺失时显示可见提示', async () => {
+    vi.useFakeTimers()
+    const wrapper = mount(App)
+    wrappers.push(wrapper)
+    await vi.advanceTimersByTimeAsync(1200)
+    vi.useRealTimers()
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('无法连接本地桥接')
+  })
+})
