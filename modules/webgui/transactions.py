@@ -193,6 +193,9 @@ class Transactions:
             return self._error(command.request_id, 'stale_revision')
         if command.choice not in active.options:
             return self._error(command.request_id, 'unexpected_choice')
+        if (active.kind == 'conflict' and session.test_active
+                and command.choice != 'defer'):
+            return self._error(command.request_id, 'test_active')
         active.choice = command.choice
         session.touch()
         return self._advance(command.request_id)
