@@ -696,6 +696,7 @@ class TestService:
                 or result.document != request.document
                 or result.revision != request.revision):
             self._active = None
+            self._session.notify(STALE_NOTICE, STALE_MESSAGE)
             self._refresh()
             return
         status = (
