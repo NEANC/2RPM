@@ -10,7 +10,7 @@ import type { FieldRef, InputValue, RawValue } from '../bridge/contracts'
 export interface Draft {
   readonly value: Ref<RawValue>
   readonly error: Ref<string | null>
-  setInput(raw: string): void
+  setInput(raw: string | boolean): void
   beginComposition(): void
   endComposition(raw: string): void
   commit(): Promise<void>
@@ -88,7 +88,7 @@ export function useDraft(field: FieldRef, client: BridgeClient): Draft {
     return job
   }
 
-  function setInput(raw: string): void {
+  function setInput(raw: string | boolean): void {
     value.value = raw
     error.value = null
     if (client.composing.value) {

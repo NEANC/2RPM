@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, ref, shallowRef } from 'vue'
 
 import {
   BRIDGE_MISSING_MESSAGE,
+  BridgeError,
   createClient,
   waitForBridge,
   type BridgeClient,
@@ -13,7 +14,14 @@ import type {
   TransactionView,
 } from './bridge/contracts'
 import ConfirmDialog from './components/ConfirmDialog.vue'
+import ExternalPage from './pages/ExternalPage.vue'
 import HomePage from './pages/HomePage.vue'
+import LogsPage from './pages/LogsPage.vue'
+import MonitorPage from './pages/MonitorPage.vue'
+import PushPage from './pages/PushPage.vue'
+import ScreenshotPage from './pages/ScreenshotPage.vue'
+import SettingsPage from './pages/SettingsPage.vue'
+import { activePage, pageModalOpen } from './shell'
 
 const SAVE_STATUS_LABELS: Record<string, string> = {
   saved: '已保存',
@@ -24,31 +32,10 @@ const SAVE_STATUS_LABELS: Record<string, string> = {
   unreadable: '磁盘版本未载入',
 }
 
-const PAGE_TITLES: Record<string, string> = {
-  home: '主页',
-  monitor: '监视设置',
-  screenshot: '截图设置',
-  push: '推送设置',
-  external: '外部程序设置',
-  logs: '日志设置',
-  settings: '设置',
-}
-
 const client = shallowRef<BridgeClient | null>(null)
 const bridgeMissing = ref(false)
-const activePage = ref('home')
-const theme = ref<'dark' | 'light'>(resolveTheme())
-
-function resolveTheme(): 'dark' | 'light' {
-  if (typeof window !== 'undefined'
-      && typeof window.matchMedia === 'function') {
-    const media = window.matchMedia('(prefers-color-scheme: light)')
-    if (media !== null && media !== undefined) {
-      return media.matches ? 'light' : 'dark'
-    }
-  }
-  return 'dark'
-}
+const configOpen = ref(true)
+const shellNotice = ref('')
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -92,7 +79,13 @@ const state = computed<StateView | null>(
 const documentPath = computed(() => state.value?.path ?? '')
 const documentLabel = computed(() => (
   documentPath.value === '' ? '未保存的新配置' : baseName(documentPath.value)))
-const pageTitle = computed(() => PAGE_TITLES[activePage.value] ?? '主页')
+const theme = computed<'dark' | 'light'>(() => {
+  const pageData = state.value?.page_data ?? {}
+  const preferences = isRecord(pageData.preferences)
+    ? pageData.preferences
+    : {}
+  return preferences.theme === 'light' ? 'light' : 'dark'
+})
 const statusCode = computed(() => state.value?.save_status ?? 'dirty')
 const statusLabel = computed(() => {
   if (statusCode.value === 'saved'
@@ -116,6 +109,7 @@ const dialogMessage = computed(() => {
 })
 
 onMounted(async () => {
+  window.addEventListener('keydown', onKeydown)
   const api = await waitForBridge()
   if (api === null) {
     bridgeMissing.value = true
@@ -128,6 +122,7 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  window.removeEventListener('keydown', onKeydown)
   client.value?.stopPolling()
 })
 
@@ -137,6 +132,44 @@ async function onConfirm(choice: string): Promise<void> {
     return
   }
   await client.value.confirm(active, choice)
+}
+
+async function saveNow(): Promise<void> {
+  if (client.value === null) {
+    return
+  }
+  shellNotice.value = ''
+  try {
+    const reply = await client.value.runAction('save')
+    if (reply.status !== 'ok') {
+      shellNotice.value = '保存未完成，请按状态栏提示处理。'
+    }
+  } catch (cause) {
+    shellNotice.value = cause instanceof BridgeError
+      ? cause.message
+      : '操作未完成，请稍后重试。'
+  }
+}
+
+function onKeydown(event: KeyboardEvent): void {
+  if (!event.ctrlKey || event.altKey || event.shiftKey || event.metaKey
+      || event.key.toLowerCase() !== 's') {
+    return
+  }
+  event.preventDefault()
+  const active = client.value
+  if (active === null) {
+    return
+  }
+  if (active.composing.value) {
+    shellNotice.value = '请先完成输入'
+    return
+  }
+  if (transaction.value !== null || pageModalOpen.value) {
+    shellNotice.value = '请先处理当前对话框'
+    return
+  }
+  void saveNow()
 }
 </script>
 
@@ -154,52 +187,64 @@ async function onConfirm(choice: string): Promise<void> {
         >
           主页
         </button>
-        <div class="nav-group">配置</div>
-        <button
-          class="nav-item"
-          :class="{ active: activePage === 'monitor' }"
-          data-page="monitor"
-          type="button"
-          @click="activePage = 'monitor'"
-        >
-          监视设置
-        </button>
-        <button
-          class="nav-item"
-          :class="{ active: activePage === 'screenshot' }"
-          data-page="screenshot"
-          type="button"
-          @click="activePage = 'screenshot'"
-        >
-          截图设置
-        </button>
-        <button
-          class="nav-item"
-          :class="{ active: activePage === 'push' }"
-          data-page="push"
-          type="button"
-          @click="activePage = 'push'"
-        >
-          推送设置
-        </button>
-        <button
-          class="nav-item"
-          :class="{ active: activePage === 'external' }"
-          data-page="external"
-          type="button"
-          @click="activePage = 'external'"
-        >
-          外部程序设置
-        </button>
-        <button
-          class="nav-item"
-          :class="{ active: activePage === 'logs' }"
-          data-page="logs"
-          type="button"
-          @click="activePage = 'logs'"
-        >
-          日志设置
-        </button>
+        <div class="nav-group-wrap" data-config-group>
+          <button
+            class="nav-group-toggle"
+            type="button"
+            :aria-expanded="configOpen"
+            @click="configOpen = !configOpen"
+          >
+            <span class="nav-group-arrow">{{ configOpen ? '▾' : '▸' }}</span>
+            配置
+          </button>
+          <div v-show="configOpen" class="nav-group-items">
+            <button
+              class="nav-item"
+              :class="{ active: activePage === 'monitor' }"
+              data-page="monitor"
+              type="button"
+              @click="activePage = 'monitor'"
+            >
+              监视设置
+            </button>
+            <button
+              class="nav-item"
+              :class="{ active: activePage === 'screenshot' }"
+              data-page="screenshot"
+              type="button"
+              @click="activePage = 'screenshot'"
+            >
+              截图设置
+            </button>
+            <button
+              class="nav-item"
+              :class="{ active: activePage === 'push' }"
+              data-page="push"
+              type="button"
+              @click="activePage = 'push'"
+            >
+              推送设置
+            </button>
+            <button
+              class="nav-item"
+              :class="{ active: activePage === 'external' }"
+              data-page="external"
+              type="button"
+              @click="activePage = 'external'"
+            >
+              外部程序设置
+            </button>
+            <button
+              class="nav-item"
+              :class="{ active: activePage === 'logs' }"
+              data-page="logs"
+              type="button"
+              @click="activePage = 'logs'"
+            >
+              日志设置
+            </button>
+          </div>
+        </div>
         <button
           class="nav-item nav-bottom"
           :class="{ active: activePage === 'settings' }"
@@ -211,17 +256,44 @@ async function onConfirm(choice: string): Promise<void> {
         </button>
       </aside>
       <main class="content">
+        <p v-if="shellNotice" class="shell-notice" role="status">
+          {{ shellNotice }}
+        </p>
         <HomePage
           v-if="client !== null"
           v-show="activePage === 'home'"
           :client="client"
         />
-        <section v-if="activePage !== 'home'" class="page">
-          <header class="page-heading">
-            <h1>{{ pageTitle }}</h1>
-          </header>
-          <p class="hint">该页面将在后续版本提供。</p>
-        </section>
+        <MonitorPage
+          v-if="client !== null"
+          v-show="activePage === 'monitor'"
+          :client="client"
+        />
+        <ScreenshotPage
+          v-if="client !== null"
+          v-show="activePage === 'screenshot'"
+          :client="client"
+        />
+        <PushPage
+          v-if="client !== null"
+          v-show="activePage === 'push'"
+          :client="client"
+        />
+        <ExternalPage
+          v-if="client !== null"
+          v-show="activePage === 'external'"
+          :client="client"
+        />
+        <LogsPage
+          v-if="client !== null"
+          v-show="activePage === 'logs'"
+          :client="client"
+        />
+        <SettingsPage
+          v-if="client !== null"
+          v-show="activePage === 'settings'"
+          :client="client"
+        />
         <p v-if="bridgeMissing" class="bridge-notice" role="alert">
           {{ BRIDGE_MISSING_MESSAGE }}
         </p>
