@@ -687,7 +687,8 @@ class Session:
                      or command.name in ('save', 'close'))):
             return self._error(command.request_id, 'test_busy')
         if command.name in _TEST_ACTIONS:
-            if self._transactions.active is not None:
+            if (self._transactions.active is not None
+                    and command.name != 'cancel_test'):
                 return self._error(command.request_id, 'busy')
             return self._test_service.handle(command)
         if (self.test_active

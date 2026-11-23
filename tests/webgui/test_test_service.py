@@ -490,6 +490,31 @@ def test_conflict_menu_restricts_choices_while_test_active(h):
     assert h.state.test['active'] is True
 
 
+def test_cancel_test_allowed_while_conflict_menu_active(h):
+    h.action('set_preferences', auto_save=False)
+    h.start_test('capture')
+    request = h.session.test_service.request
+    h.edit('log.max_log_files', '16')
+    h.external_write(_changed_text(h))
+    h.advance(1000)
+    assert h.transaction['kind'] == 'conflict'
+
+    cancelling = h.action('cancel_test')
+
+    assert cancelling.status == 'ok'
+    assert cancelling.code == 'cancelling'
+    assert h.worker.cancelled == [request.request_id]
+    assert h.transaction['kind'] == 'conflict'
+    assert h.state.test['stage'] == 'reaping'
+    assert h.state.test['active'] is True
+
+    h.reap('success')
+
+    assert h.state.test['active'] is False
+    assert h.state.test['result']['status'] == 'cancelled'
+    assert h.transaction['kind'] == 'conflict'
+
+
 def test_external_reload_clears_previous_result(h):
     h.start_test('capture')
     h.reap('success', preview_id='preview-old')
