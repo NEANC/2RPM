@@ -1,9 +1,223 @@
 <script setup lang="ts">
-import type { BridgeClient } from '../bridge/client'
+import { computed, onBeforeUnmount, ref } from 'vue'
 
-defineProps<{
+import { BridgeError, type BridgeClient } from '../bridge/client'
+import type { ActionName, RawValue } from '../bridge/contracts'
+import ChannelRow from '../components/ChannelRow.vue'
+import EventRow from '../components/EventRow.vue'
+import RawInput from '../components/RawInput.vue'
+import ReorderList from '../components/ReorderList.vue'
+import { useDraft, type Draft } from '../composables/useDraft'
+import { pageModalOpen } from '../shell'
+
+interface CatalogField {
+  name: string
+  required: boolean
+  secret: boolean
+  label: string
+}
+
+interface CatalogEntry {
+  provider: string
+  label: string
+  fields: CatalogField[]
+}
+
+interface VariableOption {
+  name: string
+  label: string
+}
+
+const props = defineProps<{
   client: BridgeClient
 }>()
+
+const CHANNEL_KEY = 'push.push_channel_settings.channels'
+const FAIL_MESSAGE = '操作未完成，请按状态栏提示处理。'
+
+const EVENTS: ReadonlyArray<{ key: string; title: string }> = [
+  { key: 'on_end', title: '目标结束' },
+  { key: 'on_timeout', title: '运行超时' },
+  { key: 'on_wait_timeout', title: '等待启动超时' },
+  { key: 'on_external', title: '外部程序执行通知' },
+]
+
+const notice = ref('')
+const addOpen = ref(false)
+const selectedProvider = ref('')
+
+const state = computed(() => props.client.state.value)
+const rows = computed<Record<string, string[]>>(
+  () => state.value?.rows ?? {})
+const items = computed<
+  Record<string, Record<string, Record<string, RawValue>>>
+>(() => state.value?.items ?? {})
+
+const channelIds = computed(() => rows.value[CHANNEL_KEY] ?? [])
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function parseFields(value: unknown): CatalogField[] {
+  if (!Array.isArray(value)) {
+    return []
+  }
+  return value.filter(isRecord).map((entry) => ({
+    name: String(entry.name ?? ''),
+    required: entry.required === true,
+    secret: entry.secret === true,
+    label: String(entry.label ?? entry.name ?? ''),
+  })).filter((entry) => entry.name !== '')
+}
+
+const catalog = computed<CatalogEntry[]>(() => {
+  const pageData = props.client.state.value?.page_data ?? {}
+  const value = pageData.channel_catalog
+  if (!Array.isArray(value)) {
+    return []
+  }
+  return value.filter(isRecord).map((entry) => ({
+    provider: String(entry.provider ?? ''),
+    label: String(entry.label ?? entry.provider ?? ''),
+    fields: parseFields(entry.fields),
+  })).filter((entry) => entry.provider !== '')
+})
+
+const catalogByProvider = computed(() => {
+  const map = new Map<string, CatalogEntry>()
+  for (const entry of catalog.value) {
+    map.set(entry.provider, entry)
+  }
+  return map
+})
+
+function parseVariables(value: unknown): VariableOption[] {
+  if (!Array.isArray(value)) {
+    return []
+  }
+  return value.filter(isRecord).map((entry) => ({
+    name: String(entry.name ?? ''),
+    label: String(entry.label ?? entry.name ?? ''),
+  })).filter((entry) => entry.name !== '')
+}
+
+const eventVariables = computed<Record<string, VariableOption[]>>(() => {
+  const pageData = props.client.state.value?.page_data ?? {}
+  const value = pageData.event_variables
+  if (!isRecord(value)) {
+    return {}
+  }
+  const result: Record<string, VariableOption[]> = {}
+  for (const [key, entries] of Object.entries(value)) {
+    result[key] = parseVariables(entries)
+  }
+  return result
+})
+
+const screenshotVariables = computed<VariableOption[]>(() => {
+  const pageData = props.client.state.value?.page_data ?? {}
+  return parseVariables(pageData.screenshot_variables)
+})
+
+const retryInterval = useDraft({
+  path: ['push', 'retry', 'interval'],
+  item_id: null,
+}, props.client)
+const retryCount = useDraft({
+  path: ['push', 'retry', 'max_count'],
+  item_id: null,
+}, props.client)
+
+const drafts: Draft[] = [retryInterval, retryCount]
+
+const retryIntervalText = computed(() => {
+  const value = retryInterval.value.value
+  return typeof value === 'string' ? value : ''
+})
+const retryCountText = computed(() => {
+  const value = retryCount.value.value
+  return typeof value === 'string' ? value : ''
+})
+const retryError = computed(
+  () => drafts.map((draft) => draft.error.value).find(
+    (message) => message !== null) ?? null)
+
+function channelValues(itemId: string): Record<string, RawValue> {
+  return items.value[CHANNEL_KEY]?.[itemId] ?? {}
+}
+
+function channelProvider(itemId: string): string {
+  const value = channelValues(itemId).provider
+  return typeof value === 'string' ? value : ''
+}
+
+function catalogFor(provider: string): CatalogEntry | null {
+  return catalogByProvider.value.get(provider) ?? null
+}
+
+function variablesFor(eventKey: string): VariableOption[] {
+  return eventVariables.value[eventKey] ?? []
+}
+
+async function runList(
+  name: ActionName,
+  payload: Record<string, unknown>,
+): Promise<void> {
+  notice.value = ''
+  try {
+    const reply = await props.client.runAction(name, payload)
+    if (reply.status !== 'ok') {
+      notice.value = FAIL_MESSAGE
+    }
+  } catch (cause) {
+    notice.value = cause instanceof BridgeError
+      ? cause.message
+      : '操作未完成，请稍后重试。'
+  }
+}
+
+function moveChannel(itemId: string, offset: -1 | 1): void {
+  void runList('list_move', { list: 'channels', item_id: itemId, offset })
+}
+
+function deleteChannel(itemId: string): void {
+  void runList('list_delete', { list: 'channels', item_id: itemId })
+}
+
+function openAddChannel(): void {
+  selectedProvider.value = ''
+  addOpen.value = true
+  pageModalOpen.value = true
+}
+
+function closeAddChannel(): void {
+  addOpen.value = false
+  pageModalOpen.value = false
+}
+
+async function confirmAddChannel(): Promise<void> {
+  const provider = selectedProvider.value
+  if (provider === '') {
+    return
+  }
+  await runList('list_add', { list: 'channels', provider })
+  closeAddChannel()
+}
+
+function onRetryIntervalInput(value: string): void {
+  retryInterval.setInput(value)
+}
+
+function onRetryCountInput(value: string): void {
+  retryCount.setInput(value)
+}
+
+onBeforeUnmount(() => {
+  if (addOpen.value) {
+    pageModalOpen.value = false
+  }
+})
 </script>
 
 <template>
@@ -11,6 +225,131 @@ defineProps<{
     <header class="page-heading">
       <h1>推送设置</h1>
     </header>
-    <p class="hint">该页面将在后续步骤提供。</p>
+    <p v-if="notice" class="notice" role="status">{{ notice }}</p>
+    <p v-if="retryError" class="notice" role="status">{{ retryError }}</p>
+
+    <section class="card" data-card="channels">
+      <div class="card-head">
+        <h2 class="card-title">推送通道</h2>
+        <div class="card-actions">
+          <button
+            class="button"
+            type="button"
+            data-action="add_channel"
+            @click="openAddChannel"
+          >
+            ＋ 添加通道
+          </button>
+        </div>
+      </div>
+      <p class="hint">展开通道可填写参数；未配置的必填参数会标为需要填写。</p>
+      <ReorderList
+        :items="channelIds"
+        list="channels"
+        label="推送通道"
+        @move="moveChannel"
+        @delete="deleteChannel"
+      >
+        <template #default="{ itemId }">
+          <ChannelRow
+            :client="client"
+            :item-id="itemId"
+            :provider="channelProvider(itemId)"
+            :values="channelValues(itemId)"
+            :catalog="catalogFor(channelProvider(itemId))"
+          />
+        </template>
+      </ReorderList>
+      <p v-if="channelIds.length === 0" class="hint">
+        尚未添加推送通道。
+      </p>
+    </section>
+
+    <section class="card" data-card="events">
+      <h2 class="card-title">通知事件与消息</h2>
+      <p class="hint">预览只生成模拟文本，不会发送消息或执行截图。</p>
+      <EventRow
+        v-for="event in EVENTS"
+        :key="event.key"
+        :client="client"
+        :event-key="event.key"
+        :title="event.title"
+        :variables="variablesFor(event.key)"
+        :screenshot-variables="screenshotVariables"
+      />
+    </section>
+
+    <section class="card" data-card="retry">
+      <h2 class="card-title">错误处理</h2>
+      <RawInput
+        label="重试间隔"
+        field="push.retry.interval"
+        :model-value="retryIntervalText"
+        @input="onRetryIntervalInput"
+        @compositionstart="retryInterval.beginComposition"
+        @compositionend="retryInterval.endComposition"
+      />
+      <RawInput
+        label="最大重试次数"
+        field="push.retry.max_count"
+        inputmode="numeric"
+        :model-value="retryCountText"
+        @input="onRetryCountInput"
+        @compositionstart="retryCount.beginComposition"
+        @compositionend="retryCount.endComposition"
+      />
+    </section>
+
+    <div v-if="addOpen" class="modal-backdrop">
+      <div class="modal" role="dialog" aria-modal="true" aria-label="添加通道">
+        <div class="modal-head">
+          <h2 class="modal-title">添加通道</h2>
+          <button
+            class="icon-button"
+            type="button"
+            data-action="close_channel_dialog"
+            title="关闭"
+            aria-label="关闭"
+            @click="closeAddChannel"
+          >
+            ×
+          </button>
+        </div>
+        <p class="modal-message">选择通道后，在列表中展开填写参数。</p>
+        <select
+          v-model="selectedProvider"
+          class="control modal-select"
+          data-channel-select
+        >
+          <option value="">请选择通道</option>
+          <option
+            v-for="entry in catalog"
+            :key="entry.provider"
+            :value="entry.provider"
+          >
+            {{ entry.label }}
+          </option>
+        </select>
+        <div class="modal-actions">
+          <button
+            class="button button-secondary"
+            type="button"
+            data-action="close_channel_dialog"
+            @click="closeAddChannel"
+          >
+            取消
+          </button>
+          <button
+            class="button"
+            type="button"
+            data-action="list_add"
+            :disabled="selectedProvider === ''"
+            @click="confirmAddChannel"
+          >
+            添加
+          </button>
+        </div>
+      </div>
+    </div>
   </section>
 </template>
