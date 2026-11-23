@@ -24,6 +24,7 @@ function state(overrides: Partial<StateView> = {}): StateView {
     test: null,
     path: null,
     page_data: {},
+    launch: null,
     ...overrides,
   }
 }

@@ -23,6 +23,7 @@ from modules.webgui.contracts import Reply
 from modules.webgui.contracts import STATUS_ERROR
 from modules.webgui.contracts import STATUS_OK
 from modules.webgui.contracts import StateView
+from modules.webgui.launch_service import LaunchService
 from modules.webgui.persistence import CONFLICT
 from modules.webgui.persistence import FAILED
 from modules.webgui.persistence import SAVED
@@ -130,7 +131,8 @@ class Session:
     def __init__(self, document, *, clock=None, preferences_path=None,
                  saver=None, dialogs=None, program_dir=None, test_worker=None,
                  session_dir=None, directory_opener=None, url_opener=None,
-                 window_lister=None):
+                 window_lister=None, launch_identity=None, cli_resolver=None,
+                 cli_launcher=None, identity_reader=None):
         self._baseline = document
         self._draft = document
         self._key = DocumentKey(secrets.token_hex(16), 1)
@@ -165,6 +167,10 @@ class Session:
         self._transactions = Transactions(self, dialogs=dialogs)
         self._test_service = TestService(
             self, worker=test_worker, dialogs=dialogs, session_dir=session_dir)
+        self._launch_service = LaunchService(
+            self, identity_provider=launch_identity, resolver=cli_resolver,
+            process_launcher=cli_launcher,
+            resource_reader=identity_reader)
         self._seed()
 
     @property
@@ -186,6 +192,11 @@ class Session:
     def test_service(self):
         """返回会话唯一的测试服务。"""
         return self._test_service
+
+    @property
+    def launch_service(self):
+        """返回会话唯一的启动服务。"""
+        return self._launch_service
 
     @property
     def test_active(self):
@@ -391,6 +402,7 @@ class Session:
             test=copy.deepcopy(self._test),
             path=None if self.path is None else str(self.path),
             page_data=self._page_data(),
+            launch=self._launch_service.state(),
         )
 
     def touch(self):
@@ -560,6 +572,7 @@ class Session:
         elif event.outcome == FAILED:
             self.mark_save_failed()
         self._test_service.on_save_completed(event)
+        self._launch_service.on_save_completed(event)
 
     def adopt_saved(self, saved, snapshot_document, snapshot_revision):
         """采用成功保存的新基线，只确认快照内且身份一致的修改。
@@ -613,6 +626,7 @@ class Session:
         self._seed()
         self._state_version += 1
         self._test_service.on_document_changed()
+        self._launch_service.on_document_changed()
 
     def adopt_switched(self, document, kind):
         """事务成功切换文档身份，重置修订、编辑序号与旧测试资源。
@@ -657,6 +671,7 @@ class Session:
             self._seed()
         self._state_version += 1
         self._test_service.on_document_changed()
+        self._launch_service.on_document_changed()
 
     def apply_edit(self, command):
         """应用一条单字段编辑，任何拒绝都不改变状态。
@@ -770,6 +785,10 @@ class Session:
                 and (command.name in _FILE_ACTIONS
                      or (command.name == 'save' and self.path is None))):
             return self._error(command.request_id, 'test_active')
+        if command.name == 'launch_cli':
+            if command.payload:
+                return self._error(command.request_id, 'invalid_command')
+            return self._launch_service.prepare(command.request_id)
         if command.name == 'save':
             if self.path is None:
                 return self._transactions.begin(command)
@@ -820,6 +839,8 @@ class Session:
         if active is None:
             if self._test_service.preparing:
                 return self._test_service.confirm(command)
+            if self._launch_service.pending:
+                return self._launch_service.confirm(command)
             if command.revision != self._revision:
                 return self._error(command.request_id, 'stale_revision')
             return self._error(command.request_id, 'no_transaction')

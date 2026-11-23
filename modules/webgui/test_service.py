@@ -701,6 +701,8 @@ class TestService:
         self._result = {
             'kind': active.request.kind,
             'request_id': active.request.request_id,
+            'document': document_key_to_dict(active.request.document),
+            'revision': active.request.revision,
             'status': status,
             'problem': result.problem,
             'solution': result.solution,

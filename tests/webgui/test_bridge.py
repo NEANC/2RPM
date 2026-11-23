@@ -181,7 +181,29 @@ def test_bridge_only_exposes_control_surface():
         if not name.startswith('_') and callable(getattr(bridge, name))
     }
 
-    assert public == {'dispatch', 'poll', 'preview'}
+    assert public == {'dispatch', 'poll', 'preview', 'choose_image'}
+
+
+def test_choose_image_returns_selected_path():
+    bridge = Bridge(FakeDispatcher(), image_chooser=lambda: 'C:\\图片\\shot.png')
+
+    assert bridge.choose_image() == 'C:\\图片\\shot.png'
+
+
+@pytest.mark.parametrize('value', (None, '', '   ', 3, ['a']))
+def test_choose_image_rejects_empty_or_non_string(value):
+    bridge = Bridge(FakeDispatcher(), image_chooser=lambda: value)
+
+    assert bridge.choose_image() is None
+
+
+def test_choose_image_contains_chooser_failure():
+    def fail():
+        raise RuntimeError('chooser failed')
+
+    bridge = Bridge(FakeDispatcher(), image_chooser=fail)
+
+    assert bridge.choose_image() is None
 
 
 def test_preview_returns_only_registered_ids():

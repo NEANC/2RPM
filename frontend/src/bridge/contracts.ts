@@ -124,6 +124,7 @@ export interface StateView {
   test: Record<string, unknown> | null
   path: string | null
   page_data: Record<string, unknown>
+  launch: Record<string, unknown> | null
 }
 
 export interface Reply {

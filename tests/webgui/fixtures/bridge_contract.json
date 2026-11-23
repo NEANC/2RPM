@@ -105,7 +105,8 @@
       "transaction": "object|null",
       "test": "object|null",
       "path": "string|null",
-      "page_data": "object"
+      "page_data": "object",
+      "launch": "object|null"
     }
   },
   "reply": {

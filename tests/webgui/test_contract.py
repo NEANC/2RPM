@@ -16,6 +16,7 @@ from modules.webgui.contracts import FieldRef
 from modules.webgui.contracts import PROTOCOL_VERSION
 from modules.webgui.contracts import Reply
 from modules.webgui.contracts import StateView
+from modules.webgui.contracts import document_key_to_dict
 from modules.webgui.contracts import reply_to_dict
 from modules.webgui.contracts import state_to_dict
 
@@ -248,8 +249,18 @@ def test_python_state_and_reply_keys_match_fixture():
     fixture = _fixture()
     state = StateView(
         DocumentKey('doc', 1), 0, 0, 0, {}, {}, {}, (), False, 'saved',
-        None, (), None, None, None, {})
+        None, (), None, None, None, {}, None)
 
     assert tuple(state_to_dict(state)) == tuple(fixture['objects']['StateView'])
     assert tuple(reply_to_dict(Reply('r', 'ok', 'completed', state))) == tuple(
         fixture['reply'])
+
+
+def test_test_result_exposes_request_identity(h):
+    h.start_test('capture')
+
+    state = h.reap('success')
+    result = state.test['result']
+
+    assert result['document'] == document_key_to_dict(state.document)
+    assert result['revision'] == state.revision

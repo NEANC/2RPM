@@ -1,6 +1,7 @@
 import hashlib
 import io
 import itertools
+import platform
 from pathlib import Path
 
 import pytest
@@ -9,10 +10,13 @@ from modules.config import _make_write_yaml
 from modules.config import get_default_config
 from modules.config_document import new_document
 from modules.config_document import read_document
+from modules.version import VERSION
+from modules.webgui.build_identity import BuildIdentity
 from modules.webgui.contracts import PROTOCOL_VERSION
 from modules.webgui.contracts import DocumentKey
 from modules.webgui.contracts import document_key_to_dict
 from modules.webgui.dispatcher import Dispatcher
+from modules.webgui.launcher import LaunchResult
 from modules.webgui.session import Session
 from modules.webgui.test_service import TestResult
 from modules.webgui.transactions import DialogCompleted
@@ -134,13 +138,79 @@ class FakeWorker:
 
 
 class FakeCli:
-    """打包 CLI 启动替身，只记录启动参数。"""
+    """独立 CLI 启动替身，记录命令、路径与环境并返回可配置结果。"""
 
     def __init__(self):
         self.spawned = []
+        self.result = LaunchResult(True, 'launched', '已创建 CLI 进程')
 
-    def __call__(self, *args, **kwargs):
-        self.spawned.append((args, kwargs))
+    def __call__(self, command, config_path, *, environment=None):
+        """记录一次 CLI 创建请求。
+
+        Args:
+            command: 已解析的 CLI 命令元组。
+            config_path: 传给 CLI 的配置路径。
+            environment: 传给进程的环境变量；None 表示沿用当前环境。
+
+        Returns:
+            LaunchResult: 预设的启动结果。
+        """
+        self.spawned.append((tuple(command), Path(config_path), environment))
+        return self.result
+
+
+class FakeIdentityProvider:
+    """GUI 构建身份提供者替身，可在用例中切换为缺失身份。"""
+
+    def __init__(self, identity):
+        self.identity = identity
+        self.calls = 0
+
+    def __call__(self):
+        """返回当前预设身份并记录调用次数。
+
+        Returns:
+            BuildIdentity | None: 预设的构建身份。
+        """
+        self.calls += 1
+        return self.identity
+
+
+class FakeResolver:
+    """CLI 精确配对替身，记录参数并在需要时模拟配对失败。"""
+
+    def __init__(self):
+        self.calls = []
+        self.command = (str(Path('C:/Program Files/2RPM/2RPM.exe')),)
+        self.error = None
+
+    def __call__(self, executable, frozen, project_dir, identity,
+                 *, resource_reader=None):
+        """记录一次 CLI 解析请求。
+
+        Args:
+            executable: 当前解释器或冻结入口。
+            frozen: 是否处于冻结模式。
+            project_dir: 程序目录。
+            identity: GUI 构建身份。
+            resource_reader: 身份资源读取器。
+
+        Returns:
+            tuple[str, ...]: 预设的 CLI 命令。
+
+        Raises:
+            Exception: error 非空时抛出预设异常。
+        """
+        self.calls.append({
+            'executable': executable,
+            'frozen': frozen,
+            'project_dir': project_dir,
+            'identity': identity,
+            'resource_reader': resource_reader,
+        })
+        if self.error is not None:
+            raise self.error
+        return tuple(self.command)
 
 
 class Harness:
@@ -148,7 +218,8 @@ class Harness:
 
     def __init__(self, path, session, dispatcher, clock, writes, dialogs,
                  worker=None, total_writes=None, open_directory=None,
-                 open_url=None, windows=None):
+                 open_url=None, windows=None, cli=None, resolver=None,
+                 identity=None):
         self.path = path
         self.session = session
         self.dispatcher = dispatcher
@@ -161,7 +232,12 @@ class Harness:
         self.open_url = open_url if open_url is not None else FakeOpener()
         self.windows = (
             windows if windows is not None else FakeWindowLister())
-        self.cli = FakeCli()
+        self.cli = cli if cli is not None else FakeCli()
+        self.resolver = resolver if resolver is not None else FakeResolver()
+        self.identity = (
+            identity if identity is not None else FakeIdentityProvider(
+                BuildIdentity(
+                    VERSION, 'source', platform.machine(), 'source')))
         self._writes = writes
         self._total_writes = (
             total_writes if total_writes is not None else writes)
@@ -282,11 +358,14 @@ class Harness:
                request_id=None, revision=None):
         transaction = self.state.transaction
         test = self.state.test
+        launch = self.state.launch
         if transaction_id is None:
             if transaction:
                 transaction_id = transaction['id']
             elif test and test.get('transaction_id'):
                 transaction_id = test['transaction_id']
+            elif launch and launch.get('transaction_id'):
+                transaction_id = launch['transaction_id']
             else:
                 transaction_id = 'transaction-1'
         if revision is None:
@@ -469,15 +548,21 @@ def _make_harness(tmp_path, monkeypatch, document, path):
     open_directory = FakeOpener()
     open_url = FakeOpener()
     windows = FakeWindowLister()
+    cli = FakeCli()
+    resolver = FakeResolver()
+    identity = FakeIdentityProvider(
+        BuildIdentity(VERSION, 'source', platform.machine(), 'source'))
     session = Session(
         document, clock=clock, preferences_path=tmp_path / 'gui.ini',
         dialogs=dialogs, program_dir=tmp_path, test_worker=worker,
         session_dir=tmp_path, directory_opener=open_directory,
-        url_opener=open_url, window_lister=windows)
+        url_opener=open_url, window_lister=windows,
+        launch_identity=identity, cli_resolver=resolver, cli_launcher=cli)
     dispatcher = Dispatcher(session)
     return Harness(
         path, session, dispatcher, clock, writes, dialogs, worker,
-        total_writes, open_directory, open_url, windows)
+        total_writes, open_directory, open_url, windows, cli, resolver,
+        identity)
 
 
 @pytest.fixture
@@ -502,3 +587,28 @@ def h_new(tmp_path, monkeypatch):
     finally:
         harness.session.persistence.wait_for_save()
         harness.dispatcher.close()
+
+
+@pytest.fixture
+def make_harness(tmp_path, monkeypatch):
+    """返回可按指定路径与文档装配测试驱动的工厂。
+
+    Yields:
+        callable: 接受配置路径与可选初始文档，返回 Harness。
+    """
+    created = []
+
+    def factory(path, document=None):
+        path = Path(path)
+        if document is None:
+            document = read_document(path)
+        harness = _make_harness(tmp_path, monkeypatch, document, path)
+        created.append(harness)
+        return harness
+
+    try:
+        yield factory
+    finally:
+        for harness in created:
+            harness.session.persistence.wait_for_save()
+            harness.dispatcher.close()

@@ -53,12 +53,49 @@ def _test_preview_id(state):
     return preview_id
 
 
+def _default_choose_image():
+    """使用宿主窗口的图片选择器返回本地路径；不可用时返回 None。
+
+    Returns:
+        str | None: 所选图片的绝对路径。
+    """
+    import webview
+
+    windows = getattr(webview, 'windows', None) or []
+    if not windows:
+        return None
+    selection = windows[0].create_file_dialog(
+        webview.OPEN_DIALOG,
+        file_types=('图片 (*.png;*.jpg;*.jpeg)',))
+    if isinstance(selection, (list, tuple)):
+        selection = selection[0] if selection else None
+    return selection
+
+
 class Bridge:
     """网页唯一可见的 Python 能力，不提供窗口、路径或通用执行。"""
 
-    def __init__(self, dispatcher, resources=None):
+    def __init__(self, dispatcher, resources=None, image_chooser=None):
         self._dispatcher = dispatcher
         self._resources = resources
+        self._image_chooser = image_chooser
+
+    def choose_image(self):
+        """用受限图片选择器返回本地图片路径，异常或取消返回 None。
+
+        Returns:
+            str | None: 所选图片绝对路径。
+        """
+        chooser = (
+            self._image_chooser if self._image_chooser is not None
+            else _default_choose_image)
+        try:
+            selection = chooser()
+        except Exception:
+            return None
+        if type(selection) is not str or not selection.strip():
+            return None
+        return selection
 
     def dispatch(self, command):
         """验证命令结构后交给调度器，任何异常都转为安全错误码。

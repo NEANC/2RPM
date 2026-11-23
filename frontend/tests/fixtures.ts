@@ -330,6 +330,7 @@ export function makeState(overrides: Partial<StateView> = {}): StateView {
     test: null,
     path: 'D:\\2RPM\\configs\\2RPM\\default.yaml',
     page_data: makePageData(),
+    launch: null,
     ...overrides,
   }
 }
