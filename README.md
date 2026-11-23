@@ -552,6 +552,28 @@ python .\2RPM.py screenshot --source 'window:完整窗口标题' --output --uplo
 
 ---
 
+## 配置图形界面（WebGUI）
+
+`2RPM-GUI.exe` 提供原生窗口配置界面：使用系统标题栏与外框，固定底部状态栏；宿主固定使用 pywebview 的 EdgeChromium 后端加载内置静态资源。
+
+- 主题：深色与浅色均为不透明纯色，随系统偏好切换；不提供 Mica、Acrylic 等材质或材质切换，也不提供透明效果回退。
+- 运行依赖：需要系统已安装 WebView2 Runtime。缺失时会弹出原生提示并给出官方下载入口，不会静默安装，也不会回退到 MSHTML。
+- 保存：设置页提供「自动保存」开关；关闭后需手动保存。执行测试或外部动作前会再次确认外发。
+- 与 CLI 的关系：GUI 与 CLI 是两个独立 EXE，按同一次构建的身份（版本、工具、架构、提交）配对；GUI 在新控制台启动 CLI，GUI 退出不影响已启动的 CLI。
+
+### 构建 GUI
+
+构建只通过手动触发 `.github/workflows/build-webgui.yml` 完成，完整版本（如 `v4.0.0-rc.1`）由输入注入，不从基础 `VERSION` 推断：
+
+1. 前端依次执行 `npm --prefix frontend ci`、`typecheck`、`test`、`build`，任一步失败即停止打包。
+2. 使用 `.venv-build` 与 `requirements-webgui-build.lock.txt` 安装构建依赖，再运行 Python 测试。
+3. `tools/build_webgui.py` 校验提交与工作树清洁度后写入构建身份与 PE 版本资源；`tools/stage_webgui.py` 核对两份 EXE 的身份后生成 `staging/PyInstaller/{local,release}` 与 SHA256 清单。
+4. 显式带 `--allow-dirty` 的试包只写入 `local`，不进入 `release`。
+
+本文不承诺体积、启动速度或内存占用优势，具体测量留待后续验收。
+
+---
+
 ## 从源码运行
 
 ```powershell
