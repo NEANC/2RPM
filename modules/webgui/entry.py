@@ -26,6 +26,8 @@ WORKER_MODE_ENV = '2RPM_WEBGUI_WORKER'
 CONFIG_FLAGS = frozenset({'-c', '--config'})
 CONFIG_PREFIX = '--config='
 
+_FATAL_TEXT = '界面启动失败，请检查系统环境后重试。'
+
 _EXIT_USAGE = 2
 _EXIT_FAILED = 1
 _EXIT_WORKER_PENDING = 3
@@ -33,6 +35,36 @@ _EXIT_WORKER_PENDING = 3
 
 class _ArgumentError(ValueError):
     """表示命令行参数不合法；消息不含用户输入。"""
+
+
+def _write_stderr(text):
+    """在存在标准错误流时输出诊断，兼容 pythonw 的无控制台环境。
+
+    Args:
+        text: 已脱敏的诊断文本。
+    """
+    stream = sys.stderr
+    if stream is None:
+        return
+    try:
+        stream.write(text)
+    except (OSError, ValueError):
+        return
+
+
+def _native_fatal(message):
+    """用原生 MessageBoxW 显示安全错误，失败时退回可用诊断输出。
+
+    Args:
+        message: 不含异常内容的安全提示。
+    """
+    try:
+        from modules.webgui.host import native_message_box
+        native_message_box(message, '2RPM 配置', 0x00000010)
+        return
+    except Exception:
+        pass
+    _write_stderr(f'{message}\n')
 
 
 def _worker_mode(argv, environ):
@@ -103,11 +135,11 @@ def _worker_entry(argv, worker_runner):
     try:
         worker = importlib.import_module('modules.webgui.worker')
     except ModuleNotFoundError:
-        sys.stderr.write('内部 worker 模式尚未就绪\n')
+        _write_stderr('内部 worker 模式尚未就绪\n')
         return _EXIT_WORKER_PENDING
     main = getattr(worker, 'main', None)
     if main is None:
-        sys.stderr.write('内部 worker 模式尚未就绪\n')
+        _write_stderr('内部 worker 模式尚未就绪\n')
         return _EXIT_WORKER_PENDING
     return int(main(list(argv)))
 
@@ -169,33 +201,50 @@ def _run_gui(config_path):
     try:
         document = _open_document(config_path)
     except ConfigReadError:
-        sys.stderr.write('无法读取配置文件，请检查路径与内容\n')
+        _write_stderr('无法读取配置文件，请检查路径与内容\n')
         return _EXIT_FAILED
-    session = Session(document, program_dir=get_program_directory())
-    dispatcher = Dispatcher(session)
     resources = _build_resources()
-    bridge = Bridge(dispatcher, resources)
     try:
-        Host(session, resources).run(bridge)
-    finally:
+        session = Session(document, program_dir=get_program_directory())
+        dispatcher = Dispatcher(session)
+        bridge = Bridge(dispatcher, resources)
         try:
-            dispatcher.close()
+            Host(session, resources).run(bridge)
         finally:
-            shutil.rmtree(resources.preview_root, ignore_errors=True)
+            dispatcher.close()
+    finally:
+        shutil.rmtree(resources.preview_root, ignore_errors=True)
     return 0
 
 
-def main(argv=None, *, environ=None, worker_runner=None):
+def main(argv=None, *, environ=None, worker_runner=None, fatal_reporter=None):
     """GUI 主入口：先分流 worker，再启动窗口。
 
     Args:
         argv: 不含程序名的参数列表；None 时读取 sys.argv。
         environ: 环境变量映射；None 时读取 os.environ。
         worker_runner: 测试注入的 worker 入口。
+        fatal_reporter: 测试注入的顶层异常提示入口。
 
     Returns:
         int: 进程返回码。
     """
+    try:
+        return _main(
+            argv, environ=environ, worker_runner=worker_runner)
+    except Exception:
+        if fatal_reporter is not None:
+            try:
+                fatal_reporter(_FATAL_TEXT)
+            except Exception:
+                _write_stderr(f'{_FATAL_TEXT}\n')
+        else:
+            _native_fatal(_FATAL_TEXT)
+        return _EXIT_FAILED
+
+
+def _main(argv, *, environ, worker_runner):
+    """执行启动分流；未处理异常由 main 统一转为原生提示。"""
     arguments = list(sys.argv[1:] if argv is None else argv)
     environment = os.environ if environ is None else environ
     if _worker_mode(arguments, environment):
@@ -203,6 +252,6 @@ def main(argv=None, *, environ=None, worker_runner=None):
     try:
         config_path = _parse_arguments(arguments)
     except _ArgumentError as error:
-        sys.stderr.write(f'{error}\n')
+        _write_stderr(f'{error}\n')
         return _EXIT_USAGE
     return _run_gui(config_path)

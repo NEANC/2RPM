@@ -243,6 +243,52 @@ def test_worker_mode_not_ready_without_worker_module(monkeypatch, capsys):
     assert '尚未就绪' in capsys.readouterr().err
 
 
+def test_missing_stderr_does_not_break_worker_hint(monkeypatch):
+    monkeypatch.setitem(sys.modules, 'modules.webgui.worker', None)
+    monkeypatch.setattr(sys, 'stderr', None)
+
+    code = entry.main(['--internal-worker'], environ={})
+
+    assert code != 0
+
+
+def test_missing_stderr_does_not_break_usage_error(monkeypatch):
+    monkeypatch.setattr(sys, 'stderr', None)
+
+    assert entry.main(['--unknown'], environ={}) == 2
+
+
+def test_unhandled_error_uses_native_reporter():
+    reports = []
+
+    def worker_runner(argv):
+        raise RuntimeError('secret detail')
+
+    code = entry.main(
+        ['--internal-worker'], environ={},
+        worker_runner=worker_runner, fatal_reporter=reports.append)
+
+    assert code != 0
+    assert len(reports) == 1
+    assert 'secret detail' not in reports[0]
+
+
+def test_preview_directory_failure_uses_native_reporter(monkeypatch):
+    reports = []
+
+    def failing_resources():
+        raise OSError('preview directory denied')
+
+    monkeypatch.setattr(entry, '_build_resources', failing_resources)
+
+    code = entry.main(
+        [], environ={}, fatal_reporter=reports.append)
+
+    assert code != 0
+    assert len(reports) == 1
+    assert 'preview directory denied' not in reports[0]
+
+
 def test_invalid_arguments_do_not_echo_input(capsys):
     code = entry.main(['--unknown', 'secret-token'], environ={})
 
