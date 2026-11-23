@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -_- coding: utf-8 -_-
-"""受限桥接：只暴露 dispatch 与 poll，先验证再交给调度器。"""
+"""受限桥接：只暴露调度、轮询与已登记预览，先验证再交给调度器。"""
 
 from modules.webgui.contracts import CommandError
 from modules.webgui.contracts import STATUS_ERROR
@@ -60,6 +60,22 @@ class Bridge:
             return {'state_version': 0, 'state': None}
         self._observe(result.get('state'))
         return result
+
+    def preview(self, preview_id):
+        """把已登记测试图像转为 data URL，未登记 ID 一律拒绝。
+
+        Args:
+            preview_id: 后端登记后返回的预览 ID。
+
+        Returns:
+            str | None: data URL；未登记、非法或资源异常时为 None。
+        """
+        if self._resources is None:
+            return None
+        try:
+            return self._resources.preview(preview_id)
+        except Exception:
+            return None
 
     def _observe(self, state):
         """把状态中的文档身份交给资源登记表，切换时清理预览。

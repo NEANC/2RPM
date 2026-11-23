@@ -4,7 +4,10 @@
 
 import importlib
 import os
+import secrets
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 from modules.config_document import ConfigReadError
@@ -130,6 +133,28 @@ def _open_document(config_path):
     return read_document(path)
 
 
+def _preview_root():
+    """创建本次运行专用的测试预览目录。
+
+    Returns:
+        Path: 位于临时目录下、不可与其他会话混用的预览目录。
+    """
+    base = Path(tempfile.gettempdir()) / '2RPM' / 'webgui-previews'
+    base.mkdir(parents=True, exist_ok=True)
+    session = base / secrets.token_hex(8)
+    session.mkdir()
+    return session
+
+
+def _build_resources():
+    """按生产约束构造资源边界，预览登记只能落在会话目录内。
+
+    Returns:
+        Resources: 绑定本次运行预览目录的资源对象。
+    """
+    return Resources(preview_root=_preview_root())
+
+
 def _run_gui(config_path):
     """组装会话、调度器、桥接与宿主，并在退出后回收调度器。
 
@@ -148,12 +173,15 @@ def _run_gui(config_path):
         return _EXIT_FAILED
     session = Session(document, program_dir=get_program_directory())
     dispatcher = Dispatcher(session)
-    resources = Resources()
+    resources = _build_resources()
     bridge = Bridge(dispatcher, resources)
     try:
         Host(session, resources).run(bridge)
     finally:
-        dispatcher.close()
+        try:
+            dispatcher.close()
+        finally:
+            shutil.rmtree(resources.preview_root, ignore_errors=True)
     return 0
 
 

@@ -138,10 +138,11 @@ class _LoopbackServer(ThreadingHTTPServer):
 class Resources:
     """宿主资源边界：dist 静态入口、预览登记与外部链接白名单。"""
 
-    def __init__(self, root=None, *, preview_root=None, opener=None):
+    def __init__(self, root=None, *, preview_root, opener=None):
+        if preview_root is None:
+            raise ValueError('必须提供测试预览目录')
         self._root = Path(root) if root is not None else default_dist_root()
-        self._preview_root = (
-            Path(preview_root) if preview_root is not None else None)
+        self._preview_root = Path(preview_root)
         self._opener = opener if opener is not None else webbrowser.open
         self._server = None
         self._thread = None
@@ -153,6 +154,11 @@ class Resources:
     def root(self):
         """返回静态入口根目录。"""
         return self._root
+
+    @property
+    def preview_root(self):
+        """返回测试预览登记目录。"""
+        return self._preview_root
 
     @property
     def server_address(self):
@@ -226,10 +232,9 @@ class Resources:
         mime = _IMAGE_TYPES.get(candidate.suffix.lower())
         if mime is None or not candidate.is_file():
             return None
-        if self._preview_root is not None:
-            root = self._preview_root.resolve()
-            if candidate != root and root not in candidate.parents:
-                return None
+        root = self._preview_root.resolve()
+        if candidate != root and root not in candidate.parents:
+            return None
         preview_id = self._new_preview_id()
         self._previews[preview_id] = candidate
         return preview_id

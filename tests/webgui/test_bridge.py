@@ -53,13 +53,27 @@ class FakeDispatcher:
 
 
 class FakeResources:
-    """记录文档切换通知的资源替身。"""
+    """记录文档切换通知与已登记预览的资源替身。"""
 
     def __init__(self):
         self.documents = []
+        self.previews = {}
 
     def observe_document(self, document):
         self.documents.append(document)
+
+    def preview(self, preview_id):
+        return self.previews.get(preview_id)
+
+
+class ExplodingResources:
+    """资源层所有调用都抛错，用于验证桥接不泄露异常。"""
+
+    def observe_document(self, document):
+        raise RuntimeError('resource state failed')
+
+    def preview(self, preview_id):
+        raise RuntimeError('resource preview failed')
 
 
 def test_non_mapping_is_rejected_without_side_effect():
@@ -152,7 +166,7 @@ def test_poll_treats_invalid_version_as_zero():
     assert dispatcher.polled == [0]
 
 
-def test_bridge_only_exposes_dispatch_and_poll():
+def test_bridge_only_exposes_control_surface():
     bridge = Bridge(FakeDispatcher())
 
     public = {
@@ -160,7 +174,25 @@ def test_bridge_only_exposes_dispatch_and_poll():
         if not name.startswith('_') and callable(getattr(bridge, name))
     }
 
-    assert public == {'dispatch', 'poll'}
+    assert public == {'dispatch', 'poll', 'preview'}
+
+
+def test_preview_returns_only_registered_ids():
+    resources = FakeResources()
+    resources.previews['a' * 16] = 'data:image/png;base64,AA=='
+    bridge = Bridge(FakeDispatcher(), resources)
+
+    assert bridge.preview('a' * 16).startswith('data:image/png;base64,')
+    assert bridge.preview('0' * 16) is None
+    assert bridge.preview('../shot.png') is None
+    assert bridge.preview('..\\shot.png') is None
+    assert bridge.preview(None) is None
+
+
+def test_preview_contains_resource_failure():
+    bridge = Bridge(FakeDispatcher(), ExplodingResources())
+
+    assert bridge.preview('a' * 16) is None
 
 
 def test_document_switch_notifies_resources():

@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pytest
 
+from modules.webgui import entry
+from modules.webgui.bridge import Bridge
 from modules.webgui.resources import Resources
 
 PNG_BYTES = b'\x89PNG\r\n\x1a\n' + b'2rpm-preview'
@@ -70,6 +72,54 @@ def test_static_entry_missing_asset(resources):
     resources.start()
 
     assert _get(resources, '/missing.js')[0] == 404
+
+
+def test_preview_root_is_required(tmp_path):
+    with pytest.raises(TypeError):
+        Resources(tmp_path)
+    with pytest.raises(ValueError):
+        Resources(tmp_path, preview_root=None)
+
+
+def test_production_resources_attach_session_preview_root(
+        monkeypatch, tmp_path):
+    monkeypatch.setattr(entry.tempfile, 'gettempdir', lambda: str(tmp_path))
+    resource = entry._build_resources()
+    try:
+        root = resource.preview_root
+        assert root.parent == tmp_path / '2RPM' / 'webgui-previews'
+        assert root.is_dir()
+
+        outside = tmp_path / 'outside.png'
+        outside.write_bytes(PNG_BYTES)
+        inside = root / 'shot.png'
+        inside.write_bytes(PNG_BYTES)
+
+        assert resource.register_preview(outside) is None
+        preview_id = resource.register_preview(inside)
+        assert preview_id is not None
+        assert resource.preview(preview_id).startswith('data:image/png;')
+    finally:
+        resource.stop()
+
+
+def test_bridge_preview_only_returns_registered(tmp_path):
+    resource = _build(tmp_path)
+    inside = tmp_path / 'shots' / 'shot.png'
+    inside.write_bytes(PNG_BYTES)
+    preview_id = resource.register_preview(inside)
+
+    class Dispatcher:
+        def poll(self, after_version):
+            return {'state_version': 0, 'state': None}
+
+    bridge = Bridge(Dispatcher(), resource)
+    try:
+        assert bridge.preview(preview_id).startswith('data:image/png;base64,')
+        assert bridge.preview('0' * 16) is None
+        assert bridge.preview('../shots/shot.png') is None
+    finally:
+        resource.stop()
 
 
 def test_start_is_idempotent(resources):

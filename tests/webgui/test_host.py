@@ -395,9 +395,9 @@ def test_native_window_decorations():
         name for name in dir(bridge)
         if not name.startswith('_') and callable(getattr(bridge, name))
     }
-    assert public == {'dispatch', 'poll'}
+    assert public == {'dispatch', 'poll', 'preview'}
     for name in ('minimize', 'maximize', 'close', 'destroy', 'resize',
-                 'reload', 'open_external', 'preview'):
+                 'reload', 'open_external'):
         assert not hasattr(bridge, name)
 
 
