@@ -75,16 +75,18 @@ def _default_choose_image():
 class Bridge:
     """网页唯一可见的 Python 能力，不提供窗口、路径或通用执行。"""
 
-    def __init__(self, dispatcher, resources=None, image_chooser=None):
+    def __init__(self, dispatcher, resources=None, image_chooser=None,
+                 image_registrar=None):
         self._dispatcher = dispatcher
         self._resources = resources
         self._image_chooser = image_chooser
+        self._image_registrar = image_registrar
 
     def choose_image(self):
         """用受限图片选择器返回本地图片路径，异常或取消返回 None。
 
         Returns:
-            str | None: 所选图片绝对路径。
+            str | None: 已登记到当前会话的图片绝对路径。
         """
         chooser = (
             self._image_chooser if self._image_chooser is not None
@@ -94,6 +96,14 @@ class Bridge:
         except Exception:
             return None
         if type(selection) is not str or not selection.strip():
+            return None
+        if self._image_registrar is None:
+            return selection
+        try:
+            registered = self._image_registrar(selection)
+        except Exception:
+            return None
+        if not registered:
             return None
         return selection
 

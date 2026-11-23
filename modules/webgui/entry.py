@@ -231,7 +231,9 @@ def _run_gui(config_path):
         session = _create_session(document, resources, transport)
         dispatcher = Dispatcher(session)
         transport.on_reaped = dispatcher.post
-        bridge = Bridge(dispatcher, resources)
+        bridge = Bridge(
+            dispatcher, resources,
+            image_registrar=session.register_test_image)
         try:
             Host(session, resources).run(bridge)
         finally:

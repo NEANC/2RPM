@@ -61,6 +61,8 @@ _DISK_BLOCKED_ACTIONS = frozenset({
     'retry_test',
 })
 
+_TEST_IMAGE_SUFFIXES = frozenset({'.png', '.jpg', '.jpeg'})
+
 
 def _lookup(tree, path):
     """按路径逐段取值，缺失时返回 None。
@@ -151,6 +153,7 @@ class Session:
         self._rows = {}
         self._windows = []
         self._preview = None
+        self._test_image = None
         self._channel_catalog = page_commands.channel_catalog()
         self._directory_opener = directory_opener
         self._url_opener = url_opener
@@ -295,6 +298,48 @@ class Session:
         if not isinstance(values, list) or not 0 <= index < len(values):
             return None
         return copy.deepcopy(values[index])
+
+    def register_test_image(self, path):
+        """登记本会话选择的上传图片，只接受绝对路径与允许的图片后缀。
+
+        Args:
+            path: 图片选择器返回的本地路径。
+
+        Returns:
+            bool: 已登记时为 True；非法路径不登记并返回 False。
+        """
+        if type(path) is not str or not path.strip():
+            return False
+        if not ntpath.isabs(path):
+            return False
+        if Path(path).suffix.lower() not in _TEST_IMAGE_SUFFIXES:
+            return False
+        try:
+            resolved = Path(path).resolve()
+        except (OSError, ValueError):
+            return False
+        self._test_image = str(resolved)
+        return True
+
+    def test_image_registered(self, path):
+        """判断路径是否为本会话已登记的上传图片。
+
+        Args:
+            path: 待校验的本地图片路径。
+
+        Returns:
+            bool: 与本会话登记路径一致时为 True。
+        """
+        if self._test_image is None or type(path) is not str or not path.strip():
+            return False
+        try:
+            return str(Path(path).resolve()) == self._test_image
+        except (OSError, ValueError):
+            return False
+
+    def clear_test_image(self):
+        """清除本会话登记的上传图片。"""
+        self._test_image = None
 
     def _seed(self):
         self._rows = {}

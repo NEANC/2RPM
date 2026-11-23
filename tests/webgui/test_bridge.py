@@ -206,6 +206,35 @@ def test_choose_image_contains_chooser_failure():
     assert bridge.choose_image() is None
 
 
+def test_choose_image_registers_selection():
+    registered = []
+    bridge = Bridge(
+        FakeDispatcher(), image_chooser=lambda: 'C:\\图片\\shot.png',
+        image_registrar=lambda path: registered.append(path) or True)
+
+    assert bridge.choose_image() == 'C:\\图片\\shot.png'
+    assert registered == ['C:\\图片\\shot.png']
+
+
+def test_choose_image_returns_none_when_registration_rejected():
+    bridge = Bridge(
+        FakeDispatcher(), image_chooser=lambda: 'C:\\图片\\shot.png',
+        image_registrar=lambda _path: False)
+
+    assert bridge.choose_image() is None
+
+
+def test_choose_image_contains_registrar_failure():
+    def fail(_path):
+        raise RuntimeError('registrar failed')
+
+    bridge = Bridge(
+        FakeDispatcher(), image_chooser=lambda: 'C:\\图片\\shot.png',
+        image_registrar=fail)
+
+    assert bridge.choose_image() is None
+
+
 def test_preview_returns_only_registered_ids():
     resources = FakeResources()
     resources.previews['a' * 16] = 'data:image/png;base64,AA=='

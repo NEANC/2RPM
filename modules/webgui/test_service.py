@@ -39,6 +39,8 @@ _STABLE_ITEM_PARAMETERS = {
     'channel_item_id': fields.CHANNEL_LIST_PATH,
 }
 
+_IMAGE_SUFFIXES = frozenset({'.png', '.jpg', '.jpeg'})
+
 STALE_NOTICE = 'test_stale'
 STALE_MESSAGE = '文档已变化，测试准备已取消，请重新选择参数'
 START_FAILED_NOTICE = 'test_start_failed'
@@ -576,6 +578,10 @@ class TestService:
                 return False
             if not Path(image_path).is_absolute():
                 return False
+            if Path(image_path).suffix.lower() not in _IMAGE_SUFFIXES:
+                return False
+            if not self._session.test_image_registered(image_path):
+                return False
         return self._stable_items_valid(parameters)
 
     def _stable_items_valid(self, parameters):
@@ -657,6 +663,7 @@ class TestService:
             session.notify(START_FAILED_NOTICE, START_FAILED_MESSAGE)
             self._refresh()
             return self._error(request_id, 'failed')
+        session.clear_test_image()
         return self._ok(request_id, 'test_started')
 
     def cancel(self, request_id=''):
@@ -737,6 +744,7 @@ class TestService:
 
     def on_document_changed(self):
         """文档身份变化时清除旧结果，并在非内部保存时结束准备动作。"""
+        self._session.clear_test_image()
         had_result = self._result is not None or self._visible
         self._result = None
         self._visible = False
@@ -812,6 +820,7 @@ class TestService:
             Reply: 释放后的状态回复。
         """
         self._preparing = None
+        self._session.clear_test_image()
         if notice:
             self._session.notify(STALE_NOTICE, STALE_MESSAGE)
         self._refresh()
