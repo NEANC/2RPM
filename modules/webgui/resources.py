@@ -106,7 +106,7 @@ class _DistHandler(BaseHTTPRequestHandler):
             _not_found(self)
             return
         try:
-            data = candidate.read_bytes()
+            info = candidate.stat()
         except OSError:
             _not_found(self)
             return
@@ -116,13 +116,38 @@ class _DistHandler(BaseHTTPRequestHandler):
         if content_type.startswith('text/') or content_type in (
                 'application/javascript', 'application/json'):
             content_type = f'{content_type}; charset=utf-8'
+        etag = f'"{info.st_size:x}-{info.st_mtime_ns:x}"'
+        if self.headers.get('If-None-Match') == etag:
+            self.send_response(304)
+            self.send_header('Cache-Control', 'no-cache')
+            self.send_header('ETag', etag)
+            self.end_headers()
+            return
+        if self.command == 'HEAD':
+            self._send_asset_headers(content_type, info.st_size, etag)
+            return
+        try:
+            data = candidate.read_bytes()
+        except OSError:
+            _not_found(self)
+            return
+        self._send_asset_headers(content_type, len(data), etag)
+        self.wfile.write(data)
+
+    def _send_asset_headers(self, content_type, length, etag):
+        """发送可重新验证的静态资源响应头。
+
+        Args:
+            content_type: 响应 MIME。
+            length: 正文字节数。
+            etag: 基于大小与修改时间的强 ETag。
+        """
         self.send_response(200)
         self.send_header('Content-Type', content_type)
-        self.send_header('Content-Length', str(len(data)))
-        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Content-Length', str(length))
+        self.send_header('Cache-Control', 'no-cache')
+        self.send_header('ETag', etag)
         self.end_headers()
-        if self.command != 'HEAD':
-            self.wfile.write(data)
 
     def log_message(self, format, *args):
         """保持控制台安静，不记录请求细节。"""

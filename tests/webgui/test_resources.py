@@ -35,15 +35,24 @@ def resources(tmp_path):
         resource.stop()
 
 
-def _get(resource, path):
+def _request(resource, path, method='GET', headers=None):
     address, port = resource.server_address
     connection = http.client.HTTPConnection(address, port, timeout=5)
     try:
-        connection.request('GET', path)
+        connection.request(method, path, headers=headers or {})
         response = connection.getresponse()
-        return response.status, response.read()
+        return (
+            response.status,
+            dict(response.getheaders()),
+            response.read(),
+        )
     finally:
         connection.close()
+
+
+def _get(resource, path):
+    status, _, body = _request(resource, path)
+    return status, body
 
 
 def test_static_entry_serves_dist_root(resources):
@@ -72,6 +81,49 @@ def test_static_entry_missing_asset(resources):
     resources.start()
 
     assert _get(resources, '/missing.js')[0] == 404
+
+
+def test_head_uses_stat_without_reading_file(resources, monkeypatch):
+    resources.start()
+
+    def forbidden(self):
+        raise AssertionError('HEAD 请求不应读取文件内容')
+
+    monkeypatch.setattr(Path, 'read_bytes', forbidden)
+
+    status, headers, body = _request(resources, '/app.js', method='HEAD')
+
+    assert status == 200
+    assert body == b''
+    assert int(headers['Content-Length']) == len(b'console.log(1)')
+
+
+def test_static_asset_cache_headers_and_revalidation(resources):
+    resources.start()
+
+    status, headers, body = _request(resources, '/app.js')
+
+    assert status == 200
+    assert body == b'console.log(1)'
+    assert headers['Cache-Control'] == 'no-cache'
+    etag = headers.get('ETag')
+    assert etag
+
+    status, headers, body = _request(
+        resources, '/app.js', headers={'If-None-Match': etag})
+
+    assert status == 304
+    assert body == b''
+    assert headers['ETag'] == etag
+
+
+def test_missing_asset_is_not_cached(resources):
+    resources.start()
+
+    status, headers, _ = _request(resources, '/missing.js')
+
+    assert status == 404
+    assert headers['Cache-Control'] == 'no-store'
 
 
 def test_static_entry_rejects_symlink_outside_root(resources, tmp_path):
