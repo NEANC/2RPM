@@ -3,6 +3,7 @@
 """worker 传输与监督测试：显式管道、取消、单一终态与资源回收。"""
 
 import ctypes
+import os
 import subprocess
 import sys
 import threading
@@ -421,6 +422,33 @@ def test_start_failure_after_spawn_allows_restart(
 
     assert _reaped(results, done).status == 'success'
     assert transport.active is False
+
+
+def test_io_join_timeout_commits_failure(make_transport, monkeypatch):
+    release = threading.Event()
+    monkeypatch.setattr(transport_module, 'IO_JOIN_TIMEOUT', 0.2)
+
+    def stalled_io_owner(self, payload, request_fd, result_fd):
+        with self._handles_lock:
+            self._request_handle = None
+        os.close(request_fd)
+        release.wait(10)
+        with self._handles_lock:
+            self._result_handle = None
+        os.close(result_fd)
+
+    monkeypatch.setattr(
+        WorkerTransport, '_io_owner', stalled_io_owner)
+    transport, results, done = make_transport('echo')
+
+    transport.start(_request())
+    result = _reaped(results, done, timeout=5.0)
+
+    assert result.status == 'failure'
+    assert result.problem == transport_module.STALLED_PROBLEM
+    assert transport.active is False
+    release.set()
+    assert _wait_until(lambda: not _worker_threads(), timeout=5.0)
 
 
 def test_pipe_inheritance_failure_releases_parent_handles(

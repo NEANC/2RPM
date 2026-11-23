@@ -26,6 +26,8 @@ FAILURE_PROBLEM = '测试进程未能完成'
 FAILURE_SOLUTION = '请重试；若问题持续，请重启界面后再试'
 CANCELLED_PROBLEM = '测试已取消'
 CANCELLED_SOLUTION = '如需继续，请重新选择测试参数'
+STALLED_PROBLEM = '测试进程通信未能关闭'
+STALLED_SOLUTION = '请重启界面后再试'
 
 _CREATE_NO_WINDOW = 0x08000000
 _HANDLE_FLAG_INHERIT = 0x1
@@ -191,7 +193,8 @@ def _failure_result(request):
         request.revision, 'failure', FAILURE_PROBLEM, FAILURE_SOLUTION)
 
 
-def _terminal_result(request, frames, io_failed, exit_code, cancelled):
+def _terminal_result(request, frames, io_failed, exit_code, cancelled,
+                     stalled=False):
     """按唯一结果、退出码与取消状态决定终态。
 
     Args:
@@ -200,10 +203,15 @@ def _terminal_result(request, frames, io_failed, exit_code, cancelled):
         io_failed: 写入或读取是否失败。
         exit_code: 子进程退出码。
         cancelled: 终态提交前是否已请求取消。
+        stalled: I/O 所有者是否在超时后仍未收尾。
 
     Returns:
         TestResult: 唯一终态结果。
     """
+    if stalled:
+        return TestResult(
+            PROTOCOL_VERSION, request.request_id, request.document,
+            request.revision, 'failure', STALLED_PROBLEM, STALLED_SOLUTION)
     if exit_code == 0 and not io_failed and len(frames) == 1:
         outcome = worker_protocol.parse_result(frames[0], request)
         if outcome is not None:
@@ -535,15 +543,16 @@ class WorkerTransport:
                 break
             except subprocess.TimeoutExpired:
                 continue
-        io_thread.join()
+        io_thread.join(timeout=IO_JOIN_TIMEOUT)
+        stalled = io_thread.is_alive()
         with self._lock:
             frames = list(self._frames)
             io_failed = self._io_failed
         exit_code = process.returncode
         process = None
-        self._commit(request, frames, io_failed, exit_code)
+        self._commit(request, frames, io_failed or stalled, exit_code, stalled)
 
-    def _commit(self, request, frames, io_failed, exit_code):
+    def _commit(self, request, frames, io_failed, exit_code, stalled=False):
         """在进程退出与 I/O 收尾后投递唯一终态。
 
         Args:
@@ -551,6 +560,7 @@ class WorkerTransport:
             frames: 读到的全部结果消息。
             io_failed: 读写是否失败。
             exit_code: 子进程退出码。
+            stalled: I/O 所有者是否在超时后仍未收尾。
         """
         with self._lock:
             if self._delivered:
@@ -562,7 +572,7 @@ class WorkerTransport:
             self._threads = []
             callback = self.on_reaped
         result = _terminal_result(
-            request, frames, io_failed, exit_code, cancelled)
+            request, frames, io_failed, exit_code, cancelled, stalled)
         if callback is None:
             return
         try:
