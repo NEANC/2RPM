@@ -483,6 +483,16 @@ def test_loaded_guard_fails_closed_when_marshal_fails():
     assert host._on_closing() is True
 
 
+def test_version_helper_uses_module_version_without_metadata(monkeypatch):
+    def missing(name):
+        raise RuntimeError('metadata missing')
+
+    monkeypatch.setattr(host_module.importlib.metadata, 'version', missing)
+
+    assert (host_module._installed_webview_version()
+            == host_module.EXPECTED_WEBVIEW_VERSION)
+
+
 def test_pywebview_version_mismatch_prompts(monkeypatch):
     monkeypatch.setattr(
         host_module, '_installed_webview_version', lambda: '6.1.0')

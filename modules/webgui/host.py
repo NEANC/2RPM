@@ -68,11 +68,17 @@ _VERSION_TEXT = (
 
 
 def _installed_webview_version():
-    """读取已安装的 pywebview 发行版本。
+    """读取已安装的 pywebview 版本，兼容冻结包缺少发行元数据。
 
     Returns:
         str: 版本字符串；无法读取时为空字符串。
     """
+    try:
+        from webview._version import __version__
+        if __version__:
+            return __version__
+    except Exception:
+        pass
     try:
         return importlib.metadata.version('pywebview')
     except Exception:
