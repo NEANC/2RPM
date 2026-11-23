@@ -5,6 +5,7 @@
 import ctypes
 import json
 import platform
+import struct
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,6 +14,7 @@ from modules.version import VERSION
 
 IDENTITY_RESOURCE_NAME = '2RPM_IDENTITY'
 RT_RCDATA = 10
+IDENTITY_VERSION_TABLE = '040904B0'
 
 _LOAD_LIBRARY_AS_DATAFILE = 0x00000002
 _LOAD_LIBRARY_AS_IMAGE_RESOURCE = 0x00000020
@@ -148,8 +150,80 @@ def _read_resource_bytes(path):
         free(module)
 
 
+def _read_version_string(path):
+    """读取 PE 版本资源 StringFileInfo 中的身份串。
+
+    Args:
+        path: 候选程序路径。
+
+    Returns:
+        str | None: 身份串原文；缺失、不可读或非 PE 时为 None。
+    """
+    try:
+        version = ctypes.WinDLL('version', use_last_error=True)
+    except OSError:
+        return None
+    get_size = version.GetFileVersionInfoSizeW
+    get_size.argtypes = (ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_uint32))
+    get_size.restype = ctypes.c_uint32
+    get_info = version.GetFileVersionInfoW
+    get_info.argtypes = (
+        ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p)
+    get_info.restype = ctypes.c_int
+    query = version.VerQueryValueW
+    query.argtypes = (
+        ctypes.c_void_p, ctypes.c_wchar_p,
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_uint))
+    query.restype = ctypes.c_int
+
+    size = get_size(str(path), None)
+    if not size:
+        return None
+    buffer = ctypes.create_string_buffer(size)
+    if not get_info(str(path), 0, size, buffer):
+        return None
+
+    def query_bytes(sub_block):
+        """查询版本资源子块的原始字节。"""
+        pointer = ctypes.c_void_p()
+        length = ctypes.c_uint(0)
+        if not query(
+                buffer, sub_block, ctypes.byref(pointer), ctypes.byref(length)):
+            return None
+        if not pointer.value or not length.value:
+            return None
+        return ctypes.string_at(pointer.value, length.value)
+
+    def query_text(sub_block):
+        """查询版本资源子块的宽字符串。"""
+        pointer = ctypes.c_void_p()
+        length = ctypes.c_uint(0)
+        if not query(
+                buffer, sub_block, ctypes.byref(pointer), ctypes.byref(length)):
+            return None
+        if not pointer.value or not length.value:
+            return None
+        return ctypes.wstring_at(pointer.value, length.value).rstrip('\x00')
+
+    tables = [IDENTITY_VERSION_TABLE]
+    translation = query_bytes('\\VarFileInfo\\Translation') or b''
+    for offset in range(0, len(translation) - 3, 4):
+        language, codepage = struct.unpack('<HH', translation[offset:offset + 4])
+        tables.append(f'{language:04X}{codepage:04X}')
+    tables.append('000004B0')
+    for table in dict.fromkeys(tables):
+        value = query_text(
+            f'\\StringFileInfo\\{table}\\{IDENTITY_RESOURCE_NAME}')
+        if value:
+            return value
+    return None
+
+
 def read_identity_resource(path):
     """读取候选程序内嵌的构建身份；失败一律返回 None。
+
+    先读取任务 12 约定的 RT_RCDATA 资源，再读取版本资源中的身份串，
+    两条路径都要求严格四字段 JSON。
 
     Args:
         path: 候选程序路径。
@@ -157,16 +231,21 @@ def read_identity_resource(path):
     Returns:
         BuildIdentity | None: 严格匹配时的身份；否则为 None。
     """
-    try:
-        raw = _read_resource_bytes(path)
-    except Exception:
-        return None
-    if raw is None:
-        return None
-    try:
-        return identity_from_json(raw.decode('utf-8'))
-    except UnicodeDecodeError:
-        return None
+    for reader in (_read_resource_bytes, _read_version_string):
+        try:
+            raw = reader(path)
+        except Exception:
+            continue
+        if raw is None:
+            continue
+        try:
+            text = raw.decode('utf-8')
+        except UnicodeDecodeError:
+            continue
+        identity = identity_from_json(text)
+        if identity is not None:
+            return identity
+    return None
 
 
 def current_identity(*, frozen, executable=None):
