@@ -250,6 +250,7 @@ class Resources:
         Returns:
             str | None: 预览 ID；类型、范围或文件不合法时为 None。
         """
+        # 仅宿主与测试服务登记；前端只能经 Bridge.preview 按已登记 ID 获取。
         try:
             candidate = Path(path).resolve()
         except (OSError, TypeError):
