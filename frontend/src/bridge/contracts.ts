@@ -107,6 +107,57 @@ export type ActionPayload = ActionCommand & { type: 'action' }
 export type ConfirmPayload = ConfirmCommand & { type: 'confirm' }
 export type BridgeCommand = EditPayload | ActionPayload | ConfirmPayload
 
+export type TestKind = 'capture' | 'upload' | 'notify'
+
+export interface TestChannelResult {
+  provider: string
+  status: string
+  reason: string
+}
+
+export interface TestResultView {
+  kind: TestKind
+  request_id: string
+  document: DocumentKey
+  revision: number
+  status: string
+  problem: string
+  solution: string
+  preview_id: string | null
+  upload_url: string | null
+  channels: TestChannelResult[]
+}
+
+export interface TestView {
+  active: boolean
+  stage: string
+  kind: TestKind | null
+  document: DocumentKey | null
+  revision: number
+  transaction_id: string | null
+  phase: string | null
+  options: string[]
+  request_id: string | null
+  result: TestResultView | null
+  visible: boolean
+}
+
+export interface LaunchChange {
+  path: string
+  operation: string
+  before: string
+  after: string
+}
+
+export interface LaunchView {
+  phase: string
+  transaction_id: string
+  document: DocumentKey
+  revision: number
+  options: string[]
+  changes: LaunchChange[]
+}
+
 export interface StateView {
   document: DocumentKey
   revision: number
@@ -137,6 +188,30 @@ export interface Reply {
 export interface PollResult {
   state_version: number
   state: StateView | null
+}
+
+export const LAUNCH_MESSAGES: Record<string, string> = {
+  launched: '已创建 CLI 进程',
+  launch_failed: '无法创建 CLI 进程',
+  cli_not_found: '未找到匹配的 CLI 程序',
+  identity_unavailable: 'GUI 构建身份缺失，无法校验 CLI',
+  validation_failed: '配置存在错误，请先修正后再启动',
+  no_document: '请先保存配置后再启动 CLI',
+  launch_stale: '配置已变化，请重新启动',
+  launch_cancelled: '',
+}
+
+/**
+ * 返回启动 CLI 结果码对应的提示文案。
+ *
+ * Args:
+ *   code: 回复中的稳定结果码。
+ *
+ * Returns:
+ *   str: 安全中文提示；未知结果码返回空字符串。
+ */
+export function launchMessage(code: string): string {
+  return LAUNCH_MESSAGES[code] ?? ''
 }
 
 export interface TransactionView {

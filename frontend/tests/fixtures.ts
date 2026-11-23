@@ -4,11 +4,15 @@ import { nextTick } from 'vue'
 import App from '../src/App.vue'
 import type {
   BridgeCommand,
+  LaunchView,
   RawValue,
   StateView,
+  TestResultView,
+  TestView,
 } from '../src/bridge/contracts'
 import { fieldKey } from '../src/composables/useDraft'
 import { resetShell } from '../src/shell'
+import { resetTestFlow } from '../src/test-flow'
 
 const BASE_RAW: Record<string, RawValue> = {
   'monitor.mode': 'watch',
@@ -312,7 +316,12 @@ export function makePageData(
   }
 }
 
-export function makeState(overrides: Partial<StateView> = {}): StateView {
+export type StateOverrides = Omit<Partial<StateView>, 'test' | 'launch'> & {
+  test?: TestView | null
+  launch?: LaunchView | null
+}
+
+export function makeState(overrides: StateOverrides = {}): StateView {
   return {
     document: { document_id: 'doc-1', generation: 1 },
     revision: 0,
@@ -332,19 +341,69 @@ export function makeState(overrides: Partial<StateView> = {}): StateView {
     page_data: makePageData(),
     launch: null,
     ...overrides,
+  } as unknown as StateView
+}
+
+/** 返回默认测试结果视图，字段与后端 state.test.result 一致。 */
+export function makeTestResult(
+  overrides: Partial<TestResultView> = {},
+): TestResultView {
+  return {
+    kind: 'capture',
+    request_id: 'test-req-1',
+    document: { document_id: 'doc-1', generation: 1 },
+    revision: 0,
+    status: 'success',
+    problem: '',
+    solution: '',
+    preview_id: null,
+    upload_url: null,
+    channels: [],
+    ...overrides,
+  }
+}
+
+/** 返回默认测试状态视图。 */
+export function makeTestView(overrides: Partial<TestView> = {}): TestView {
+  return {
+    active: false,
+    stage: 'idle',
+    kind: null,
+    document: { document_id: 'doc-1', generation: 1 },
+    revision: 0,
+    transaction_id: null,
+    phase: null,
+    options: [],
+    request_id: null,
+    result: null,
+    visible: false,
+    ...overrides,
+  }
+}
+
+/** 返回默认启动状态视图。 */
+export function makeLaunchView(overrides: Partial<LaunchView> = {}): LaunchView {
+  return {
+    phase: 'saving',
+    transaction_id: 'launch-1',
+    document: { document_id: 'doc-1', generation: 1 },
+    revision: 0,
+    options: [],
+    changes: [],
+    ...overrides,
   }
 }
 
 export interface FakeReplyOverride {
   status: string
   code: string
-  state?: Partial<StateView>
+  state?: StateOverrides
 }
 
 export type FakeActionOverride = (
   command: BridgeCommand,
   current: StateView,
-) => Partial<StateView> | FakeReplyOverride | null
+) => StateOverrides | FakeReplyOverride | null
 
 function isReplyOverride(value: unknown): value is FakeReplyOverride {
   return typeof value === 'object' && value !== null
@@ -355,6 +414,8 @@ export interface FakeBridge {
   api: {
     dispatch: (command: BridgeCommand) => Promise<unknown>
     poll: (afterVersion: number) => Promise<unknown>
+    preview?: (previewId: string) => Promise<unknown>
+    chooseImage?: () => Promise<unknown>
   }
   calls: BridgeCommand[]
   current: () => StateView
@@ -364,6 +425,8 @@ export interface FakeBridge {
 export function makeApi(options: {
   state: StateView
   onAction?: FakeActionOverride
+  preview?: (previewId: string) => Promise<unknown>
+  chooseImage?: () => Promise<unknown>
 }): FakeBridge {
   let current = options.state
   const calls: BridgeCommand[] = []
@@ -413,14 +476,14 @@ export function makeApi(options: {
             ...current,
             ...override.state,
             state_version: current.state_version + 1,
-          }
+          } as unknown as StateView
         }
       } else if (override !== null) {
         next = {
           ...current,
           ...override,
           state_version: current.state_version + 1,
-        }
+        } as unknown as StateView
       } else if (command.type === 'edit') {
         next = applyEdit(command)
       }
@@ -438,6 +501,8 @@ export function makeApi(options: {
       state_version: current.state_version,
       state: current,
     }),
+    preview: options.preview,
+    chooseImage: options.chooseImage,
   }
   return { api, calls, current: () => current }
 }
@@ -454,6 +519,8 @@ export interface MountedApp {
 export async function mountApp(options: {
   state: StateView
   onAction?: FakeActionOverride
+  preview?: (previewId: string) => Promise<unknown>
+  chooseImage?: () => Promise<unknown>
 }): Promise<MountedApp> {
   const fake = makeApi(options)
   window.pywebview = { api: fake.api }
@@ -476,5 +543,6 @@ export function cleanupApps(): void {
   }
   delete window.pywebview
   resetShell()
+  resetTestFlow()
   document.body.innerHTML = ''
 }

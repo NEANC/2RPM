@@ -23,6 +23,8 @@ export const BRIDGE_READY_TIMEOUT_MS = 5000
 interface BridgeApi {
   dispatch(command: BridgeCommand): Promise<unknown>
   poll(afterVersion: number): Promise<unknown>
+  preview?(previewId: string): Promise<unknown>
+  chooseImage?(): Promise<unknown>
 }
 
 export interface CommittableDraft {
@@ -58,6 +60,8 @@ export interface BridgeClient {
   sendEdit(field: FieldRef, raw: InputValue): Promise<Reply>
   runAction(name: ActionName, payload?: Record<string, unknown>): Promise<Reply>
   confirm(transaction: TransactionView, choice: string): Promise<Reply>
+  preview(previewId: string): Promise<string | null>
+  chooseImage(): Promise<string | null>
   commitAndRun(
     name: ActionName,
     payload?: Record<string, unknown>,
@@ -273,6 +277,32 @@ export function createClient(api: BridgeApi): BridgeClient {
     })
   }
 
+  async function preview(previewId: string): Promise<string | null> {
+    const method = api.preview
+    if (typeof method !== 'function') {
+      return null
+    }
+    try {
+      const value = await method.call(api, previewId)
+      return typeof value === 'string' && value !== '' ? value : null
+    } catch {
+      return null
+    }
+  }
+
+  async function chooseImage(): Promise<string | null> {
+    const method = api.chooseImage
+    if (typeof method !== 'function') {
+      return null
+    }
+    try {
+      const value = await method.call(api)
+      return typeof value === 'string' && value !== '' ? value : null
+    } catch {
+      return null
+    }
+  }
+
   async function pollOnce(): Promise<StateView | null> {
     if (pollInFlight) {
       return null
@@ -323,6 +353,8 @@ export function createClient(api: BridgeApi): BridgeClient {
     runAction,
     commitAndRun,
     confirm,
+    preview,
+    chooseImage,
     pollOnce,
     startPolling,
     stopPolling,
