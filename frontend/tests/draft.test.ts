@@ -202,4 +202,37 @@ describe('草稿与输入确认', () => {
     await flushPromises()
     expect(dispatch).toHaveBeenCalledTimes(2)
   })
+
+  it('提交失败后重载值仍能回填控件', async () => {
+    let current = state({ state_version: 1 })
+    const dispatch = vi.fn(async (command: BridgeCommand) => ({
+      request_id: command.request_id,
+      status: 'error',
+      code: 'locked',
+      state: state({ state_version: 1, acknowledged_seq: 0 }),
+    }))
+    const wrapper = await mountApp({
+      dispatch,
+      poll: async () => ({
+        state_version: current.state_version,
+        state: current,
+      }),
+    })
+    const input = numberInput(wrapper)
+
+    await input.setValue('99')
+    await flushPromises()
+    expect((input.element as HTMLInputElement).value).toBe('99')
+
+    current = state({
+      state_version: 5,
+      acknowledged_seq: 0,
+      raw: { 'log.max_log_files': '42' },
+      save_status: 'dirty',
+    })
+    await new Promise((resolve) => setTimeout(resolve, 260))
+    await flushPromises()
+
+    expect((input.element as HTMLInputElement).value).toBe('42')
+  })
 })

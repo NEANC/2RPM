@@ -59,21 +59,30 @@ export function useDraft(field: FieldRef, client: BridgeClient): Draft {
   function send(raw: InputValue): Promise<void> {
     const version = ++localVersion
     lastSent = raw
-    const job = client.sendEdit(field, raw).then((reply) => {
-      if (reply.status === 'ok') {
-        ackedVersion = Math.max(ackedVersion, version)
-        lastAcked = raw
-        // 回复应用早于本回调，watcher 可能已按旧确认版本跳过；这里直接回填。
-        if (localVersion === version && key in reply.state.raw) {
-          const presented = reply.state.raw[key]
-          if (value.value !== presented) {
-            value.value = presented
+    const job = client.sendEdit(field, raw).then(
+      (reply) => {
+        if (reply.status === 'ok') {
+          ackedVersion = Math.max(ackedVersion, version)
+          lastAcked = raw
+          // 回复应用早于本回调，watcher 可能已按旧确认版本跳过；这里直接回填。
+          if (localVersion === version && key in reply.state.raw) {
+            const presented = reply.state.raw[key]
+            if (value.value !== presented) {
+              value.value = presented
+            }
           }
+          return
         }
-      } else {
+        // 被拒也是一次已处理结果；放行后续重载值回填控件。
+        ackedVersion = Math.max(ackedVersion, version)
         error.value = '输入未被后端接受，请重试。'
-      }
-    })
+      },
+      (cause) => {
+        ackedVersion = Math.max(ackedVersion, version)
+        error.value = messageOf(cause)
+        throw cause
+      },
+    )
     job.catch(() => {})
     pending = job
     return job
