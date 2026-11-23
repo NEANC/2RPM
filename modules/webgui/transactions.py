@@ -120,19 +120,6 @@ class Transactions:
         """返回当前事务是否为冲突处理菜单。"""
         return self._active is not None and self._active.kind == 'conflict'
 
-    def view(self):
-        """返回当前事务的只读视图。
-
-        Returns:
-            Transaction | None: 事务视图；没有活动事务时为 None。
-        """
-        active = self._active
-        if active is None:
-            return None
-        return Transaction(
-            active.id, active.kind, active.document, active.revision,
-            active.phase, active.choice, active.expected_fingerprint)
-
     def to_state(self):
         """把当前事务转为桥接 JSON 结构。
 
@@ -142,15 +129,17 @@ class Transactions:
         active = self._active
         if active is None:
             return None
-        view = self.view()
+        transaction = Transaction(
+            active.id, active.kind, active.document, active.revision,
+            active.phase, active.choice, active.expected_fingerprint)
         return {
-            'id': view.id,
-            'kind': view.kind,
-            'document': document_key_to_dict(view.document),
-            'revision': view.revision,
-            'phase': view.phase,
-            'choice': view.choice,
-            'expected_fingerprint': view.expected_fingerprint,
+            'id': transaction.id,
+            'kind': transaction.kind,
+            'document': document_key_to_dict(transaction.document),
+            'revision': transaction.revision,
+            'phase': transaction.phase,
+            'choice': transaction.choice,
+            'expected_fingerprint': transaction.expected_fingerprint,
             'options': list(active.options),
             'path': None if active.path is None else str(active.path),
         }
@@ -650,7 +639,6 @@ class Transactions:
             return self._finish(FAILED, request_id)
         session.adopt_switched(document, 'open')
         session.persistence.note_saved(document.fingerprint)
-        self._conflict_backup = None
         return self._finish(COMPLETED, request_id)
 
     def _install(self, request_id, target, expected):
