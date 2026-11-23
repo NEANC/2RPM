@@ -19,6 +19,7 @@ from modules.screenshot.models import capture_failure_message
 from modules.screenshot.retention import FORMAT_SUFFIX
 from modules.screenshot.service import capture
 from modules.utils import parse_push_channels
+from modules.webgui.test_service import TestRequest
 from modules.webgui.test_service import TestResult
 
 
@@ -153,6 +154,8 @@ def summarize_notification(results: list[tuple[str, bool]]) -> str:
 
 def _capture_preview(request):
     """截取用户在测试弹窗显式输入的单个目标并写入会话目录。
+
+    会话目录必须已存在；缺失或非目录时在调用截图前安全失败。
 
     Args:
         request: 测试请求。
@@ -349,7 +352,7 @@ def _notify(request):
         channels=records)
 
 
-def run_test(request) -> TestResult:
+def run_test(request: TestRequest) -> TestResult:
     """执行单次测试并只回传经筛选的真实结果。
 
     Args:
