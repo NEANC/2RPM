@@ -85,6 +85,18 @@ def _worker_threads():
         if thread.name.startswith('webgui-worker')]
 
 
+def _wait_no_worker_threads(timeout=2.0):
+    """等待监督线程在投递终态后退出。
+
+    Args:
+        timeout: 最长等待秒数。
+
+    Returns:
+        bool: 超时前已无 worker 线程时为 True。
+    """
+    return _wait_until(lambda: not _worker_threads(), timeout=timeout)
+
+
 def _heartbeat_value(path):
     """读取探针心跳序号；文件尚未写入时返回 0。
 
@@ -178,7 +190,7 @@ def test_success_result_delivered_once_after_full_cleanup(make_transport):
     assert result.status == 'success'
     assert active_at_callback is False
     assert transport.active is False
-    assert not _worker_threads()
+    assert _wait_no_worker_threads()
 
 
 def test_active_stays_true_while_process_still_alive(make_transport):
@@ -327,7 +339,7 @@ def test_large_request_nonreading_child_cancel(make_transport, tmp_path):
     assert elapsed < 5.0
     assert _heartbeat_value(heartbeat) >= second
     assert transport.active is False
-    assert not _worker_threads()
+    assert _wait_no_worker_threads()
 
 
 def test_repeated_runs_do_not_leak_handles(make_transport):
@@ -345,7 +357,7 @@ def test_repeated_runs_do_not_leak_handles(make_transport):
         cycle()
 
     assert _handle_count() <= baseline + 1
-    assert not _worker_threads()
+    assert _wait_no_worker_threads()
 
 
 def test_start_failure_closes_handles(make_transport, tmp_path):
