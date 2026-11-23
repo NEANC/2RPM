@@ -70,6 +70,17 @@ def test_path_display_relative_full_and_unsaved(tmp_path):
     assert outside['saved'] is True
 
 
+def test_path_with_invalid_characters_does_not_crash(tmp_path):
+    """无法解析的路径回退为原文本，不抛异常。"""
+    result = build_summary({}, 'bad\x00name.yaml', tmp_path)['path']
+
+    assert result == {
+        'text': 'bad\x00name.yaml',
+        'full': 'bad\x00name.yaml',
+        'saved': True,
+    }
+
+
 def test_all_unmet_conditions_are_listed_in_fixed_order(tmp_path):
     """全部未满足原因逐项列出，已满足事件不列任何原因。"""
     config = _default()

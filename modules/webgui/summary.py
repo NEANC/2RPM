@@ -218,7 +218,11 @@ def _path_summary(document_path, program):
     """
     if document_path is None:
         return {'text': UNSAVED_TEXT, 'full': '', 'saved': False}
-    resolved = Path(document_path).resolve()
+    try:
+        resolved = Path(document_path).resolve()
+    except (OSError, ValueError, TypeError):
+        text = str(document_path)
+        return {'text': text, 'full': text, 'saved': True}
     try:
         text = str(resolved.relative_to(program))
     except ValueError:
