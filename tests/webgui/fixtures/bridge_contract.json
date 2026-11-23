@@ -103,7 +103,8 @@
       "conflict": "object|null",
       "diagnostics": "array",
       "transaction": "object|null",
-      "test": "object|null"
+      "test": "object|null",
+      "path": "string|null"
     }
   },
   "reply": {

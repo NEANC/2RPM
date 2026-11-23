@@ -239,11 +239,15 @@ def test_python_dataclasses_match_fixture_objects():
         assert names == tuple(objects[name]), name
 
 
+def test_state_view_path_reflects_current_document(h):
+    assert h.session.state_view().path == str(h.path)
+
+
 def test_python_state_and_reply_keys_match_fixture():
     fixture = _fixture()
     state = StateView(
         DocumentKey('doc', 1), 0, 0, 0, {}, {}, {}, (), False, 'saved',
-        None, (), None, None)
+        None, (), None, None, None)
 
     assert tuple(state_to_dict(state)) == tuple(fixture['objects']['StateView'])
     assert tuple(reply_to_dict(Reply('r', 'ok', 'completed', state))) == tuple(

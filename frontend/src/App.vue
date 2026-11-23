@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, shallowRef } from 'vue'
 
 import {
   BRIDGE_MISSING_MESSAGE,
@@ -37,13 +37,9 @@ const PAGE_TITLES: Record<string, string> = {
 const client = shallowRef<BridgeClient | null>(null)
 const bridgeMissing = ref(false)
 const activePage = ref('home')
-const documentLabel = ref('未保存的新配置')
-const documentPath = ref('')
 const theme = ref<'dark' | 'light'>(resolveTheme())
 
 let pollTimer: ReturnType<typeof setInterval> | null = null
-let currentDocument: DocumentKey | null = null
-let pendingPath: string | null = null
 
 function resolveTheme(): 'dark' | 'light' {
   if (typeof window !== 'undefined'
@@ -99,41 +95,11 @@ function baseName(path: string): string {
   return segments.length > 0 ? segments[segments.length - 1] : path
 }
 
-function observeDocument(next: StateView): void {
-  const transaction = next.transaction
-  const path = transaction !== null && typeof transaction.path === 'string'
-    ? transaction.path
-    : null
-  if (path !== null && path !== '') {
-    pendingPath = path
-  }
-  const identity = next.document
-  const previous = currentDocument
-  if (previous === null) {
-    currentDocument = identity
-    return
-  }
-  const changed = previous.document_id !== identity.document_id
-    || previous.generation !== identity.generation
-  if (changed) {
-    currentDocument = identity
-    if (pendingPath !== null) {
-      documentPath.value = pendingPath
-      documentLabel.value = baseName(pendingPath)
-      pendingPath = null
-    } else {
-      documentPath.value = ''
-      documentLabel.value = '未保存的新配置'
-    }
-    return
-  }
-  if (path === null) {
-    pendingPath = null
-  }
-}
-
 const state = computed<StateView | null>(
   () => client.value?.state.value ?? null)
+const documentPath = computed(() => state.value?.path ?? '')
+const documentLabel = computed(() => (
+  documentPath.value === '' ? '未保存的新配置' : baseName(documentPath.value)))
 const pageTitle = computed(() => PAGE_TITLES[activePage.value] ?? '主页')
 const statusCode = computed(() => state.value?.save_status ?? 'dirty')
 const statusLabel = computed(() => {
@@ -156,12 +122,6 @@ const dialogMessage = computed(() => {
   }
   return '请选择处理方式。'
 })
-
-watch(state, (next) => {
-  if (next !== null) {
-    observeDocument(next)
-  }
-}, { immediate: true })
 
 onMounted(async () => {
   const api = await waitForBridge()

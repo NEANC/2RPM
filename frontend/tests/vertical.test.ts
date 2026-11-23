@@ -34,6 +34,7 @@ function state(overrides: Partial<StateView> = {}): StateView {
     diagnostics: [],
     transaction: null,
     test: null,
+    path: null,
     ...overrides,
   }
 }
@@ -270,21 +271,32 @@ describe('最小纵向链路', () => {
       expect(statusText(wrapper)).toBe(code === 'saved' ? '未保存' : label)
     })
 
-  it('文件信息只在身份切换成功后更新', async () => {
+  it.each([
+    [null, '未保存的新配置', undefined],
+    ['D:\\Configs\\2RPM\\custom.yaml', 'custom.yaml', 'D:\\Configs\\2RPM\\custom.yaml'],
+    ['configs\\2RPM\\default.yaml', 'default.yaml', 'configs\\2RPM\\default.yaml'],
+  ] as const)(
+    '状态栏按当前文档路径显示文件信息（%s）',
+    async (path, label, title) => {
+      const wrapper = await mountApp({
+        dispatch: async (command) => replyFor(command, state({ path })),
+        poll: async () => ({
+          state_version: 1,
+          state: state({ path }),
+        }),
+      })
+
+      expect(wrapper.find('.status-file').text()).toBe(label)
+      expect(wrapper.find('.status-file').attributes('title')).toBe(title)
+    })
+
+  it('文件信息随文档切换后的路径更新', async () => {
     const scripts: StateView[] = [
-      state({ state_version: 1 }),
+      state({ state_version: 1, path: 'D:\\Configs\\2RPM\\first.yaml' }),
       state({
         state_version: 2,
-        transaction: transaction({
-          kind: 'save_as',
-          options: ['cancel'],
-          phase: 'awaiting_path',
-          path: 'D:\\Configs\\2RPM\\custom.yaml',
-        }),
-      }),
-      state({
-        state_version: 3,
         document: { document_id: 'doc-2', generation: 1 },
+        path: 'D:\\Configs\\2RPM\\second.yaml',
       }),
     ]
     let index = 0
@@ -297,17 +309,13 @@ describe('最小纵向链路', () => {
       },
     })
 
-    expect(wrapper.find('.status-file').text()).toBe('未保存的新配置')
+    expect(wrapper.find('.status-file').text()).toBe('first.yaml')
 
     await (wrapper.vm as unknown as { refresh: () => Promise<void> }).refresh()
     await flushPromises()
-    expect(wrapper.find('.status-file').text()).toBe('未保存的新配置')
-
-    await (wrapper.vm as unknown as { refresh: () => Promise<void> }).refresh()
-    await flushPromises()
-    expect(wrapper.find('.status-file').text()).toBe('custom.yaml')
+    expect(wrapper.find('.status-file').text()).toBe('second.yaml')
     expect(wrapper.find('.status-file').attributes('title'))
-      .toBe('D:\\Configs\\2RPM\\custom.yaml')
+      .toBe('D:\\Configs\\2RPM\\second.yaml')
   })
 
   it('桥接缺失时显示可见提示', async () => {

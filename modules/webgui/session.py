@@ -287,6 +287,7 @@ class Session:
                          + copy.deepcopy(tuple(self._notices))),
             transaction=self._transactions.to_state(),
             test=copy.deepcopy(self._test),
+            path=None if self.path is None else str(self.path),
         )
 
     def touch(self):

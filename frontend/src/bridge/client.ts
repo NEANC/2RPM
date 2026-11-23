@@ -89,6 +89,7 @@ function isStateView(value: unknown): value is StateView {
     && Array.isArray(value.diagnostics)
     && (value.transaction === null || isRecord(value.transaction))
     && (value.test === null || isRecord(value.test))
+    && (value.path === null || typeof value.path === 'string')
 }
 
 function parseReply(value: unknown): Reply {

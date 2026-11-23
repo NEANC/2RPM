@@ -21,6 +21,7 @@ function state(overrides: Partial<StateView> = {}): StateView {
     diagnostics: [],
     transaction: null,
     test: null,
+    path: null,
     ...overrides,
   }
 }

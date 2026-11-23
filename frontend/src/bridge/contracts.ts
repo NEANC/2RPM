@@ -112,6 +112,7 @@ export interface StateView {
   diagnostics: Record<string, unknown>[]
   transaction: Record<string, unknown> | null
   test: Record<string, unknown> | null
+  path: string | null
 }
 
 export interface Reply {

@@ -85,6 +85,7 @@ class StateView:
     diagnostics: tuple[dict[str, object], ...]
     transaction: dict[str, object] | None
     test: dict[str, object] | None
+    path: str | None
 
 
 @dataclass(frozen=True)
@@ -169,6 +170,7 @@ def state_to_dict(state):
         'diagnostics': [dict(item) for item in state.diagnostics],
         'transaction': state.transaction,
         'test': state.test,
+        'path': state.path,
     }
 
 
