@@ -5,6 +5,7 @@
 import pytest
 
 from modules.webgui.bridge import Bridge
+from modules.webgui.bridge import MAX_COMMAND_STRING_LENGTH
 
 DOCUMENT = {'document_id': 'a' * 32, 'generation': 1}
 
@@ -223,6 +224,35 @@ def test_poll_contains_resource_failure():
 
     assert result == {'state_version': 0, 'state': None}
     assert dispatcher.polled == [0]
+    assert dispatcher.submitted == []
+
+
+def test_oversized_string_is_rejected_without_dispatch():
+    dispatcher = FakeDispatcher()
+    bridge = Bridge(dispatcher)
+    command = _command()
+    command['request_id'] = 'r' * (MAX_COMMAND_STRING_LENGTH + 1)
+
+    reply = bridge.dispatch(command)
+
+    assert reply['status'] == 'error'
+    assert reply['code'] == 'command_too_large'
+    assert reply['request_id'] == ''
+    assert dispatcher.submitted == []
+
+
+def test_oversized_nested_string_is_rejected_without_dispatch():
+    dispatcher = FakeDispatcher()
+    bridge = Bridge(dispatcher)
+    command = _command()
+    command['payload'] = {
+        'text': 'x' * (MAX_COMMAND_STRING_LENGTH + 1),
+    }
+
+    reply = bridge.dispatch(command)
+
+    assert reply['status'] == 'error'
+    assert reply['code'] == 'command_too_large'
     assert dispatcher.submitted == []
 
 

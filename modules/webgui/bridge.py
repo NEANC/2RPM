@@ -6,6 +6,31 @@ from modules.webgui.contracts import CommandError
 from modules.webgui.contracts import STATUS_ERROR
 from modules.webgui.contracts import parse_command
 
+MAX_COMMAND_STRING_LENGTH = 1024 * 1024
+
+
+def _contains_oversized_string(payload):
+    """检查命令内任意字符串字段是否超过上限。
+
+    Args:
+        payload: 网页传入的任意 JSON 结构。
+
+    Returns:
+        bool: 存在超过 1 MiB 的字符串时为 True。
+    """
+    pending = [payload]
+    while pending:
+        value = pending.pop()
+        if type(value) is str:
+            if len(value) > MAX_COMMAND_STRING_LENGTH:
+                return True
+        elif isinstance(value, dict):
+            pending.extend(value.keys())
+            pending.extend(value.values())
+        elif isinstance(value, (list, tuple)):
+            pending.extend(value)
+    return False
+
 
 class Bridge:
     """网页唯一可见的 Python 能力，不提供窗口、路径或通用执行。"""
@@ -27,8 +52,11 @@ class Bridge:
         try:
             if isinstance(command, dict):
                 candidate = command.get('request_id')
-                if type(candidate) is str:
+                if (type(candidate) is str
+                        and len(candidate) <= MAX_COMMAND_STRING_LENGTH):
                     request_id = candidate
+            if _contains_oversized_string(command):
+                return self._error(request_id, 'command_too_large')
             try:
                 parse_command(command)
             except CommandError as error:
