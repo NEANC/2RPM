@@ -348,6 +348,40 @@ def test_large_request_nonreading_child_cancel(make_transport, tmp_path):
     assert _wait_no_worker_threads()
 
 
+def test_start_encodes_off_caller_thread(make_transport, monkeypatch):
+    calls = []
+    real_encode = transport_module.worker_protocol.encode_message
+
+    def recording_encode(payload):
+        calls.append(threading.get_ident())
+        return real_encode(payload)
+
+    monkeypatch.setattr(
+        transport_module.worker_protocol, 'encode_message', recording_encode)
+    transport, results, done = make_transport('echo')
+    ticks = []
+    stop = threading.Event()
+
+    def heartbeat():
+        while not stop.is_set():
+            ticks.append(time.monotonic())
+            time.sleep(0.01)
+
+    beater = threading.Thread(target=heartbeat, name='probe-heartbeat')
+    beater.start()
+    try:
+        transport.start(_request(config={'blob': 'x' * LARGE_BYTES}))
+        result = _reaped(results, done)
+    finally:
+        stop.set()
+        beater.join()
+
+    gaps = [later - earlier for earlier, later in zip(ticks, ticks[1:])]
+    assert calls and calls[0] != threading.get_ident()
+    assert result.status == 'success'
+    assert max(gaps) < 0.5
+
+
 def test_repeated_runs_do_not_leak_handles(make_transport):
     transport, results, done = make_transport('echo')
 

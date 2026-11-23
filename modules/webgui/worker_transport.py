@@ -303,8 +303,6 @@ class WorkerTransport:
             self._generation += 1
             generation = self._generation
         try:
-            payload = worker_protocol.encode_message(
-                worker_protocol.build_request(request))
             request_fd, result_fd, child_handles = self._open_pipes()
         except BaseException:
             with self._lock:
@@ -324,7 +322,7 @@ class WorkerTransport:
             _close_handle(handle)
         io_thread = threading.Thread(
             target=self._io_owner,
-            args=(generation, payload, request_fd, result_fd),
+            args=(generation, request, request_fd, result_fd),
             name='webgui-worker-io', daemon=False)
         supervisor = threading.Thread(
             target=self._supervise,
@@ -462,12 +460,12 @@ class WorkerTransport:
             stderr=subprocess.DEVNULL, close_fds=True,
             creationflags=_CREATE_NO_WINDOW, startupinfo=startup)
 
-    def _io_owner(self, generation, payload, request_fd, result_fd):
-        """唯一的写入、读取与关闭者；登记线程供同步 I/O 取消。
+    def _io_owner(self, generation, request, request_fd, result_fd):
+        """唯一的编码、写入、读取与关闭者；登记线程供同步 I/O 取消。
 
         Args:
             generation: 本轮启动的代际号。
-            payload: 已编码的请求帧。
+            request: 测试服务固定的请求快照。
             request_fd: 父端请求写描述符。
             result_fd: 父端结果读描述符。
         """
@@ -478,11 +476,17 @@ class WorkerTransport:
         failed = False
         frames = []
         try:
-            _write_all(request_fd, payload)
-        except OSError:
+            payload = worker_protocol.encode_message(
+                worker_protocol.build_request(request))
+        except worker_protocol.ProtocolError:
+            payload = None
             failed = True
-        finally:
-            os.close(request_fd)
+        if payload is not None:
+            try:
+                _write_all(request_fd, payload)
+            except OSError:
+                failed = True
+        os.close(request_fd)
         try:
             while True:
                 message = worker_protocol.read_message(
