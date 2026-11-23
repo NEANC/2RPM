@@ -387,7 +387,7 @@ def test_start_failure_releases_after_cleanup(h):
 
     assert reply.status == 'error'
     assert reply.code == 'failed'
-    assert h.worker.closed == 1
+    assert h.worker.closed == 0
     assert h.state.test is None
     assert h.session.test_active is False
 

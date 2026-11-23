@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[2]
 POLL_SECONDS = 0.1
 GRACE_SECONDS = 1.0
 CLOSE_TIMEOUT = 10.0
+IO_JOIN_TIMEOUT = 5.0
 
 FAILURE_PROBLEM = '测试进程未能完成'
 FAILURE_SOLUTION = '请重试；若问题持续，请重启界面后再试'
@@ -113,6 +114,18 @@ def _parent_fd(handle, flags):
         int: 文件描述符。
     """
     return msvcrt.open_osfhandle(handle, flags | os.O_BINARY)
+
+
+def _handle_of(fd):
+    """返回文件描述符对应的原始句柄。
+
+    Args:
+        fd: 已打开的文件描述符。
+
+    Returns:
+        int: OS 句柄值。
+    """
+    return msvcrt.get_osfhandle(fd)
 
 
 def _write_all(fd, data):
@@ -290,20 +303,55 @@ class WorkerTransport:
             raise
         for handle in child_handles:
             _close_handle(handle)
-        with self._handles_lock:
-            self._request_handle = msvcrt.get_osfhandle(request_fd)
-            self._result_handle = msvcrt.get_osfhandle(result_fd)
         io_thread = threading.Thread(
             target=self._io_owner, args=(payload, request_fd, result_fd),
             name='webgui-worker-io', daemon=False)
         supervisor = threading.Thread(
             target=self._supervise, args=(request, process, io_thread),
             name='webgui-worker-supervisor', daemon=False)
+        started = []
+        try:
+            with self._handles_lock:
+                self._request_handle = _handle_of(request_fd)
+                self._result_handle = _handle_of(result_fd)
+            io_thread.start()
+            started.append(io_thread)
+            supervisor.start()
+            started.append(supervisor)
+        except BaseException:
+            self._abort_start(process, request_fd, result_fd, started)
+            raise
         with self._lock:
             self._process = process
             self._threads = [io_thread, supervisor]
-        io_thread.start()
-        supervisor.start()
+
+    def _abort_start(self, process, request_fd, result_fd, started):
+        """启动后段失败时杀死进程、收尾 I/O 并复位为可再次启动。
+
+        Args:
+            process: 已创建的 worker 进程。
+            request_fd: 父端请求写描述符。
+            result_fd: 父端结果读描述符。
+            started: 已启动的 I/O 或监督线程。
+        """
+        if started:
+            self._cancel_io()
+        self._terminate(process)
+        if started:
+            for thread in started:
+                thread.join(timeout=IO_JOIN_TIMEOUT)
+        else:
+            with self._handles_lock:
+                self._request_handle = None
+                self._result_handle = None
+            os.close(request_fd)
+            os.close(result_fd)
+        with self._lock:
+            self._request = None
+            self._process = None
+            self._threads = []
+            self._frames = []
+            self._io_failed = False
 
     def cancel(self, request_id):
         """只为匹配的活动请求设置取消信号并中止堵塞 I/O。

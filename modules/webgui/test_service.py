@@ -641,12 +641,9 @@ class TestService:
         try:
             self.worker.start(request)
         except Exception:
-            try:
-                self.worker.close()
-            finally:
-                self._active = None
-                session.notify(START_FAILED_NOTICE, START_FAILED_MESSAGE)
-                self._refresh()
+            self._active = None
+            session.notify(START_FAILED_NOTICE, START_FAILED_MESSAGE)
+            self._refresh()
             return self._error(request_id, 'failed')
         return self._ok(request_id, 'test_started')
 

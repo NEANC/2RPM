@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from modules.webgui import worker_transport as transport_module
 from modules.webgui.contracts import PROTOCOL_VERSION
 from modules.webgui.contracts import DocumentKey
 from modules.webgui.test_service import TestRequest as Request
@@ -392,3 +393,31 @@ def test_cancel_sends_terminate_then_kill(make_transport, monkeypatch):
     assert _reaped(results, done).status == 'cancelled'
     assert calls[0] == 'terminate'
     assert 'kill' not in calls
+
+
+def test_start_failure_after_spawn_allows_restart(
+        make_transport, monkeypatch):
+    real_handle_of = transport_module._handle_of
+    calls = []
+
+    def flaky_handle_of(fd):
+        calls.append(fd)
+        if len(calls) == 1:
+            raise OSError('模拟句柄查询失败')
+        return real_handle_of(fd)
+
+    monkeypatch.setattr(
+        transport_module, '_handle_of', flaky_handle_of)
+    transport, results, done = make_transport('echo')
+
+    with pytest.raises(OSError):
+        transport.start(_request())
+
+    assert transport.active is False
+    assert transport.pid is None
+    assert not _worker_threads()
+
+    transport.start(_request())
+
+    assert _reaped(results, done).status == 'success'
+    assert transport.active is False
