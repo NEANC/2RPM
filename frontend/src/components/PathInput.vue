@@ -1,12 +1,15 @@
 <script setup lang="ts">
-defineProps<{
+withDefaults(defineProps<{
   modelValue: string
   label: string
   field: string
   hint?: string
   placeholder?: string
   disabled?: boolean
-}>()
+  showPicker?: boolean
+}>(), {
+  showPicker: true,
+})
 
 const emit = defineEmits<{
   (event: 'input', value: string): void
@@ -41,6 +44,7 @@ function onCompositionEnd(event: CompositionEvent): void {
         @compositionend="onCompositionEnd"
       />
       <button
+        v-if="showPicker"
         class="path-action"
         type="button"
         data-action="select_path"

@@ -1,17 +1,20 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 
 import { BridgeError, type BridgeClient } from '../bridge/client'
 import type { ActionName } from '../bridge/contracts'
 import CollapsibleCard from '../components/CollapsibleCard.vue'
 import PathInput from '../components/PathInput.vue'
 import RawInput from '../components/RawInput.vue'
+import { useFieldFocus } from '../composables/useFieldFocus'
 import { useDraft, type Draft } from '../composables/useDraft'
-import { focusRequest } from '../shell'
 
 const props = defineProps<{
   client: BridgeClient
 }>()
+
+/** 本地目标分类；与后端摘要的分类集合保持一致。 */
+type LocalKind = 'file' | 'task' | 'process' | 'unknown'
 
 const mode = useDraft(
   { path: ['monitor', 'mode'], item_id: null }, props.client)
@@ -76,23 +79,51 @@ const summaryKind = computed(() => {
   const kind = summary?.monitor?.kind
   return typeof kind === 'string' ? kind : 'unknown'
 })
-const targetKind = computed(() => {
-  if (summaryKind.value === 'task') {
-    return 'task'
-  }
-  if (summaryKind.value === 'file') {
-    return 'file'
+
+/** 把后端摘要分类规范化为本地分类。 */
+function toLocalKind(value: string): LocalKind {
+  if (value === 'file' || value === 'task' || value === 'process') {
+    return value
   }
   return 'unknown'
+}
+
+const targetKind = ref<LocalKind>(toLocalKind(summaryKind.value))
+const userChosen = ref(false)
+
+const documentIdentity = computed(() => {
+  const document = props.client.state.value?.document
+  return document === undefined
+    ? ''
+    : `${document.document_id}:${document.generation}`
 })
+
 const isLaunch = computed(() => modeValue.value === 'launch')
-const isProcess = computed(() => summaryKind.value === 'process')
+const targetLabel = computed(
+  () => (targetKind.value === 'task' ? '计划任务完整路径' : '目标位置'))
+const targetPlaceholder = computed(
+  () => (targetKind.value === 'file' ? '程序文件绝对路径' : ''))
+const showTargetPicker = computed(() => targetKind.value === 'file')
+const showProcessHint = computed(() => targetKind.value === 'process')
+
 const hiddenNotices = computed(() => {
   const diagnostics = props.client.state.value?.diagnostics ?? []
   return diagnostics.filter(
     (item) => item.kind === 'issue'
       && item.hidden === true
       && item.page === 'monitor')
+})
+
+watch(summaryKind, (kind) => {
+  if (userChosen.value) {
+    return
+  }
+  targetKind.value = toLocalKind(kind)
+}, { immediate: true })
+
+watch(documentIdentity, () => {
+  userChosen.value = false
+  targetKind.value = toLocalKind(summaryKind.value)
 })
 
 async function run(
@@ -117,6 +148,8 @@ function setTargetKind(kind: 'file' | 'task'): void {
   if (targetKind.value === kind) {
     return
   }
+  targetKind.value = kind
+  userChosen.value = true
   void run('monitor_target_kind', { kind })
 }
 
@@ -127,16 +160,14 @@ function selectTargetFile(): void {
   }, [target])
 }
 
-watch(focusRequest, async (request) => {
-  if (request === null || request.page !== 'monitor') {
-    return
+/** 定位诊断字段前，先把目标卡展开。 */
+function prepareFocus(field: string): void {
+  if (field === 'monitor.target' || field === 'monitor.launch.args') {
+    targetCard.value?.expand()
   }
-  targetCard.value?.expand()
-  await nextTick()
-  const element = root.value?.querySelector<HTMLElement>(
-    `[data-field="${request.field}"]`)
-  element?.focus()
-}, { immediate: true })
+}
+
+useFieldFocus({ page: 'monitor', root, prepare: prepareFocus })
 </script>
 
 <template>
@@ -149,7 +180,13 @@ watch(focusRequest, async (request) => {
 
     <section class="card">
       <h2 class="card-title">运行方式</h2>
-      <div class="segment" role="group" aria-label="运行方式">
+      <div
+        class="segment"
+        role="group"
+        aria-label="运行方式"
+        data-field="monitor.mode"
+        tabindex="-1"
+      >
         <button
           class="segment-button"
           :class="{ active: modeValue === 'watch' }"
@@ -195,42 +232,21 @@ watch(focusRequest, async (request) => {
         </button>
       </div>
 
-      <template v-if="targetKind === 'file'">
-        <PathInput
-          label="目标位置"
-          field="monitor.target"
-          :model-value="targetText"
-          placeholder="程序文件绝对路径"
-          @input="target.setInput"
-          @compositionstart="target.beginComposition"
-          @compositionend="target.endComposition"
-          @select="selectTargetFile"
-          @clear="target.setInput('')"
-        />
-      </template>
-      <template v-else-if="targetKind === 'task'">
-        <RawInput
-          label="计划任务完整路径"
-          field="monitor.target"
-          :model-value="targetText"
-          @input="target.setInput"
-          @compositionstart="target.beginComposition"
-          @compositionend="target.endComposition"
-        />
-      </template>
-      <template v-else>
-        <RawInput
-          label="目标位置"
-          field="monitor.target"
-          :model-value="targetText"
-          @input="target.setInput"
-          @compositionstart="target.beginComposition"
-          @compositionend="target.endComposition"
-        />
-        <p v-if="isProcess" class="hint">
-          此目标需在 YAML 中编辑。
-        </p>
-      </template>
+      <PathInput
+        :label="targetLabel"
+        field="monitor.target"
+        :model-value="targetText"
+        :placeholder="targetPlaceholder"
+        :show-picker="showTargetPicker"
+        @input="target.setInput"
+        @compositionstart="target.beginComposition"
+        @compositionend="target.endComposition"
+        @select="selectTargetFile"
+        @clear="target.setInput('')"
+      />
+      <p v-if="showProcessHint" class="hint">
+        此目标需在 YAML 中编辑。
+      </p>
 
       <template v-if="isLaunch && targetKind === 'file'">
         <RawInput

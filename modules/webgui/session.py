@@ -1147,10 +1147,14 @@ class Session:
                     _lookup(tree, ('monitor', 'launch', 'cwd')),
                     ntpath.dirname(resolved.value), 'set'))
         if kind == 'task':
-            changes.append(Change(
-                ('monitor', 'launch', 'args'),
-                _lookup(tree, ('monitor', 'launch', 'args')),
-                '', 'set'))
+            before_args = _lookup(tree, ('monitor', 'launch', 'args'))
+            if before_args not in (None, ''):
+                changes.append(Change(
+                    ('monitor', 'launch', 'args'), before_args, '', 'set'))
+        changes = [change for change in changes
+                   if change.before != change.after]
+        if not changes:
+            return self._ok(request_id, 'unchanged')
         return self._commit_changes(request_id, changes)
 
     def _select_path(self, command):
@@ -1208,7 +1212,11 @@ class Session:
             selection = chooser(purpose)
         except Exception:
             return self._error(request_id, 'path_unavailable')
-        if type(selection) is not str or not selection.strip():
+        if selection is None:
+            return self._ok(request_id, 'cancelled')
+        if type(selection) is not str:
+            return self._error(request_id, 'invalid_field')
+        if not selection.strip():
             return self._ok(request_id, 'cancelled')
         if resolved.list_path is None:
             tree_path = resolved.path
