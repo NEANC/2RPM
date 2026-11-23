@@ -1,0 +1,394 @@
+#!/usr/bin/env python3
+# -_- coding: utf-8 -_-
+"""worker 传输与监督测试：显式管道、取消、单一终态与资源回收。"""
+
+import ctypes
+import subprocess
+import sys
+import threading
+import time
+from ctypes import wintypes
+from pathlib import Path
+
+import pytest
+
+from modules.webgui.contracts import PROTOCOL_VERSION
+from modules.webgui.contracts import DocumentKey
+from modules.webgui.test_service import TestRequest as Request
+from modules.webgui.worker_transport import WorkerTransport
+
+PROBE = Path(__file__).parent / 'fixtures' / 'worker_probe.py'
+REQUEST_ID = 'test-' + 'd' * 16
+DOCUMENT = DocumentKey('e' * 32, 2)
+LARGE_BYTES = 8 * 1024 * 1024
+
+_KERNEL32 = ctypes.WinDLL('kernel32', use_last_error=True)
+_KERNEL32.GetCurrentProcess.restype = wintypes.HANDLE
+_KERNEL32.GetProcessHandleCount.argtypes = [
+    wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+_KERNEL32.GetProcessHandleCount.restype = wintypes.BOOL
+
+
+def _request(config=None):
+    """构造固定身份的测试请求。
+
+    Args:
+        config: 配置快照；None 时使用最小结构。
+
+    Returns:
+        TestRequest: 待交给 transport 的请求。
+    """
+    return Request(
+        PROTOCOL_VERSION, REQUEST_ID, DOCUMENT, 4,
+        {'push': {'channels': []}} if config is None else config,
+        r'C:\configs', r'C:\previews', 'capture', {})
+
+
+def _probe_command(mode, heartbeat=None):
+    """构造探针命令前缀，transport 会在其后追加内部参数。
+
+    Args:
+        mode: 探针模式。
+        heartbeat: 心跳文件路径。
+
+    Returns:
+        list[str]: 可执行文件与探针参数。
+    """
+    command = [sys.executable, str(PROBE), '--probe-mode', mode]
+    if heartbeat is not None:
+        command.extend(['--probe-heartbeat', str(heartbeat)])
+    return command
+
+
+def _handle_count():
+    """返回当前进程句柄数量。
+
+    Returns:
+        int: 进程句柄计数。
+    """
+    count = wintypes.DWORD()
+    assert _KERNEL32.GetProcessHandleCount(
+        _KERNEL32.GetCurrentProcess(), ctypes.byref(count))
+    return count.value
+
+
+def _worker_threads():
+    """返回仍存活的 worker 后台线程。
+
+    Returns:
+        list[threading.Thread]: 名称以 webgui-worker 开头的线程。
+    """
+    return [
+        thread for thread in threading.enumerate()
+        if thread.name.startswith('webgui-worker')]
+
+
+def _heartbeat_value(path):
+    """读取探针心跳序号；文件尚未写入时返回 0。
+
+    Args:
+        path: 心跳文件路径。
+
+    Returns:
+        int: 最近一次心跳序号。
+    """
+    try:
+        return int(path.read_text(encoding='utf-8').strip() or 0)
+    except (FileNotFoundError, ValueError):
+        return 0
+
+
+def _wait_until(predicate, timeout=10.0):
+    """轮询等待条件成立。
+
+    Args:
+        predicate: 返回布尔值的条件。
+        timeout: 最长等待秒数。
+
+    Returns:
+        bool: 条件在超时前成立时为 True。
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+@pytest.fixture
+def make_transport():
+    """返回自动关闭的 transport 工厂，并在收尾后检查无后台线程。"""
+    created = []
+
+    def factory(mode='echo', heartbeat=None, command=None):
+        results = []
+        done = threading.Event()
+
+        def on_reaped(result):
+            results.append((result, transport.active))
+            done.set()
+
+        transport = WorkerTransport(
+            on_reaped=on_reaped,
+            command=command if command is not None else _probe_command(
+                mode, heartbeat))
+        created.append(transport)
+        return transport, results, done
+
+    try:
+        yield factory
+    finally:
+        for transport in created:
+            transport.close()
+        assert all(transport.active is False for transport in created)
+        assert _wait_until(lambda: not _worker_threads(), timeout=5.0)
+
+
+def _reaped(results, done, timeout=10.0):
+    """等待终态投递并返回唯一结果。
+
+    Args:
+        results: 回调记录的结果列表。
+        done: 终态事件。
+        timeout: 最长等待秒数。
+
+    Returns:
+        TestResult: 唯一终态结果。
+    """
+    assert done.wait(timeout), 'worker 未在超时内回收'
+    assert len(results) == 1, results
+    return results[0][0]
+
+
+def test_success_result_delivered_once_after_full_cleanup(make_transport):
+    transport, results, done = make_transport('echo')
+
+    transport.start(_request())
+
+    assert transport.active is True
+    result = _reaped(results, done)
+    received, active_at_callback = results[0]
+    assert received is result
+    assert result.request_id == REQUEST_ID
+    assert result.document == DOCUMENT
+    assert result.revision == 4
+    assert result.status == 'success'
+    assert active_at_callback is False
+    assert transport.active is False
+    assert not _worker_threads()
+
+
+def test_active_stays_true_while_process_still_alive(make_transport):
+    transport, results, done = make_transport('linger')
+
+    transport.start(_request())
+
+    assert _wait_until(lambda: transport.active, timeout=1.0)
+    time.sleep(0.2)
+    assert done.is_set() is False
+    assert transport.active is True
+    assert _reaped(results, done).status == 'success'
+
+
+def test_eof_before_exit_does_not_release_active(make_transport):
+    transport, results, done = make_transport('eof-linger')
+
+    transport.start(_request())
+
+    time.sleep(0.2)
+    assert done.is_set() is False
+    assert transport.active is True
+    result = _reaped(results, done)
+    assert result.status == 'failure'
+    assert result.request_id == REQUEST_ID
+    assert transport.active is False
+
+
+@pytest.mark.parametrize('mode', ['invalid-json', 'truncated', 'extra'])
+def test_malformed_result_is_failure(make_transport, mode):
+    transport, results, done = make_transport(mode)
+
+    transport.start(_request())
+
+    result = _reaped(results, done)
+    assert result.status == 'failure'
+    assert result.request_id == REQUEST_ID
+    assert result.document == DOCUMENT
+    assert result.revision == 4
+    assert 'oops' not in result.problem
+    assert 'Traceback' not in result.problem
+    assert 'Traceback' not in result.solution
+
+
+def test_empty_result_is_failure(make_transport):
+    transport, results, done = make_transport('empty')
+
+    transport.start(_request())
+
+    result = _reaped(results, done)
+    assert result.status == 'failure'
+    assert result.problem == '测试进程未能完成'
+
+
+def test_nonzero_exit_is_failure(make_transport):
+    transport, results, done = make_transport('nonzero')
+
+    transport.start(_request())
+
+    assert _reaped(results, done).status == 'failure'
+
+
+def test_failure_result_is_delivered_verbatim(make_transport):
+    transport, results, done = make_transport('fail')
+
+    transport.start(_request())
+
+    result = _reaped(results, done)
+    assert result.status == 'failure'
+    assert result.problem == '探针报告失败'
+    assert result.solution == '请重新测试'
+
+
+def test_cancel_during_spawn_is_cancelled(make_transport):
+    transport, results, done = make_transport('delay')
+
+    transport.start(_request())
+    transport.cancel(REQUEST_ID)
+
+    started = time.monotonic()
+    result = _reaped(results, done)
+    assert result.status == 'cancelled'
+    assert time.monotonic() - started < 5.0
+    assert transport.active is False
+
+
+def test_cancel_ignores_unknown_request_id(make_transport):
+    transport, results, done = make_transport('echo')
+
+    transport.start(_request())
+    transport.cancel('test-unknown')
+
+    assert _reaped(results, done).status == 'success'
+
+
+def test_cancel_after_terminal_commit_is_noop(make_transport):
+    transport, results, done = make_transport('echo')
+
+    transport.start(_request())
+    assert _reaped(results, done).status == 'success'
+
+    transport.cancel(REQUEST_ID)
+    time.sleep(0.2)
+    assert len(results) == 1
+    assert transport.active is False
+
+
+def test_cancel_race_delivers_single_terminal(make_transport):
+    transport, results, done = make_transport('linger')
+
+    transport.start(_request())
+    threads = [
+        threading.Thread(target=transport.cancel, args=(REQUEST_ID,))
+        for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    result = _reaped(results, done)
+    assert result.status in ('success', 'cancelled')
+    time.sleep(0.2)
+    assert len(results) == 1
+    assert transport.active is False
+
+
+def test_large_request_nonreading_child_cancel(make_transport, tmp_path):
+    heartbeat = tmp_path / 'heartbeat'
+    transport, results, done = make_transport(
+        'nonreading', heartbeat=heartbeat)
+
+    transport.start(_request(config={'blob': 'x' * LARGE_BYTES}))
+
+    assert _wait_until(lambda: _heartbeat_value(heartbeat) >= 2)
+    first = _heartbeat_value(heartbeat)
+    time.sleep(0.25)
+    second = _heartbeat_value(heartbeat)
+    assert second > first, '子进程在请求写入阻塞时不再心跳'
+
+    started = time.monotonic()
+    transport.cancel(REQUEST_ID)
+    result = _reaped(results, done)
+    elapsed = time.monotonic() - started
+
+    assert result.status == 'cancelled'
+    assert elapsed < 5.0
+    assert _heartbeat_value(heartbeat) >= second
+    assert transport.active is False
+    assert not _worker_threads()
+
+
+def test_repeated_runs_do_not_leak_handles(make_transport):
+    transport, results, done = make_transport('echo')
+
+    def cycle():
+        results.clear()
+        done.clear()
+        transport.start(_request())
+        assert _reaped(results, done).status == 'success'
+
+    cycle()
+    baseline = _handle_count()
+    for _ in range(3):
+        cycle()
+
+    assert _handle_count() <= baseline + 1
+    assert not _worker_threads()
+
+
+def test_start_failure_closes_handles(make_transport, tmp_path):
+    transport, _, _ = make_transport(
+        command=[str(tmp_path / 'missing-worker.exe')])
+    handles_before = _handle_count()
+
+    with pytest.raises(OSError):
+        transport.start(_request())
+
+    assert transport.active is False
+    assert _handle_count() == handles_before
+    assert not _worker_threads()
+
+
+def test_start_while_active_is_rejected(make_transport):
+    transport, results, done = make_transport('linger')
+
+    transport.start(_request())
+    with pytest.raises(RuntimeError):
+        transport.start(_request())
+
+    assert _reaped(results, done).status == 'success'
+
+
+def test_cancel_sends_terminate_then_kill(make_transport, monkeypatch):
+    transport, results, done = make_transport('nonreading')
+    calls = []
+    real_terminate = subprocess.Popen.terminate
+    real_kill = subprocess.Popen.kill
+
+    def terminate(process):
+        calls.append('terminate')
+        return real_terminate(process)
+
+    def kill(process):
+        calls.append('kill')
+        return real_kill(process)
+
+    monkeypatch.setattr(subprocess.Popen, 'terminate', terminate)
+    monkeypatch.setattr(subprocess.Popen, 'kill', kill)
+
+    transport.start(_request())
+    transport.cancel(REQUEST_ID)
+
+    assert _reaped(results, done).status == 'cancelled'
+    assert calls[0] == 'terminate'
+    assert 'kill' not in calls
