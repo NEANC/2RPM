@@ -104,18 +104,23 @@ def _wait_no_worker_threads(timeout=2.0):
 
 
 def _heartbeat_value(path):
-    """读取探针心跳序号；文件尚未写入时返回 0。
+    """读取探针心跳序号；写入中途读到空文件时重试。
 
     Args:
         path: 心跳文件路径。
 
     Returns:
-        int: 最近一次心跳序号。
+        int: 最近一次心跳序号；始终不可读时为 0。
     """
-    try:
-        return int(path.read_text(encoding='utf-8').strip() or 0)
-    except (FileNotFoundError, ValueError):
-        return 0
+    for _ in range(20):
+        try:
+            text = path.read_text(encoding='utf-8').strip()
+            if text:
+                return int(text)
+        except (FileNotFoundError, ValueError):
+            pass
+        time.sleep(0.005)
+    return 0
 
 
 def _wait_until(predicate, timeout=10.0):
