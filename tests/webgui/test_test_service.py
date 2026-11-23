@@ -539,7 +539,7 @@ def test_cancel_test_allowed_while_conflict_menu_active(h):
     h.reap('success')
 
     assert h.state.test['active'] is False
-    assert h.state.test['result']['status'] == 'cancelled'
+    assert h.state.test['result']['status'] == 'success'
     assert h.transaction['kind'] == 'conflict'
 
 

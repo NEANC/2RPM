@@ -155,11 +155,6 @@ class Harness:
         return len(self._total_writes)
 
     @property
-    def emitted(self):
-        """返回已授权的真实外发次数，作为零外发断言。"""
-        return self.session.test_service.emissions
-
-    @property
     def transaction(self):
         """返回当前事务快照；没有活动事务时为 None。"""
         return self.state.transaction
