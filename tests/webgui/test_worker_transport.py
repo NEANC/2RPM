@@ -421,22 +421,50 @@ def test_start_failure_after_spawn_allows_restart(
         make_transport, monkeypatch):
     real_start = threading.Thread.start
     calls = []
+    armed = {'value': False}
 
     def failing_start(thread):
-        if thread.name == 'webgui-worker-io' and not calls:
+        if (thread.name == 'webgui-worker-io' and armed['value']
+                and not calls):
             calls.append(thread.name)
             raise RuntimeError('模拟线程启动失败')
         return real_start(thread)
 
     monkeypatch.setattr(threading.Thread, 'start', failing_start)
     transport, results, done = make_transport('echo')
+    opened = []
+    real_open_pipes = WorkerTransport._open_pipes
 
+    def recording_open_pipes(self):
+        handles = real_open_pipes(self)
+        opened.append(handles[:2])
+        return handles
+
+    monkeypatch.setattr(
+        WorkerTransport, '_open_pipes', recording_open_pipes)
+    transport.start(_request())
+    assert _reaped(results, done).status == 'success'
+    results.clear()
+    done.clear()
+    opened.clear()
+    assert _wait_no_worker_threads()
+    gc.collect()
+    handles_before = _handle_count()
+
+    armed['value'] = True
     with pytest.raises(RuntimeError):
         transport.start(_request())
+    armed['value'] = False
 
     assert transport.active is False
     assert transport.pid is None
     assert not _worker_threads()
+    gc.collect()
+    assert _handle_count() <= handles_before + 1
+    assert len(opened) == 1
+    for fd in opened[0]:
+        with pytest.raises(OSError):
+            os.fstat(fd)
 
     transport.start(_request())
 
