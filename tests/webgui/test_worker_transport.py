@@ -348,6 +348,40 @@ def test_large_request_nonreading_child_cancel(make_transport, tmp_path):
     assert _wait_no_worker_threads()
 
 
+def test_close_during_spawn_aborts_start(make_transport, monkeypatch):
+    real_spawn = WorkerTransport._spawn
+    spawned = threading.Event()
+    proceed = threading.Event()
+
+    def slow_spawn(self, *args):
+        spawned.set()
+        proceed.wait(5)
+        return real_spawn(self, *args)
+
+    monkeypatch.setattr(WorkerTransport, '_spawn', slow_spawn)
+    transport, results, done = make_transport('echo')
+    errors = []
+
+    def starter():
+        try:
+            transport.start(_request())
+        except Exception as error:
+            errors.append(error)
+
+    thread = threading.Thread(target=starter, name='starter')
+    thread.start()
+    assert spawned.wait(5)
+    transport.close()
+    proceed.set()
+    thread.join(5)
+
+    assert len(errors) == 1
+    assert isinstance(errors[0], RuntimeError)
+    assert transport.active is False
+    assert transport.pid is None
+    assert _wait_no_worker_threads(timeout=1.0)
+
+
 def test_start_encodes_off_caller_thread(make_transport, monkeypatch):
     calls = []
     real_encode = transport_module.worker_protocol.encode_message

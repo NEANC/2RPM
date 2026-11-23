@@ -320,6 +320,11 @@ class WorkerTransport:
             raise
         for handle in child_handles:
             _close_handle(handle)
+        with self._lock:
+            closed = self._closed
+        if closed:
+            self._abort_start(process, request_fd, result_fd, [])
+            raise RuntimeError('worker 已关闭')
         io_thread = threading.Thread(
             target=self._io_owner,
             args=(generation, request, request_fd, result_fd),
