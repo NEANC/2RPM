@@ -96,6 +96,26 @@ def _new_id():
     return secrets.token_hex(8)
 
 
+def classify_save_target(target, current_path, baseline_fingerprint):
+    """判断保存目标应直接安装还是先取得覆盖确认。
+
+    Args:
+        target: 规范化后的绝对目标路径。
+        current_path: 当前文档路径；无路径时为 None。
+        baseline_fingerprint: 当前文档基线指纹。
+
+    Returns:
+        tuple[str, str | None]: ('install', 期望指纹) 或
+        ('overwrite', 当前目标指纹)。
+    """
+    current = fingerprint(target)
+    if target == current_path and current == baseline_fingerprint:
+        return 'install', current
+    if current is None:
+        return 'install', None
+    return 'overwrite', current
+
+
 class Transactions:
     """独占会话的文件、确认、冲突与退出事务管理器。"""
 
@@ -620,13 +640,12 @@ class Transactions:
         if session.has_disk_block() and target == session.path:
             self._request('save_as')
             return self._error(request_id, 'same_path')
-        current = fingerprint(target)
-        if target == session.path and current == session.baseline_fingerprint:
-            return self._install(request_id, target, current)
-        if current is None:
-            return self._install(request_id, target, None)
+        decision, value = classify_save_target(
+            target, session.path, session.baseline_fingerprint)
+        if decision == 'install':
+            return self._install(request_id, target, value)
         active.path = target
-        active.expected_fingerprint = current
+        active.expected_fingerprint = value
         active.phase = AWAITING_OVERWRITE
         active.choice = None
         active.options = ('overwrite', 'cancel')

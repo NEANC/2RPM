@@ -25,6 +25,7 @@ from modules.webgui.persistence import SAVED
 from modules.webgui.persistence import SAVING
 from modules.webgui.persistence import fingerprint
 from modules.webgui.persistence import is_incomplete
+from modules.webgui.transactions import classify_save_target
 
 
 KINDS = ('capture', 'upload', 'notify')
@@ -439,13 +440,12 @@ class TestService:
         """
         session = self._session
         prep = self._preparing
-        current = fingerprint(target)
-        if target == session.path and current == session.baseline_fingerprint:
-            return self._install(request_id, target, current)
-        if current is None:
-            return self._install(request_id, target, None)
+        decision, value = classify_save_target(
+            target, session.path, session.baseline_fingerprint)
+        if decision == 'install':
+            return self._install(request_id, target, value)
         prep.path = target
-        prep.expected = current
+        prep.expected = value
         prep.phase = AWAITING_OVERWRITE
         prep.options = ('overwrite', 'cancel')
         self._refresh()
@@ -464,6 +464,8 @@ class TestService:
         """
         session = self._session
         prep = self._preparing
+        if session.persistence.is_saving():
+            return self._abort(request_id, 'busy')
         try:
             saved = session.persistence.saver(
                 session.draft_document, target,
@@ -627,10 +629,14 @@ class TestService:
         if (not self._stable_items_valid(prep.parameters)
                 or not self._image_available(prep.parameters)):
             return self._abort(request_id, 'test_stale', notice=True)
+        config_dir = Path(path).resolve().parent
+        session_dir = Path(self._session_dir).resolve()
+        if not config_dir.is_absolute() or not session_dir.is_absolute():
+            return self._abort(request_id, 'test_stale')
         request = TestRequest(
             PROTOCOL_VERSION, _new_id('test'), session.document_key,
             session.revision, copy.deepcopy(session.draft_document.tree),
-            str(Path(path).parent), str(self._session_dir), prep.kind,
+            str(config_dir), str(session_dir), prep.kind,
             copy.deepcopy(prep.parameters))
         self._preparing = None
         self._result = None
