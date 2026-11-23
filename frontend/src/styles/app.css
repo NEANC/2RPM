@@ -953,3 +953,131 @@ body {
   width: 100%;
   margin-bottom: 12px;
 }
+
+.test-dialog,
+.test-result,
+.launch-dialog {
+  width: min(520px, calc(100vw - 48px));
+}
+
+.test-dialog .field {
+  margin-bottom: 8px;
+}
+
+.test-host-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.test-host-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-alt);
+  font-size: 13px;
+}
+
+.test-host-radio {
+  margin: 0;
+}
+
+.test-image-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.test-image-name {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.test-preview {
+  display: block;
+  max-width: 100%;
+  max-height: 320px;
+  margin: 8px 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  object-fit: contain;
+}
+
+.test-channels {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 8px 0 12px;
+  padding: 0;
+  list-style: none;
+}
+
+.test-channel {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 0;
+  border-top: 1px solid var(--border);
+  font-size: 13px;
+}
+
+.test-channel-name {
+  font-weight: 700;
+}
+
+.test-channel-status {
+  color: var(--text-secondary);
+}
+
+.test-channel-reason {
+  flex: 1 1 100%;
+  color: var(--text-secondary);
+  word-break: break-word;
+}
+
+.launch-changes {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0 0 16px;
+  padding: 0;
+  list-style: none;
+}
+
+.launch-change {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 4px 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-alt);
+  font-size: 13px;
+}
+
+.launch-path {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-weight: 700;
+}
+
+.launch-operation {
+  color: var(--text-secondary);
+}
+
+.launch-values {
+  grid-column: 1 / -1;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+

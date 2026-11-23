@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, shallowRef } from 'vue'
+import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 
 import {
   BRIDGE_MISSING_MESSAGE,
@@ -8,12 +8,21 @@ import {
   waitForBridge,
   type BridgeClient,
 } from './bridge/client'
-import { isDocumentKey } from './bridge/contracts'
+import { isDocumentKey, launchMessage } from './bridge/contracts'
 import type {
+  LaunchChange,
+  LaunchView,
   StateView,
+  TestChannelResult,
+  TestKind,
+  TestResultView,
+  TestView,
   TransactionView,
 } from './bridge/contracts'
 import ConfirmDialog from './components/ConfirmDialog.vue'
+import LaunchDialog from './components/LaunchDialog.vue'
+import TestDialog from './components/TestDialog.vue'
+import TestResultDialog from './components/TestResultDialog.vue'
 import ExternalPage from './pages/ExternalPage.vue'
 import HomePage from './pages/HomePage.vue'
 import LogsPage from './pages/LogsPage.vue'
@@ -22,6 +31,25 @@ import PushPage from './pages/PushPage.vue'
 import ScreenshotPage from './pages/ScreenshotPage.vue'
 import SettingsPage from './pages/SettingsPage.vue'
 import { activePage, pageModalOpen } from './shell'
+import {
+  dismissedRequestId,
+  requestedKind,
+  testNotice,
+} from './test-flow'
+
+const TEST_CONFIRM_PHASES = [
+  'awaiting_save',
+  'awaiting_send',
+  'awaiting_path_confirm',
+  'awaiting_overwrite',
+]
+
+const TEST_MESSAGES: Record<string, string> = {
+  awaiting_save: '测试前需要保存当前配置，是否继续？',
+  awaiting_send: '该测试会向外部服务发送真实请求，是否继续？',
+  awaiting_path_confirm: '将把当前配置保存到所选路径，是否继续？',
+  awaiting_overwrite: '目标文件已存在，是否覆盖？',
+}
 
 const SAVE_STATUS_LABELS: Record<string, string> = {
   saved: '已保存',
@@ -74,6 +102,108 @@ function baseName(path: string): string {
   return segments.length > 0 ? segments[segments.length - 1] : path
 }
 
+function asTestKind(value: unknown): TestKind | null {
+  if (value === 'capture' || value === 'upload' || value === 'notify') {
+    return value
+  }
+  return null
+}
+
+function asTestChannels(value: unknown): TestChannelResult[] {
+  if (!Array.isArray(value)) {
+    return []
+  }
+  return value.filter(isRecord).map((entry) => ({
+    provider: typeof entry.provider === 'string' ? entry.provider : '',
+    status: typeof entry.status === 'string' ? entry.status : '',
+    reason: typeof entry.reason === 'string' ? entry.reason : '',
+  }))
+}
+
+function asTestResult(
+  value: Record<string, unknown> | null,
+): TestResultView | null {
+  if (value === null) {
+    return null
+  }
+  const kind = asTestKind(value.kind)
+  if (kind === null || !isDocumentKey(value.document)) {
+    return null
+  }
+  return {
+    kind,
+    request_id: typeof value.request_id === 'string' ? value.request_id : '',
+    document: value.document,
+    revision: typeof value.revision === 'number' ? value.revision : 0,
+    status: typeof value.status === 'string' ? value.status : '',
+    problem: typeof value.problem === 'string' ? value.problem : '',
+    solution: typeof value.solution === 'string' ? value.solution : '',
+    preview_id: typeof value.preview_id === 'string' ? value.preview_id : null,
+    upload_url: typeof value.upload_url === 'string' ? value.upload_url : null,
+    channels: asTestChannels(value.channels),
+  }
+}
+
+function asTestView(
+  value: Record<string, unknown> | null,
+): TestView | null {
+  if (value === null || typeof value.stage !== 'string') {
+    return null
+  }
+  return {
+    active: value.active === true,
+    stage: value.stage,
+    kind: asTestKind(value.kind),
+    document: isDocumentKey(value.document) ? value.document : null,
+    revision: typeof value.revision === 'number' ? value.revision : 0,
+    transaction_id: typeof value.transaction_id === 'string'
+      ? value.transaction_id
+      : null,
+    phase: typeof value.phase === 'string' ? value.phase : null,
+    options: Array.isArray(value.options)
+      ? value.options.filter(
+        (item): item is string => typeof item === 'string')
+      : [],
+    request_id: typeof value.request_id === 'string' ? value.request_id : null,
+    result: asTestResult(isRecord(value.result) ? value.result : null),
+    visible: value.visible === true,
+  }
+}
+
+function asLaunchChanges(value: unknown): LaunchChange[] {
+  if (!Array.isArray(value)) {
+    return []
+  }
+  return value.filter(isRecord).map((entry) => ({
+    path: typeof entry.path === 'string' ? entry.path : '',
+    operation: typeof entry.operation === 'string' ? entry.operation : '',
+    before: typeof entry.before === 'string' ? entry.before : '',
+    after: typeof entry.after === 'string' ? entry.after : '',
+  }))
+}
+
+function asLaunchView(
+  value: Record<string, unknown> | null,
+): LaunchView | null {
+  if (value === null
+      || typeof value.phase !== 'string'
+      || typeof value.transaction_id !== 'string'
+      || !isDocumentKey(value.document)) {
+    return null
+  }
+  return {
+    phase: value.phase,
+    transaction_id: value.transaction_id,
+    document: value.document,
+    revision: typeof value.revision === 'number' ? value.revision : 0,
+    options: Array.isArray(value.options)
+      ? value.options.filter(
+        (item): item is string => typeof item === 'string')
+      : [],
+    changes: asLaunchChanges(value.changes),
+  }
+}
+
 const state = computed<StateView | null>(
   () => client.value?.state.value ?? null)
 const documentPath = computed(() => state.value?.path ?? '')
@@ -108,6 +238,112 @@ const dialogMessage = computed(() => {
   return '请选择处理方式。'
 })
 
+const test = computed<TestView | null>(
+  () => asTestView(state.value?.test ?? null))
+const launch = computed<LaunchView | null>(
+  () => asLaunchView(state.value?.launch ?? null))
+
+const testConfirming = computed<TestView | null>(() => {
+  const current = test.value
+  if (current === null
+      || current.stage !== 'preparing'
+      || current.phase === null
+      || !TEST_CONFIRM_PHASES.includes(current.phase)) {
+    return null
+  }
+  return current
+})
+
+const testTransaction = computed<TransactionView | null>(() => {
+  const current = testConfirming.value
+  if (current === null
+      || current.document === null
+      || current.transaction_id === null
+      || current.phase === null) {
+    return null
+  }
+  return {
+    id: current.transaction_id,
+    kind: 'test',
+    document: current.document,
+    revision: current.revision,
+    phase: current.phase,
+    choice: null,
+    expected_fingerprint: null,
+    options: [...current.options],
+    path: null,
+  }
+})
+
+const testDialogMessage = computed(() => {
+  const phase = testTransaction.value?.phase ?? ''
+  return TEST_MESSAGES[phase] ?? '请选择处理方式。'
+})
+
+/** 返回当前活动或结果请求的标识，用于区分隐藏与恢复。 */
+const currentTestRequestId = computed<string | null>(() => {
+  const current = test.value
+  if (current === null) {
+    return null
+  }
+  if (current.stage === 'running' || current.stage === 'reaping') {
+    return current.request_id
+  }
+  return current.result?.request_id ?? null
+})
+
+const resultDialogVisible = computed(() => {
+  const current = test.value
+  if (current === null || current.stage === 'preparing') {
+    return false
+  }
+  const captureLike = current.kind === 'capture' || current.kind === 'upload'
+  if (current.stage === 'running' || current.stage === 'reaping') {
+    return captureLike
+  }
+  if (!current.visible || current.result === null) {
+    return false
+  }
+  if (captureLike) {
+    return true
+  }
+  return current.kind === 'notify' && current.result.status !== 'success'
+})
+
+const resultOpen = computed(() => (
+  resultDialogVisible.value
+  && currentTestRequestId.value !== dismissedRequestId.value))
+
+const notifySuccessId = computed<string | null>(() => {
+  const current = test.value
+  if (current === null
+      || current.kind !== 'notify'
+      || !current.visible
+      || current.result === null
+      || current.result.status !== 'success') {
+    return null
+  }
+  return current.result.request_id
+})
+
+watch(notifySuccessId, (requestId) => {
+  if (requestId === null) {
+    return
+  }
+  testNotice.value = '测试消息已发送'
+  void client.value?.runAction('hide_result')
+})
+
+watch(
+  () => requestedKind.value !== null
+    || testTransaction.value !== null
+    || resultOpen.value,
+  (open) => {
+    pageModalOpen.value = open
+  },
+  { immediate: true },
+)
+
 onMounted(async () => {
   window.addEventListener('keydown', onKeydown)
   const api = await waitForBridge()
@@ -132,6 +368,47 @@ async function onConfirm(choice: string): Promise<void> {
     return
   }
   await client.value.confirm(active, choice)
+}
+
+/** 关闭结果弹窗只隐藏，不取消正在执行的测试。 */
+async function onHideResult(): Promise<void> {
+  dismissedRequestId.value = currentTestRequestId.value
+  await client.value?.runAction('hide_result')
+}
+
+/** 处理测试准备阶段的外发、保存、路径与覆盖确认。 */
+async function onTestConfirm(choice: string): Promise<void> {
+  const active = testTransaction.value
+  if (active === null || client.value === null) {
+    return
+  }
+  await client.value.confirm(active, choice)
+}
+
+/** 处理启动 CLI 的规范化差异确认，并反馈创建结果。 */
+async function onLaunchConfirm(choice: string): Promise<void> {
+  const view = launch.value
+  if (view === null || client.value === null) {
+    return
+  }
+  const transactionView: TransactionView = {
+    id: view.transaction_id,
+    kind: 'launch',
+    document: view.document,
+    revision: view.revision,
+    phase: view.phase,
+    choice: null,
+    expected_fingerprint: null,
+    options: [...view.options],
+    path: null,
+  }
+  const reply = await client.value.confirm(transactionView, choice)
+  if (reply.status !== 'ok') {
+    shellNotice.value = launchMessage(reply.code)
+      || '操作未完成，请按状态栏提示处理。'
+    return
+  }
+  shellNotice.value = launchMessage(reply.code)
 }
 
 async function saveNow(): Promise<void> {
@@ -312,6 +589,28 @@ function onKeydown(event: KeyboardEvent): void {
       :transaction="transaction"
       :message="dialogMessage"
       @confirm="onConfirm"
+    />
+    <TestDialog
+      v-if="client !== null && requestedKind !== null && !resultOpen"
+      :client="client"
+      :kind="requestedKind"
+    />
+    <TestResultDialog
+      v-if="client !== null && test !== null && resultOpen"
+      :client="client"
+      :view="test"
+      @close="onHideResult"
+    />
+    <ConfirmDialog
+      v-if="testTransaction !== null"
+      :transaction="testTransaction"
+      :message="testDialogMessage"
+      @confirm="onTestConfirm"
+    />
+    <LaunchDialog
+      v-if="launch !== null && launch.phase === 'awaiting_normalize'"
+      :view="launch"
+      @confirm="onLaunchConfirm"
     />
   </div>
 </template>

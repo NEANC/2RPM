@@ -366,12 +366,10 @@ describe('主页', () => {
       expect(page.find(`button[data-action="${action}"]`).exists()).toBe(true)
     }
 
-    const cli = page.findAll('button').find(
-      (button) => button.text() === '启动 CLI')
-    expect(cli).toBeDefined()
-    expect(cli?.attributes('disabled')).toBeDefined()
-    expect(cli?.attributes('title')).toBe('后续版本提供')
-    expect(page.text()).toContain('后续版本提供')
+    const cli = page.find('button[data-action="launch_cli"]')
+    expect(cli.exists()).toBe(true)
+    expect(cli.attributes('disabled')).toBeUndefined()
+    expect(cli.text()).toBe('启动 CLI')
   })
 
   it('未保存配置显示未保存的新配置', async () => {
@@ -584,7 +582,7 @@ describe('诊断定位', () => {
 })
 
 describe('截图设置页', () => {
-  it('三张卡、两个禁用测试按钮与目标、图床、保留关键控件', async () => {
+  it('三张卡、两个测试按钮与目标、图床、保留关键控件', async () => {
     const { wrapper } = await mountApp({ state: makeState() })
     await wrapper.find('button[data-page="screenshot"]').trigger('click')
     await settle()
@@ -594,13 +592,11 @@ describe('截图设置页', () => {
       expect(page.find(`[data-card="${card}"]`).exists()).toBe(true)
     }
 
-    for (const action of ['screenshot_test', 'upload_test']) {
+    for (const action of ['capture_test', 'upload_test']) {
       const button = page.find(`button[data-action="${action}"]`)
       expect(button.exists()).toBe(true)
-      expect(button.attributes('disabled')).toBeDefined()
-      expect(button.attributes('title')).toBe('后续版本提供')
+      expect(button.attributes('disabled')).toBeUndefined()
     }
-    expect(page.text()).toContain('后续版本提供')
 
     expect(page.find('[data-list="targets"]').exists()).toBe(true)
     expect(page.find('[data-list="image_host"]').exists()).toBe(true)

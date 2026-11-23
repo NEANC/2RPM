@@ -9,6 +9,7 @@ import ReorderList from '../components/ReorderList.vue'
 import TargetRow from '../components/TargetRow.vue'
 import { useFieldFocus } from '../composables/useFieldFocus'
 import { useDraft, type Draft } from '../composables/useDraft'
+import { openTest } from '../test-flow'
 
 const props = defineProps<{
   client: BridgeClient
@@ -138,9 +139,8 @@ useFieldFocus({ page: 'screenshot', root })
         <button
           class="button button-secondary"
           type="button"
-          data-action="screenshot_test"
-          disabled
-          title="后续版本提供"
+          data-action="capture_test"
+          @click="openTest('capture')"
         >
           截图测试
         </button>
@@ -148,14 +148,13 @@ useFieldFocus({ page: 'screenshot', root })
           class="button button-secondary"
           type="button"
           data-action="upload_test"
-          disabled
-          title="后续版本提供"
+          @click="openTest('upload')"
         >
           上传测试
         </button>
       </div>
     </header>
-    <p class="hint">截图测试与上传测试将在后续版本提供。</p>
+    <p class="hint">截图测试不会上传或通知；上传测试会向所选图床发送真实请求。</p>
     <p v-if="notice" class="notice" role="status">{{ notice }}</p>
     <p v-if="retentionError" class="notice" role="status">
       {{ retentionError }}

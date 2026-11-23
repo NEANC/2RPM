@@ -15,6 +15,7 @@ import ReorderList from '../components/ReorderList.vue'
 import { useFieldFocus } from '../composables/useFieldFocus'
 import { useDraft, type Draft } from '../composables/useDraft'
 import { pageModalOpen } from '../shell'
+import { openTest, testNotice } from '../test-flow'
 
 interface CatalogField {
   name: string
@@ -63,6 +64,16 @@ const items = computed<
 >(() => state.value?.items ?? {})
 
 const channelIds = computed(() => rows.value[CHANNEL_KEY] ?? [])
+
+const notifyBusy = computed(() => {
+  const test = state.value?.test
+  if (test === null || test === undefined || test.kind !== 'notify') {
+    return false
+  }
+  return test.stage === 'preparing'
+    || test.stage === 'running'
+    || test.stage === 'reaping'
+})
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -194,6 +205,19 @@ function deleteChannel(itemId: string): void {
   void runList('list_delete', { list: 'channels', item_id: itemId })
 }
 
+/** 无通道时只提示，不发起通知测试。 */
+function startNotifyTest(): void {
+  if (notifyBusy.value) {
+    return
+  }
+  if (channelIds.value.length === 0) {
+    notice.value = '请先添加推送通道'
+    return
+  }
+  notice.value = ''
+  openTest('notify')
+}
+
 function openAddChannel(): void {
   selectedProvider.value = ''
   addOpen.value = true
@@ -271,8 +295,20 @@ onBeforeUnmount(() => {
   <section ref="root" class="page" data-page-root="push">
     <header class="page-heading">
       <h1>推送设置</h1>
+      <div class="actions">
+        <button
+          class="button button-secondary"
+          type="button"
+          data-action="notify_test"
+          :disabled="notifyBusy"
+          @click="startNotifyTest"
+        >
+          {{ notifyBusy ? '发送中…' : '通知测试' }}
+        </button>
+      </div>
     </header>
     <p v-if="notice" class="notice" role="status">{{ notice }}</p>
+    <p v-if="testNotice" class="notice" role="status">{{ testNotice }}</p>
     <p v-if="retryError" class="notice" role="status">{{ retryError }}</p>
 
     <section class="card" data-card="channels">

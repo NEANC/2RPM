@@ -20,6 +20,9 @@ const CHOICE_LABELS: Record<string, string> = {
   save_as: '另存为',
   defer: '稍后处理',
   end_test: '结束测试并退出',
+  confirm: '确认',
+  send: '确认发送',
+  overwrite: '覆盖',
 }
 
 const title = computed(() => {
@@ -28,6 +31,12 @@ const title = computed(() => {
   }
   if (props.transaction.kind === 'conflict') {
     return '外部冲突'
+  }
+  if (props.transaction.kind === 'test') {
+    return '测试确认'
+  }
+  if (props.transaction.kind === 'launch') {
+    return '启动确认'
   }
   return '确认'
 })
