@@ -172,6 +172,15 @@ def test_version_resource_text_keeps_identity():
     assert file_info.kwargs['prodvers'] == (4, 0, 0, 0)
 
 
+def test_build_lock_installs_adbutils_from_source():
+    text = (ROOT / 'requirements-webgui-build.lock.txt').read_text(
+        encoding='utf-8')
+
+    lines = text.splitlines()
+    assert '--no-binary=adbutils' in lines
+    assert 'adbutils==2.12.0' in lines
+
+
 def test_read_identity_resource_reads_version_string(monkeypatch, tmp_path):
     identity = _identity(_VERSION)
     monkeypatch.setattr(build_identity, '_read_resource_bytes', lambda _path: None)
