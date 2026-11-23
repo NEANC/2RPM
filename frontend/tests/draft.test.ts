@@ -146,4 +146,60 @@ describe('草稿与输入确认', () => {
     expect(element.selectionStart).toBe(1)
     expect(element.selectionEnd).toBe(1)
   })
+
+  it('首条 ACK 后控件值与后端规范化结果一致', async () => {
+    const dispatch = vi.fn(async (command: BridgeCommand) =>
+      replyFor(command, state({
+        state_version: 2,
+        acknowledged_seq: 1,
+        raw: { 'log.max_log_files': '15' },
+        dirty: true,
+        save_status: 'dirty',
+      })))
+    const wrapper = await mountApp({
+      dispatch,
+      poll: async () => ({ state_version: 1, state: state() }),
+    })
+    const input = numberInput(wrapper)
+
+    await input.setValue('015')
+    await flushPromises()
+
+    expect((input.element as HTMLInputElement).value).toBe('15')
+  })
+
+  it('提交失败后相同原文可以重试', async () => {
+    let attempt = 0
+    const dispatch = vi.fn(async (command: BridgeCommand) => {
+      attempt += 1
+      if (attempt === 1) {
+        return {
+          request_id: command.request_id,
+          status: 'error',
+          code: 'stale_edit',
+          state: state({ state_version: 1 }),
+        }
+      }
+      return replyFor(command, state({
+        state_version: 2,
+        acknowledged_seq: 1,
+        raw: { 'log.max_log_files': '12' },
+        dirty: true,
+        save_status: 'dirty',
+      }))
+    })
+    const wrapper = await mountApp({
+      dispatch,
+      poll: async () => ({ state_version: 1, state: state() }),
+    })
+    const input = numberInput(wrapper)
+
+    await input.setValue('12')
+    await flushPromises()
+    expect(dispatch).toHaveBeenCalledTimes(1)
+
+    await input.setValue('12')
+    await flushPromises()
+    expect(dispatch).toHaveBeenCalledTimes(2)
+  })
 })

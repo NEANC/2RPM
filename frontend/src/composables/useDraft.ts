@@ -40,6 +40,7 @@ export function useDraft(field: FieldRef, client: BridgeClient): Draft {
   let ackedVersion = 0
   let pending: Promise<void> | null = null
   let lastSent: InputValue | null = null
+  let lastAcked: InputValue | null = null
 
   watch(() => client.state.value, (next) => {
     if (next === null || !(key in next.raw)) {
@@ -61,6 +62,14 @@ export function useDraft(field: FieldRef, client: BridgeClient): Draft {
     const job = client.sendEdit(field, raw).then((reply) => {
       if (reply.status === 'ok') {
         ackedVersion = Math.max(ackedVersion, version)
+        lastAcked = raw
+        // 回复应用早于本回调，watcher 可能已按旧确认版本跳过；这里直接回填。
+        if (localVersion === version && key in reply.state.raw) {
+          const presented = reply.state.raw[key]
+          if (value.value !== presented) {
+            value.value = presented
+          }
+        }
       } else {
         error.value = '输入未被后端接受，请重试。'
       }
@@ -77,7 +86,7 @@ export function useDraft(field: FieldRef, client: BridgeClient): Draft {
       localVersion += 1
       return
     }
-    if (lastSent === raw) {
+    if (lastSent === raw && lastAcked === raw) {
       return
     }
     void send(raw).catch((cause) => {
