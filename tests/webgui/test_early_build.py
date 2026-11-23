@@ -13,7 +13,6 @@ SPEC = ROOT / '2RPM-GUI.spec'
 DIST = ROOT / 'frontend' / 'dist'
 
 _FORBIDDEN_MODULES = (
-    'test_actions',
     'build_identity',
     'staging',
     'build_webgui',
@@ -118,6 +117,17 @@ def test_spec_collects_worker_modules():
         'modules.webgui.worker',
         'modules.webgui.worker_protocol',
         'modules.webgui.worker_transport',
+    } <= set(kwargs['hiddenimports'])
+
+
+def test_spec_collects_test_actions_business_dependencies():
+    calls = _spec_calls()
+
+    _, kwargs = calls['Analysis'][0]
+    assert {
+        'modules.webgui.test_actions',
+        'onepush',
+        'ruamel.yaml',
     } <= set(kwargs['hiddenimports'])
 
 

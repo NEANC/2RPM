@@ -233,7 +233,10 @@ def test_frozen_worker_returns_protocol_frame(worker_smoke_exe):
         [str(worker_smoke_exe)], _request(),
         cwd=str(Path(worker_smoke_exe).parent))
 
-    assert outcome['status'] in ('success', 'failure')
+    assert outcome['status'] == 'failure'
+    assert outcome['problem'] == '截图来源或目标无效'
+    assert outcome['preview_id'] is None
+    assert outcome['upload_url'] is None
     assert outcome['channels'] == []
 
 
