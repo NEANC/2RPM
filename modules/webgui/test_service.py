@@ -693,7 +693,8 @@ class TestService:
         if active is None or result.request_id != active.request.request_id:
             return
         request = active.request
-        if (result.document != request.document
+        if (request.document != self._session.document_key
+                or result.document != request.document
                 or result.revision != request.revision):
             self._active = None
             self._refresh()
@@ -745,7 +746,7 @@ class TestService:
         self._result_kind = None
         self._visible = False
         if self._preparing is None or self._internal_switch:
-            if had_result:
+            if had_result or self._active is not None:
                 self._refresh()
             return
         self._preparing = None

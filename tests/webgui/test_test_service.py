@@ -634,6 +634,19 @@ def test_reaped_result_with_wrong_revision_releases_only(h):
         'test_parameters_required')
 
 
+def test_reaped_after_external_reload_does_not_commit(h):
+    h.start_test('capture')
+    request = h.session.test_service.request
+    h.external_write(_changed_text(h))
+    h.advance(1000)
+
+    assert h.session.document_key != request.document
+    assert h.state.test['active'] is True
+    h.reap('success', preview_id='preview-old')
+
+    assert h.state.test is None
+
+
 def test_first_save_aborts_while_saving(h_new, monkeypatch):
     h_new.action('prepare_test', kind='capture')
     monkeypatch.setattr(
