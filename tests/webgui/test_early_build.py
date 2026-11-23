@@ -13,7 +13,6 @@ SPEC = ROOT / '2RPM-GUI.spec'
 DIST = ROOT / 'frontend' / 'dist'
 
 _FORBIDDEN_MODULES = (
-    'worker',
     'test_actions',
     'build_identity',
     'staging',
@@ -109,6 +108,17 @@ def test_spec_excludes_later_stage_modules():
     for text in _string_constants(tree):
         for token in _FORBIDDEN_MODULES:
             assert token not in text, (token, text)
+
+
+def test_spec_collects_worker_modules():
+    calls = _spec_calls()
+
+    _, kwargs = calls['Analysis'][0]
+    assert {
+        'modules.webgui.worker',
+        'modules.webgui.worker_protocol',
+        'modules.webgui.worker_transport',
+    } <= set(kwargs['hiddenimports'])
 
 
 def test_built_dist_contains_entry_assets():
