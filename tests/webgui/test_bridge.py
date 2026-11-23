@@ -195,6 +195,37 @@ def test_preview_contains_resource_failure():
     assert bridge.preview('a' * 16) is None
 
 
+def test_dispatch_contains_resource_failure():
+    dispatcher = FakeDispatcher()
+    bridge = Bridge(dispatcher, ExplodingResources())
+
+    reply = bridge.dispatch(_command())
+
+    assert reply['status'] == 'error'
+    assert reply['code'] == 'internal_error'
+    assert dispatcher.submitted == [_command()]
+
+
+def test_invalid_dispatch_contains_resource_failure():
+    bridge = Bridge(FakeDispatcher(), ExplodingResources())
+
+    reply = bridge.dispatch({'type': 'action'})
+
+    assert reply['status'] == 'error'
+    assert reply['code'] == 'invalid_command'
+
+
+def test_poll_contains_resource_failure():
+    dispatcher = FakeDispatcher()
+    bridge = Bridge(dispatcher, ExplodingResources())
+
+    result = bridge.poll(0)
+
+    assert result == {'state_version': 0, 'state': None}
+    assert dispatcher.polled == [0]
+    assert dispatcher.submitted == []
+
+
 def test_document_switch_notifies_resources():
     dispatcher = FakeDispatcher()
     resources = FakeResources()

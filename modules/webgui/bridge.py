@@ -54,12 +54,12 @@ class Bridge:
             after_version = 0
         try:
             result = self._dispatcher.poll(after_version)
+            if not isinstance(result, dict):
+                return {'state_version': 0, 'state': None}
+            self._observe(result.get('state'))
+            return result
         except Exception:
             return {'state_version': 0, 'state': None}
-        if not isinstance(result, dict):
-            return {'state_version': 0, 'state': None}
-        self._observe(result.get('state'))
-        return result
 
     def preview(self, preview_id):
         """把已登记测试图像转为 data URL，未登记 ID 一律拒绝。
@@ -113,8 +113,6 @@ class Bridge:
             dict: 含状态与错误码的回复。
         """
         state = self._latest_state()
-        if state:
-            self._observe(state)
         return {
             'request_id': request_id,
             'status': STATUS_ERROR,
