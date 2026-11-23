@@ -36,14 +36,89 @@ const BASE_RAW: Record<string, RawValue> = {
   'push.templates.on_end.content': '进程 {process_name} 已结束',
   'push.templates.on_end.capture_screenshot': false,
   'push.templates.on_timeout.enable': true,
+  'push.templates.on_timeout.title': '运行超时',
+  'push.templates.on_timeout.content': '进程 {process_name} 运行超时',
+  'push.templates.on_timeout.capture_screenshot': false,
   'push.templates.on_wait_timeout.enable': false,
+  'push.templates.on_wait_timeout.title': '等待启动超时',
+  'push.templates.on_wait_timeout.content': '已等待 {process_wait_time}',
+  'push.templates.on_wait_timeout.capture_screenshot': false,
   'push.templates.on_external.enable': false,
+  'push.templates.on_external.title': '外部程序执行通知',
+  'push.templates.on_external.content': '外部程序 {external_program_name} 已执行',
+  'push.templates.on_external.capture_screenshot': false,
+}
+
+const DEFAULT_ROWS: Record<string, string[]> = {
+  'push.screenshot.targets': ['tgt1', 'tgt2'],
+  'push.screenshot.image_host': ['img1', 'img2'],
+  'push.push_channel_settings.channels': ['ch1', 'ch2', 'ch3'],
+}
+
+export type ItemMap = Record<string, Record<string, Record<string, RawValue>>>
+
+const DEFAULT_ITEMS: ItemMap = {
+  'push.screenshot.targets': {
+    tgt1: { provider: 'window', target: '记事本', out: 'screenshot_1' },
+    tgt2: { provider: 'adb', target: '127.0.0.1:5555', out: 'screenshot_2' },
+  },
+  'push.screenshot.image_host': {
+    img1: { provider: 'beeimg', token: 'bee-token', expiration: '' },
+    img2: { provider: 'catbox', token: 'catbox-token', expiration: '' },
+  },
+  'push.push_channel_settings.channels': {
+    ch1: { provider: 'bark', token: 'bark-token' },
+    ch2: { provider: 'telegram', token: 'tg-token', chat_id: '' },
+    ch3: {
+      provider: 'smtp',
+      host: 'smtp.example.com',
+      port: '465',
+      ssl: true,
+      user: 'user@example.com',
+      password: 'pw',
+    },
+  },
+}
+
+/** 返回截图目标、图床与推送通道的默认行身份。 */
+export function makeRows(
+  overrides: Record<string, string[]> = {},
+): Record<string, string[]> {
+  const rows: Record<string, string[]> = {}
+  for (const [key, ids] of Object.entries(DEFAULT_ROWS)) {
+    rows[key] = [...ids]
+  }
+  return { ...rows, ...overrides }
+}
+
+/** 返回与默认行身份对应的列表项字段。 */
+export function makeItems(overrides: ItemMap = {}): ItemMap {
+  const items: ItemMap = {}
+  for (const [key, entries] of Object.entries(DEFAULT_ITEMS)) {
+    items[key] = {}
+    for (const [itemId, values] of Object.entries(entries)) {
+      items[key][itemId] = { ...values }
+    }
+  }
+  return { ...items, ...overrides }
+}
+
+function itemRaw(items: ItemMap): Record<string, RawValue> {
+  const raw: Record<string, RawValue> = {}
+  for (const [key, entries] of Object.entries(items)) {
+    for (const [itemId, values] of Object.entries(entries)) {
+      for (const [name, value] of Object.entries(values)) {
+        raw[`${key}[${itemId}].${name}`] = value
+      }
+    }
+  }
+  return raw
 }
 
 export function makeRaw(
   overrides: Record<string, RawValue> = {},
 ): Record<string, RawValue> {
-  return { ...BASE_RAW, ...overrides }
+  return { ...BASE_RAW, ...itemRaw(makeItems()), ...overrides }
 }
 
 function baseSummary(): Record<string, unknown> {
@@ -128,13 +203,60 @@ const CHANNEL_PROVIDERS: ReadonlyArray<[string, string]> = [
   ['smtp', 'SMTP 邮件'],
 ]
 
+interface CatalogField {
+  name: string
+  required: boolean
+  secret: boolean
+  label: string
+}
+
+function field(
+  name: string,
+  label: string,
+  required = true,
+  secret = false,
+): CatalogField {
+  return { name, label, required, secret }
+}
+
+const CHANNEL_FIELDS: Record<string, CatalogField[]> = {
+  bark: [field('token', '访问令牌', true, true)],
+  discord: [field('webhook', 'Webhook 地址', true, true)],
+  telegram: [
+    field('token', '机器人令牌', true, true),
+    field('chat_id', '会话 ID'),
+  ],
+  serverchan: [field('sckey', '推送密钥', true, true)],
+  serverchanturbo: [field('sctkey', '推送密钥', true, true)],
+  wechatworkapp: [
+    field('corpid', '企业 ID'),
+    field('corpsecret', '应用密钥', true, true),
+    field('agentid', '应用 ID'),
+  ],
+  wechatworkbot: [field('webhook', 'Webhook 地址', true, true)],
+  pushplus: [field('token', '令牌', true, true)],
+  gocqhttp: [
+    field('host', '服务地址'),
+    field('port', '端口'),
+    field('access_token', '访问令牌', false, true),
+  ],
+  qmsg: [field('key', '推送密钥', true, true)],
+  dingtalk: [field('webhook', 'Webhook 地址', true, true)],
+  lark: [field('webhook', 'Webhook 地址', true, true)],
+  smtp: [
+    field('host', '服务器'),
+    field('port', '端口', false),
+    field('ssl', '启用 SSL', false),
+    field('user', '用户'),
+    field('password', '密码', true, true),
+  ],
+}
+
 function channelCatalog(): Array<Record<string, unknown>> {
   return CHANNEL_PROVIDERS.map(([provider, label]) => ({
     provider,
     label,
-    fields: [
-      { name: 'token', required: true, secret: true, label: '访问令牌' },
-    ],
+    fields: CHANNEL_FIELDS[provider].map((entry) => ({ ...entry })),
   }))
 }
 
@@ -146,12 +268,21 @@ const COMMON_VARIABLES = [
 
 function eventVariables(): Record<string, Array<Record<string, string>>> {
   return {
-    on_end: [...COMMON_VARIABLES, { name: 'process_name', label: '进程名称' }],
+    on_end: [...COMMON_VARIABLES,
+      { name: 'process_name', label: '进程名称' },
+      { name: 'process_pid', label: '进程 PID' },
+      { name: 'process_run_time', label: '已运行时长' }],
     on_timeout: [...COMMON_VARIABLES,
-      { name: 'process_name', label: '进程名称' }],
+      { name: 'process_name', label: '进程名称' },
+      { name: 'process_pid', label: '进程 PID' },
+      { name: 'process_run_time', label: '已运行时长' }],
     on_wait_timeout: [...COMMON_VARIABLES,
+      { name: 'process_name', label: '进程名称' },
       { name: 'process_wait_time', label: '已等待时长' }],
     on_external: [...COMMON_VARIABLES,
+      { name: 'process_name', label: '进程名称' },
+      { name: 'process_pid', label: '进程 PID' },
+      { name: 'external_program_name', label: '外部程序名称' },
       { name: 'external_program_path', label: '外部程序路径' }],
   }
 }
@@ -182,8 +313,8 @@ export function makeState(overrides: Partial<StateView> = {}): StateView {
     acknowledged_seq: 0,
     state_version: 1,
     raw: makeRaw(),
-    rows: {},
-    items: {},
+    rows: makeRows(),
+    items: makeItems(),
     sensitive: [],
     dirty: false,
     save_status: 'saved',
@@ -197,10 +328,21 @@ export function makeState(overrides: Partial<StateView> = {}): StateView {
   }
 }
 
+export interface FakeReplyOverride {
+  status: string
+  code: string
+  state?: Partial<StateView>
+}
+
 export type FakeActionOverride = (
   command: BridgeCommand,
   current: StateView,
-) => Partial<StateView> | null
+) => Partial<StateView> | FakeReplyOverride | null
+
+function isReplyOverride(value: unknown): value is FakeReplyOverride {
+  return typeof value === 'object' && value !== null
+    && typeof (value as { status?: unknown }).status === 'string'
+}
 
 export interface FakeBridge {
   api: {
@@ -222,19 +364,26 @@ export function makeApi(options: {
   function applyEdit(
     command: Extract<BridgeCommand, { type: 'edit' }>,
   ): StateView {
+    const key = fieldKey(command.field)
+    const raw = { ...current.raw, [key]: command.raw }
+    let items = current.items
     if (command.field.item_id !== null) {
-      return {
-        ...current,
-        acknowledged_seq: command.edit_seq,
-        state_version: current.state_version + 1,
-        dirty: true,
-        save_status: 'dirty',
+      const listKey = command.field.path.slice(0, -1).join('.')
+      const name = command.field.path[command.field.path.length - 1]
+      const entries = current.items[listKey] ?? {}
+      const entry = entries[command.field.item_id] ?? {}
+      items = {
+        ...current.items,
+        [listKey]: {
+          ...entries,
+          [command.field.item_id]: { ...entry, [name]: command.raw },
+        },
       }
     }
-    const key = fieldKey(command.field)
     return {
       ...current,
-      raw: { ...current.raw, [key]: command.raw },
+      raw,
+      items,
       acknowledged_seq: command.edit_seq,
       state_version: current.state_version + 1,
       dirty: true,
@@ -246,8 +395,20 @@ export function makeApi(options: {
     dispatch: async (command: BridgeCommand) => {
       calls.push(command)
       const override = options.onAction?.(command, current) ?? null
+      let status = 'ok'
+      let code = 'completed'
       let next: StateView | null = null
-      if (override !== null) {
+      if (isReplyOverride(override)) {
+        status = override.status
+        code = override.code
+        if (override.state !== undefined) {
+          next = {
+            ...current,
+            ...override.state,
+            state_version: current.state_version + 1,
+          }
+        }
+      } else if (override !== null) {
         next = {
           ...current,
           ...override,
@@ -261,8 +422,8 @@ export function makeApi(options: {
       }
       return {
         request_id: command.request_id,
-        status: 'ok',
-        code: 'completed',
+        status,
+        code,
         state: current,
       }
     },

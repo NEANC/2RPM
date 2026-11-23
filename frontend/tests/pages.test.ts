@@ -434,6 +434,99 @@ describe('主页', () => {
   })
 })
 
+describe('截图设置页', () => {
+  it('三张卡、两个禁用测试按钮与目标、图床、保留关键控件', async () => {
+    const { wrapper } = await mountApp({ state: makeState() })
+    await wrapper.find('button[data-page="screenshot"]').trigger('click')
+    await settle()
+    const page = wrapper.find('[data-page-root="screenshot"]')
+
+    for (const card of ['targets', 'image_host', 'retention']) {
+      expect(page.find(`[data-card="${card}"]`).exists()).toBe(true)
+    }
+
+    for (const action of ['screenshot_test', 'upload_test']) {
+      const button = page.find(`button[data-action="${action}"]`)
+      expect(button.exists()).toBe(true)
+      expect(button.attributes('disabled')).toBeDefined()
+      expect(button.attributes('title')).toBe('后续版本提供')
+    }
+    expect(page.text()).toContain('后续版本提供')
+
+    expect(page.find('[data-list="targets"]').exists()).toBe(true)
+    expect(page.find('[data-list="image_host"]').exists()).toBe(true)
+    expect(page.find(
+      'select[data-field="push.screenshot.targets[tgt1].provider"]',
+    ).exists()).toBe(true)
+    expect(page.find(
+      'input[data-field="push.screenshot.targets[tgt1].target"]',
+    ).exists()).toBe(true)
+    expect(page.find(
+      'button[data-action="list_move"][data-move="up"]',
+    ).exists()).toBe(true)
+    expect(page.find('button[data-action="list_delete"]').exists()).toBe(true)
+    expect(page.findAll('button[data-action="list_add"]')).toHaveLength(2)
+
+    const retention = page.find(
+      'input[data-field="push.screenshot.retention.enabled"]')
+    expect(retention.attributes('type')).toBe('checkbox')
+    expect(page.find(
+      'input[data-field="push.screenshot.retention.max_days"]',
+    ).exists()).toBe(true)
+
+    expect(page.find('[data-field="monitor.launch.cwd"]').exists()).toBe(false)
+    expect(page.find(
+      '[data-field="push.templates.on_end.capture_screenshot"]',
+    ).exists()).toBe(false)
+  })
+})
+
+describe('消息推送设置页', () => {
+  it('四个事件、通道列表与重试字段存在且无截图控制控件', async () => {
+    const { wrapper } = await mountApp({ state: makeState() })
+    await wrapper.find('button[data-page="push"]').trigger('click')
+    await settle()
+    const page = wrapper.find('[data-page-root="push"]')
+
+    for (const event of [
+      'on_end',
+      'on_timeout',
+      'on_wait_timeout',
+      'on_external',
+    ]) {
+      expect(page.find(
+        `input[data-field="push.templates.${event}.enable"]`,
+      ).exists()).toBe(true)
+    }
+
+    const row = page.find('[data-event="on_end"]')
+    expect(row.find('button[data-action="edit_message"]').exists()).toBe(true)
+    await row.find('button[data-action="edit_message"]').trigger('click')
+    await settle()
+    expect(row.find(
+      'input[data-field="push.templates.on_end.title"]',
+    ).exists()).toBe(true)
+    expect(row.find(
+      'textarea[data-field="push.templates.on_end.content"]',
+    ).exists()).toBe(true)
+    expect(row.find('button[data-action="preview"]').exists()).toBe(true)
+    expect(row.find('button[data-action="insert_variable"]').exists())
+      .toBe(true)
+
+    expect(page.find('input[data-field="push.retry.interval"]').exists())
+      .toBe(true)
+    expect(page.find('input[data-field="push.retry.max_count"]').exists())
+      .toBe(true)
+    expect(page.find('[data-list="channels"]').exists()).toBe(true)
+    expect(page.find('button[data-action="add_channel"]').exists()).toBe(true)
+    expect(page.text()).toContain('已配置')
+    expect(page.text()).toContain('需要填写参数')
+    expect(page.find(
+      '[data-field="push.templates.on_end.capture_screenshot"]',
+    ).exists()).toBe(false)
+  })
+})
+
 describe('Ctrl+S', () => {
   it('普通状态发出保存动作', async () => {
     const { calls } = await mountApp({ state: makeState() })
