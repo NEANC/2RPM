@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # -_- coding: utf-8 -_-
-"""GUI 启动入口：先分流内部 worker 模式，再解析配置并启动原生宿主。"""
+"""GUI 启动入口：先处理本地标准流探针，再分流内部 worker，最后启动原生宿主。"""
 
 import importlib
+import json
 import os
 import secrets
 import shutil
@@ -22,6 +23,7 @@ from modules.webgui.session import Session
 
 WORKER_MODE_ARG = '--internal-worker'
 WORKER_MODE_ENV = '2RPM_WEBGUI_WORKER'
+STREAM_PROBE_ARG = '--internal-stream-probe'
 
 CONFIG_FLAGS = frozenset({'-c', '--config'})
 CONFIG_PREFIX = '--config='
@@ -65,6 +67,55 @@ def _native_fatal(message):
     except Exception:
         pass
     _write_stderr(f'{message}\n')
+
+
+def _stream_probe_target(argv):
+    """查找本地标准流探针的输出路径；未启用时返回 None。
+
+    Args:
+        argv: 不含程序名的参数列表。
+
+    Returns:
+        str | None: 探针要写入的 JSON 路径。
+    """
+    for index, token in enumerate(argv):
+        if token != STREAM_PROBE_ARG:
+            continue
+        if index + 1 < len(argv) and argv[index + 1]:
+            return argv[index + 1]
+        return None
+    return None
+
+
+def _stream_probe_payload():
+    """采集标准流可用性与冻结状态，供本地诊断通道复核。
+
+    Returns:
+        dict: 各流是否可用（True 表示非 None）与是否运行在冻结包内。
+    """
+    return {
+        'stdout': sys.stdout is not None,
+        'stderr': sys.stderr is not None,
+        'frozen': bool(getattr(sys, 'frozen', False)),
+    }
+
+
+def _write_stream_probe(target):
+    """把标准流状态写入本地 JSON 文件，不依赖任何输出流。
+
+    Args:
+        target: 输出文件路径。
+
+    Returns:
+        int: 写入成功为 0，失败为非零。
+    """
+    try:
+        Path(target).write_text(
+            json.dumps(_stream_probe_payload(), ensure_ascii=False),
+            encoding='utf-8')
+    except OSError:
+        return _EXIT_FAILED
+    return 0
 
 
 def _worker_mode(argv, environ):
@@ -274,6 +325,9 @@ def _main(argv, *, environ, worker_runner):
     """执行启动分流；未处理异常由 main 统一转为原生提示。"""
     arguments = list(sys.argv[1:] if argv is None else argv)
     environment = os.environ if environ is None else environ
+    probe_target = _stream_probe_target(arguments)
+    if probe_target is not None:
+        return _write_stream_probe(probe_target)
     if _worker_mode(arguments, environment):
         return _worker_entry(arguments, worker_runner)
     try:

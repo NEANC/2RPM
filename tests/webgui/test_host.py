@@ -2,6 +2,7 @@
 # -_- coding: utf-8 -_-
 """原生宿主边界测试：启动分流、固定渲染器、原生装饰与统一关闭事务。"""
 
+import json
 import sys
 import types
 
@@ -315,6 +316,31 @@ def test_invalid_arguments_do_not_echo_input(capsys):
     assert code != 0
     assert 'secret-token' not in captured.err
     assert 'secret-token' not in captured.out
+
+
+def test_internal_stream_probe_reports_live_streams(tmp_path):
+    report = tmp_path / '流 状态.json'
+
+    code = entry.main(['--internal-stream-probe', str(report)], environ={})
+
+    assert code == 0
+    assert json.loads(report.read_text(encoding='utf-8')) == {
+        'stdout': True, 'stderr': True, 'frozen': False}
+
+
+def test_internal_stream_probe_reports_missing_streams(
+        monkeypatch, tmp_path):
+    monkeypatch.setattr(sys, 'stdout', None)
+    monkeypatch.setattr(sys, 'stderr', None)
+    report = tmp_path / '流 状态.json'
+
+    code = entry.main(['--internal-stream-probe', str(report)], environ={})
+
+    assert code == 0
+    payload = json.loads(report.read_text(encoding='utf-8'))
+    assert payload['stdout'] is False
+    assert payload['stderr'] is False
+    assert 'webview' not in sys.modules
 
 
 def test_missing_webview2_native_message():
