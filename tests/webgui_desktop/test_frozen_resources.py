@@ -3,6 +3,7 @@
 """冻结 GUI 资源与生命周期：PE 子系统、配对身份、解包与冷启动。"""
 
 import io
+import json
 import subprocess
 import time
 
@@ -91,7 +92,8 @@ def test_pair_identities_and_subsystems(paired_package):
     assert gui_identity.tool == 'PyInstaller'
 
 
-def test_frozen_gui_loads_dist_from_copied_package(paired_package):
+def test_frozen_gui_starts_from_copied_package(paired_package):
+    """确认复制包能起窗并拉起 WebView2；不验证入口与分块实际渲染。"""
     gui = paired_package['gui']
     cwd = paired_package['cwd']
     baseline = mei_dirs()
@@ -123,6 +125,29 @@ def test_frozen_gui_loads_dist_from_copied_package(paired_package):
     finally:
         terminate(process)
         sampler.stop()
+
+
+def test_frozen_stream_probe_reports_no_standard_streams(paired_package):
+    """以不继承控制台句柄的方式启动冻结探针，实测标准流为 None。"""
+    gui = paired_package['gui']
+    cwd = paired_package['cwd']
+    report = cwd / '流 状态.json'
+    process = subprocess.Popen(
+        [str(gui), '--internal-stream-probe', str(report)],
+        cwd=str(cwd), env=restricted_env(),
+        creationflags=subprocess.DETACHED_PROCESS)
+    try:
+        assert wait_exit(process, 30.0), '冻结标准流探针未在 30s 内退出'
+        assert process.returncode == 0, '冻结标准流探针返回非零'
+        payload = json.loads(report.read_text(encoding='utf-8'))
+        assert payload['stdout'] is False, '冻结 GUI 的 sys.stdout 不是 None'
+        assert payload['stderr'] is False, '冻结 GUI 的 sys.stderr 不是 None'
+        assert payload['frozen'] is True, '冻结 GUI 未标记 frozen'
+        record_metric('gui_stream_stdout_none', payload['stdout'] is False)
+        record_metric('gui_stream_stderr_none', payload['stderr'] is False)
+        record_metric('gui_stream_frozen', payload['frozen'])
+    finally:
+        terminate(process)
 
 
 def test_frozen_gui_windowed_has_no_attached_console(paired_package):

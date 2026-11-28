@@ -92,6 +92,21 @@ def _read_identity(path, option):
     return identity
 
 
+def _require_mz(path, option):
+    """确认显式传入的文件是 Windows 可执行文件。
+
+    只校验 MZ 头，不要求内嵌构建身份，兼容任务 9 早期的验证包。
+
+    Args:
+        path: 文件路径。
+        option: 参数名，用于失败信息。
+    """
+    with Path(path).open('rb') as stream:
+        header = stream.read(2)
+    if header != b'MZ':
+        pytest.fail(f'{option} 不是 Windows 可执行文件（缺少 MZ 头）：{path}')
+
+
 def _sha256(path):
     """计算文件 SHA-256。
 
@@ -120,7 +135,9 @@ def validate_desktop_options(request):
     """显式传入的可执行文件必须存在且带身份；声明验收时两者齐全。"""
     gui = _provided_path(request, '--gui-exe')
     cli = _provided_path(request, '--cli-exe')
-    _provided_path(request, '--worker-smoke-exe')
+    worker = _provided_path(request, '--worker-smoke-exe')
+    if worker is not None:
+        _require_mz(worker, '--worker-smoke-exe')
     if request.config.getoption('--require-desktop'):
         if gui is None or cli is None:
             pytest.fail('--require-desktop 需要同时提供 --gui-exe 与 --cli-exe')
@@ -176,6 +193,7 @@ def worker_smoke_exe(request):
     """
     path = _provided_path(request, '--worker-smoke-exe')
     if path is not None:
+        _require_mz(path, '--worker-smoke-exe')
         return path
     path = _provided_path(request, '--gui-exe')
     if path is not None:

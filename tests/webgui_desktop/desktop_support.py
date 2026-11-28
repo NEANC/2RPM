@@ -12,6 +12,8 @@ import tempfile
 import threading
 import time
 from ctypes import wintypes
+from datetime import datetime
+from datetime import timezone
 from pathlib import Path
 
 import psutil
@@ -50,7 +52,11 @@ _CONSOLE_PROBE = (
     'kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)\n'
     'kernel32.FreeConsole()\n'
     'attached = kernel32.AttachConsole(pid)\n'
-    'sys.exit(3 if attached else 0)\n'
+    'if attached:\n'
+    '    sys.exit(3)\n'
+    'error = ctypes.get_last_error()\n'
+    'sys.stderr.write(str(error))\n'
+    'sys.exit(0 if error == 6 else 4)\n'
 )
 
 
@@ -224,15 +230,20 @@ def has_attached_console(pid):
 
     Returns:
         bool: 目标进程附加了控制台时为 True。
+
+    Raises:
+        RuntimeError: 探测返回无法区分“有/无控制台”的失败。
     """
     completed = subprocess.run(
         [sys.executable, '-c', _CONSOLE_PROBE, str(pid)],
         capture_output=True, text=True, timeout=30,
         creationflags=CREATE_NO_WINDOW)
-    if completed.returncode not in (0, 3):
-        raise RuntimeError(
-            f'控制台探测失败：{completed.returncode} {completed.stderr}')
-    return completed.returncode == 3
+    if completed.returncode == 3:
+        return True
+    if completed.returncode == 0:
+        return False
+    raise RuntimeError(
+        f'控制台探测失败：{completed.returncode} {completed.stderr}')
 
 
 def post_close(hwnd):
@@ -401,13 +412,19 @@ class MeiSampler:
 
 
 def record_metric(name, value):
-    """把实测指标追加到临时 JSONL，供验收记录引用。
+    """把实测指标追加到临时 JSONL，供验收记录复核多次运行。
 
     Args:
         name: 指标名。
         value: 指标值，必须可 JSON 序列化。
     """
-    line = json.dumps(
-        {'name': name, 'value': value}, ensure_ascii=False)
+    timestamp = datetime.now(timezone.utc).isoformat(timespec='milliseconds')
+    entry = {
+        'timestamp': timestamp,
+        'run_id': os.environ.get('PYTEST_CURRENT_TEST', ''),
+        'name': name,
+        'value': value,
+    }
+    line = json.dumps(entry, ensure_ascii=False)
     with METRICS_PATH.open('a', encoding='utf-8') as stream:
         stream.write(line + '\n')

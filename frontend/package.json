@@ -8,6 +8,8 @@
     "typecheck": "vue-tsc --noEmit",
     "test": "vitest run",
     "build": "vite build",
+    "preview": "vite preview",
+    "pretest:e2e": "npm run build",
     "test:e2e": "playwright test"
   },
   "dependencies": {
