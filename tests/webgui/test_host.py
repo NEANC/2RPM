@@ -851,3 +851,18 @@ def test_entry_open_log_dir_action_reaches_production(tmp_path, monkeypatch):
     assert reply.status == 'ok', reply.code
     assert reply.code == 'opened'
     assert opened == [str(logs)]
+
+
+def test_entry_open_log_dir_missing_does_not_create(tmp_path, monkeypatch):
+    """生产会话对缺失日志目录返回 log_dir_missing 且不创建目录。"""
+    logs = tmp_path / 'logs'
+    assert not logs.exists()
+    session = _production_session(tmp_path, monkeypatch)
+
+    reply = _drive_action(session, 'open_log_dir')
+
+    assert reply.status == 'error'
+    assert reply.code == 'log_dir_missing'
+    assert not logs.exists()
+    assert any(item['code'] == 'log_dir_missing'
+               for item in reply.state.diagnostics)
