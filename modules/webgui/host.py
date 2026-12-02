@@ -292,6 +292,22 @@ def _dialog_spec(webview_module, purpose):
     return file_dialog.OPEN, ()
 
 
+def _single_selection(value):
+    """把 pywebview 6.2.1 的路径元组解包为单路径字符串。
+
+    Args:
+        value: create_file_dialog 的返回值。
+
+    Returns:
+        object | None: 单元素序列的首个元素；空序列或 None 时返回 None。
+    """
+    if isinstance(value, (tuple, list)):
+        if not value:
+            return None
+        return value[0]
+    return value
+
+
 def _marshal_to_ui(window, callback):
     """通过 WinForms Invoke 把回调调度到窗口 UI 线程。
 
@@ -420,7 +436,7 @@ class WindowDialogs:
                 dialog_type, file_types=file_types)
 
         _marshal_to_ui(window, show)
-        return outcome.get('value')
+        return _single_selection(outcome.get('value'))
 
     def _current_window(self):
         """返回当前唯一窗口；没有窗口或读取失败时为 None。

@@ -61,17 +61,19 @@ class ProgrammableWindow:
         self.native = types.SimpleNamespace(Invoke=self._invoke)
 
     def create_file_dialog(self, dialog_type, **kwargs):
-        """记录一次对话框打开请求并返回预设选择。
+        """记录一次对话框打开请求并按 pywebview 6.2.1 返回路径元组。
 
         Args:
             dialog_type: pywebview 文件对话框类型。
             **kwargs: 目录、过滤与默认文件名等参数。
 
         Returns:
-            object | None: 预设的选择路径；取消时为 None。
+            tuple | None: 单元素路径元组；取消时为 None。
         """
         self.calls.append({'type': dialog_type, **kwargs})
-        return self.selection
+        if self.selection is None:
+            return None
+        return (self.selection,)
 
     def _invoke(self, action):
         action()
