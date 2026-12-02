@@ -10,6 +10,7 @@ import threading
 import webbrowser
 from ctypes import wintypes
 
+from modules.webgui.contracts import DocumentKey
 from modules.webgui.transactions import DialogCompleted
 
 TITLE = '2RPM 配置'
@@ -402,6 +403,9 @@ class WindowDialogs:
     def _dialog_identity(self, field):
         """读取当前对话框应归属的事务或字段选择身份。
 
+        文件与测试事务的身份、修订都取自状态快照的固定配对，
+        不混合当前动态身份，保证事件在消费时能正确比对。
+
         Args:
             field: 字段选择上下文；None 表示文件或测试事务。
 
@@ -417,14 +421,33 @@ class WindowDialogs:
         state = session.state_view()
         transaction = state.transaction
         if transaction is not None:
-            return (transaction['id'], state.document,
+            document = self._snapshot_document(transaction.get('document'))
+            if document is None:
+                return None
+            return (transaction['id'], document,
                     transaction['revision'])
         test = state.test
         if (test is not None and test.get('phase') == 'awaiting_path'
                 and test.get('transaction_id')):
-            return (test['transaction_id'], state.document,
+            document = self._snapshot_document(test.get('document'))
+            if document is None:
+                return None
+            return (test['transaction_id'], document,
                     test['revision'])
         return None
+
+    def _snapshot_document(self, document):
+        """把状态快照里的文档身份字典还原为文档身份对象。
+
+        Args:
+            document: 状态快照中的 document 字段。
+
+        Returns:
+            DocumentKey | None: 文档身份；快照缺身份时为空。
+        """
+        if document is None:
+            return None
+        return DocumentKey(document['document_id'], document['generation'])
 
     def _open_with_status(self, purpose):
         """在 UI 线程打开原生选择器并返回路径与可用状态。

@@ -382,6 +382,40 @@ def test_request_without_window_posts_failure_for_test_dialog():
     assert event.failed is True
 
 
+def test_request_posts_transaction_snapshot_identity_not_current():
+    """事务对话框事件携带固定快照身份，不随当前动态身份漂移。"""
+    transaction = _transaction_state()
+    transaction['document'] = {'document_id': 'b' * 32, 'generation': 5}
+    session = StubSession(transaction=transaction)
+    window = ProgrammableWindow()
+    window.selection = str(Path('C:/work/config.yaml'))
+    dialogs, poster = _make_dialogs(session, window)
+
+    dialogs.request('open')
+    _wait_until(lambda: len(poster.events) == 1)
+
+    event = poster.events[0]
+    assert event.document == DocumentKey('b' * 32, 5)
+    assert event.document != session.document
+
+
+def test_request_posts_test_snapshot_identity_not_current():
+    """测试准备对话框事件携带固定快照身份，不随当前动态身份漂移。"""
+    test = _test_state()
+    test['document'] = {'document_id': 'b' * 32, 'generation': 5}
+    session = StubSession(test=test)
+    window = ProgrammableWindow()
+    window.selection = str(Path('C:/work/config.yaml'))
+    dialogs, poster = _make_dialogs(session, window)
+
+    dialogs.request('save_as')
+    _wait_until(lambda: len(poster.events) == 1)
+
+    event = poster.events[0]
+    assert event.document == DocumentKey('b' * 32, 5)
+    assert event.document != session.document
+
+
 def test_choose_file_returns_selection():
     session = StubSession(transaction=_transaction_state())
     window = ProgrammableWindow()
