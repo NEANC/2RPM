@@ -552,6 +552,37 @@ def test_field_pick_stale_after_edit_is_rejected(h):
     assert h.session._path_pick is None
 
 
+def test_field_pick_event_carries_pending_fixed_identity(h, monkeypatch):
+    """字段挂起完成事件的身份必须是挂起时固定的配对。
+
+    生产 WindowDialogs 对字段选择从会话读取挂起时固定的身份配对，
+    测试替身不得改用编辑后的动态当前值构造事件，否则无法验证
+    stale_document / stale_revision 拒绝逻辑的输入。
+    """
+    h.action('set_preferences', auto_save=False)
+    opened = h.action('select_path', purpose='file', field={
+        'path': ['external', 'on_end'], 'item_id': None})
+    assert opened.code == 'path_required'
+    fixed = h.session.field_pick_identity()
+    assert fixed is not None
+
+    h.edit('log.max_log_files', '16')
+
+    posted = []
+    original = h.dispatcher.post
+
+    def record(event):
+        posted.append(event)
+        return original(event)
+
+    monkeypatch.setattr(h.dispatcher, 'post', record)
+    h.field_pick('C:\\Tools\\demo.exe')
+
+    assert len(posted) == 1
+    event = posted[0]
+    assert (event.transaction_id, event.document, event.revision) == fixed
+
+
 def test_field_pick_rejected_while_transaction_locked(h, tmp_path):
     """文件事务锁定期间字段选择结果不得写入草稿。"""
     h.action('set_preferences', auto_save=False)

@@ -430,17 +430,19 @@ class Harness:
     def field_pick(self, selection):
         """以选定路径或取消完成挂起的字段选择。
 
+        与生产 WindowDialogs 一致，事件身份取自会话挂起时固定的
+        配对，不取编辑后的动态当前值，保证过期结果判定有真实输入。
+
         Args:
             selection: 选择器返回的路径字符串；取消时为 None。
 
         Returns:
             Reply: 字段选择写入、取消或拒绝结果。
         """
-        pick = self.session._path_pick
-        assert pick is not None, '没有挂起的字段选择'
-        event = DialogCompleted(
-            pick['request_id'], self.state.document, self.state.revision,
-            selection)
+        identity = self.session.field_pick_identity()
+        assert identity is not None, '没有挂起的字段选择'
+        request_id, document, revision = identity
+        event = DialogCompleted(request_id, document, revision, selection)
         reply = self.dispatcher.post(event)
         self._sync()
         return reply
