@@ -33,6 +33,11 @@ from modules.webgui.transactions import DialogCompleted
 _DIGEST_READ_RETRIES = 3
 _DIGEST_READ_RETRY_DELAY_S = 0.02
 
+# 写入计数与摘要同步共享的互斥锁：实际替换、成功记录与摘要同步处在
+# 同一原子边界内，保存线程与主线程不再交错看到“文件已更新但计数未加”
+# 或“计数先于替换完成”的中间态
+_WRITE_COUNTER_LOCK = threading.RLock()
+
 
 def _wait_until(predicate, timeout=5.0):
     """轮询等待对话框异步投递完成。
@@ -404,14 +409,17 @@ class Harness:
         self.session.touch()
 
     def _sync(self, atomic_before=None):
-        digest = self._digest_of()
-        if digest == self._digest:
-            return
-        self._digest = digest
-        if digest is None:
-            return
-        if atomic_before is not None and len(self._writes) == atomic_before:
-            self._writes.append('<content>')
+        # 与写入计数共享同一把锁：读取摘要、比较与补偿都发生在原子
+        # 边界内，看不到保存线程“替换已完成但计数未加”的中间态
+        with _WRITE_COUNTER_LOCK:
+            digest = self._digest_of()
+            if digest == self._digest:
+                return
+            self._digest = digest
+            if digest is None:
+                return
+            if atomic_before is not None and len(self._writes) == atomic_before:
+                self._writes.append('<content>')
 
     def _call(self, function, *args):
         # 先记录已捕获的写入数，再同步摘要：保存线程可能恰好在两者之间
@@ -642,6 +650,11 @@ class Harness:
 def _install_write_counter(monkeypatch, path, writes, total):
     """统计配置文件写入：目标路径计数与全部 YAML 写入计数。
 
+    实际替换、成功记录与 Harness._sync 的摘要同步共享同一把锁：成功
+    才记录，一次保存（含瞬时占用重试）恰好计为一次；主线程看不到
+    “文件已更新但计数未加”或“计数先于替换完成”的中间态，无需预记
+    计数与失败回退。
+
     Args:
         monkeypatch: pytest 的猴子补丁对象。
         path: 用于既有断言的原始配置路径。
@@ -656,26 +669,16 @@ def _install_write_counter(monkeypatch, path, writes, total):
 
     def counting(real):
         def wrapper(source, destination, *args, **kwargs):
-            # 先计入计数再执行原子替换：os.replace 成功返回瞬间文件即已
-            # 更新，若此刻才 append 会留下“replace 返回与 append 之间”的
-            # 窗口，主线程恰在窗口内同步摘要时会因计数未变补 <content>
-            # 而把真实写入虚增为两次；失败的回退尝试随后撤销计数，保证
-            # 一次保存（含瞬时占用重试）恰好计为一次
-            recorded = None
-            if Path(destination).suffix.lower() in ('.yaml', '.yml'):
-                recorded = str(destination)
-                total.append(recorded)
-                if Path(destination) == path:
-                    writes.append(recorded)
-            try:
-                return real(source, destination, *args, **kwargs)
-            except Exception:
-                if recorded is not None:
-                    if total and total[-1] == recorded:
-                        total.pop()
-                    if writes and writes[-1] == recorded:
-                        writes.pop()
-                raise
+            # 原子边界内先完成真实替换再成功记录：替换返回与计数之间
+            # 无窗口，主线程同步摘要时不会因计数未变而虚增 <content>
+            with _WRITE_COUNTER_LOCK:
+                result = real(source, destination, *args, **kwargs)
+                if Path(destination).suffix.lower() in ('.yaml', '.yml'):
+                    recorded = str(destination)
+                    total.append(recorded)
+                    if Path(destination) == path:
+                        writes.append(recorded)
+            return result
         return wrapper
 
     monkeypatch.setattr(document_module.os, 'replace', counting(real_replace))

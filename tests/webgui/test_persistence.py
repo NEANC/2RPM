@@ -715,12 +715,13 @@ def test_check_fingerprint_read_retries_transient_permission_error(
     assert read_document(path).tree['log']['max_log_files'] == 15
 
 
-def test_write_count_precedes_replace_return(monkeypatch, tmp_path):
-    """写入计数应先于原子替换生效，杜绝 replace 返回与 append 间双计窗口。
+def test_write_count_records_once_after_successful_replace(
+        monkeypatch, tmp_path):
+    """成功原子替换返回后恰好计为一次；替换执行期间计数不可见。
 
-    os.replace 成功返回的瞬间文件即已更新，若此刻才 append 计数，主线程
-    恰在“replace 返回与 append 之间”同步摘要时会因计数未变补 <content>，
-    把同一次真实写入虚增为两次；计数先于替换则窗口不存在。
+    计数与实际替换共享同一把锁：成功才记录，主线程摘要同步看不到
+    “文件已更新但计数未加”或“计数先于替换完成”的中间态，无需预记
+    计数与失败回退。
     """
     import os
     import conftest as webgui_conftest
@@ -736,15 +737,100 @@ def test_write_count_precedes_replace_return(monkeypatch, tmp_path):
         return real_replace(source, destination, *args, **kwargs)
 
     # 先装探针再装计数 wrapper：探针成为 wrapper 内部的真实替换，
-    # 得以观察 wrapper 计数与原子替换之间的先后顺序
+    # 得以观察计数与原子替换之间的先后顺序
     monkeypatch.setattr(document_module.os, 'replace', probing_replace)
     webgui_conftest._install_write_counter(
         monkeypatch, path, writes, total)
     document = read_document(path)
     save_document(document, path, expected_fingerprint=document.fingerprint)
     assert observed
-    assert observed[0] == [str(path)]
+    # 替换执行期间计数尚未出现（成功才记录），完成后恰好一次
+    assert observed[0] == []
     assert writes == [str(path)]
+
+
+def test_write_count_not_visible_before_replace_completes(h, monkeypatch):
+    """替换进行时摘要同步须等待计数完成。"""
+    import conftest as webgui_conftest
+    import modules.config_document as document_module
+
+    path = h.path
+    source = path.parent / 'new.yaml'
+    source.write_text('log:\n  max_log_files: 16\n', encoding='utf-8')
+    writes = []
+    h._writes = writes
+    entered = threading.Event()
+    gate = threading.Event()
+    synced = threading.Event()
+    real_replace = document_module.os.replace
+
+    def gated_replace(source, destination, *args, **kwargs):
+        """暂停在真实替换前，等待测试放行。
+
+        Args:
+            source: 临时文件路径。
+            destination: 目标路径。
+
+        Returns:
+            object: 真实替换的返回值。
+
+        Raises:
+            AssertionError: 门闩超时未放行。
+        """
+        entered.set()
+        assert gate.wait(5.0), '测试未放行原子替换'
+        return real_replace(source, destination, *args, **kwargs)
+
+    monkeypatch.setattr(document_module.os, 'replace', gated_replace)
+    webgui_conftest._install_write_counter(monkeypatch, path, writes, [])
+    writer = threading.Thread(target=lambda: document_module.os.replace(
+        source, path))
+    reader = threading.Thread(target=lambda: (h._sync(0), synced.set()))
+    writer.start()
+    try:
+        assert entered.wait(5.0), '替换线程未进入原子替换'
+        reader.start()
+        assert not synced.wait(0.05)
+    finally:
+        gate.set()
+        writer.join(timeout=5)
+        if reader.ident is not None:
+            reader.join(timeout=5)
+    assert synced.is_set()
+    assert len(writes) == 1
+    assert h._digest == hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_write_count_ignores_failed_replace_after_nested_success(
+        monkeypatch, tmp_path):
+    """失败的外层替换不能吞掉成功的内层计数。"""
+    import conftest as webgui_conftest
+    import modules.config_document as document_module
+
+    original = document_module.os.replace
+    outer = tmp_path / 'outer.yaml'
+    inner = tmp_path / 'inner.yaml'
+    outer_source = tmp_path / 'outer.tmp'
+    inner_source = tmp_path / 'inner.tmp'
+    outer_source.write_text('outer', encoding='utf-8')
+    inner_source.write_text('inner', encoding='utf-8')
+    writes = []
+    total = []
+
+    def nested_replace(source, destination, *args, **kwargs):
+        if destination == outer:
+            document_module.os.replace(inner_source, inner)
+            raise PermissionError(13, '拒绝访问', None, 5)
+        return original(source, destination, *args, **kwargs)
+
+    monkeypatch.setattr(document_module.os, 'replace', nested_replace)
+    webgui_conftest._install_write_counter(monkeypatch, outer, writes, total)
+
+    with pytest.raises(PermissionError):
+        document_module.os.replace(outer_source, outer)
+    assert writes == []
+    assert total == [str(inner)]
+    assert inner.read_text(encoding='utf-8') == 'inner'
 
 
 def test_action_does_not_double_count_background_atomic_write(h, monkeypatch):
