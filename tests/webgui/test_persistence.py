@@ -833,6 +833,47 @@ def test_write_count_ignores_failed_replace_after_nested_success(
     assert inner.read_text(encoding='utf-8') == 'inner'
 
 
+def test_write_count_waits_between_replace_and_record(h, monkeypatch):
+    """真实替换完成但计数尚未记录时，摘要同步不能虚增写入。"""
+    import conftest as webgui_conftest
+    import modules.config_document as document_module
+
+    path = h.path
+    source = path.parent / 'new.yaml'
+    source.write_text('log:\n  max_log_files: 16\n', encoding='utf-8')
+    writes = []
+    h._writes = writes
+    entered = threading.Event()
+    gate = threading.Event()
+    synced = threading.Event()
+    real_replace = document_module.os.replace
+
+    def replaced_then_wait(source_path, destination, *args, **kwargs):
+        result = real_replace(source_path, destination, *args, **kwargs)
+        entered.set()
+        assert gate.wait(5.0), '测试未放行写入计数'
+        return result
+
+    monkeypatch.setattr(document_module.os, 'replace', replaced_then_wait)
+    webgui_conftest._install_write_counter(monkeypatch, path, writes, [])
+    writer = threading.Thread(target=lambda: document_module.os.replace(
+        source, path))
+    reader = threading.Thread(target=lambda: (h._sync(0), synced.set()))
+    writer.start()
+    try:
+        assert entered.wait(5.0), '替换线程未完成真实替换'
+        reader.start()
+        assert not synced.wait(0.05)
+    finally:
+        gate.set()
+        writer.join(timeout=5)
+        if reader.ident is not None:
+            reader.join(timeout=5)
+    assert synced.is_set()
+    assert writes == [str(path)]
+    assert h._digest == hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def test_action_does_not_double_count_background_atomic_write(h, monkeypatch):
     """背景原子替换落在 _call 的同步窗口时，不得把真实写入虚增为两次。"""
     h.edit('log.max_log_files', '16')
