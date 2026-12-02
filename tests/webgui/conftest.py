@@ -2,9 +2,14 @@ import hashlib
 import io
 import itertools
 import platform
+import sys
+import threading
+import time
+import types
 from pathlib import Path
 
 import pytest
+from webview import FileDialog
 
 from modules.config import _make_write_yaml
 from modules.config import get_default_config
@@ -16,10 +21,92 @@ from modules.webgui.contracts import PROTOCOL_VERSION
 from modules.webgui.contracts import DocumentKey
 from modules.webgui.contracts import document_key_to_dict
 from modules.webgui.dispatcher import Dispatcher
+from modules.webgui.host import WindowDialogs
 from modules.webgui.launcher import LaunchResult
 from modules.webgui.session import Session
 from modules.webgui.test_service import TestResult
 from modules.webgui.transactions import DialogCompleted
+
+
+def _wait_until(predicate, timeout=5.0):
+    """轮询等待对话框异步投递完成。
+
+    Args:
+        predicate: 返回是否已满足条件的可调用对象。
+        timeout: 最长等待秒数。
+
+    Raises:
+        AssertionError: 超时仍未满足条件。
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.01)
+    raise AssertionError('等待对话框完成超时')
+
+
+class ProgrammableWindow:
+    """记录对话框打开请求并按预设返回选择的窗口替身。"""
+
+    def __init__(self):
+        self.calls = []
+        self.selection = None
+        self.native = types.SimpleNamespace(Invoke=self._invoke)
+
+    def create_file_dialog(self, dialog_type, **kwargs):
+        """记录一次对话框打开请求并按 pywebview 6.2.1 返回路径元组。
+
+        Args:
+            dialog_type: pywebview 文件对话框类型。
+            **kwargs: 目录、过滤与默认文件名等参数。
+
+        Returns:
+            tuple | None: 单元素路径元组；取消时为 None。
+        """
+        self.calls.append({'type': dialog_type, **kwargs})
+        if self.selection is None:
+            return None
+        return (self.selection,)
+
+    def _invoke(self, action):
+        action()
+
+
+class GatedWindow(ProgrammableWindow):
+    """在对话框打开后阻塞，直到测试放行；每次打开都重置门闩。
+
+    用于制造挂起期间编辑或跨事件归属场景；放行后返回预设选择。
+    """
+
+    def __init__(self, selection):
+        super().__init__()
+        self.selection = selection
+        self.opened = threading.Event()
+        self.gate = threading.Event()
+
+    def create_file_dialog(self, dialog_type, **kwargs):
+        """记录打开请求并阻塞到放行后返回预设选择。
+
+        Args:
+            dialog_type: pywebview 文件对话框类型。
+            **kwargs: 目录、过滤与默认文件名等参数。
+
+        Returns:
+            tuple | None: 单元素路径元组；放行时取消则为 None。
+
+        Raises:
+            AssertionError: 门闩超时未放行，不得静默冒充用户取消。
+        """
+        self.calls.append({'type': dialog_type, **kwargs})
+        self.opened.clear()
+        self.gate.clear()
+        self.opened.set()
+        if not self.gate.wait(5.0):
+            raise AssertionError('门闩超时未放行，不得静默冒充用户取消')
+        if self.selection is None:
+            return None
+        return (self.selection,)
 
 
 class ManualClock:
@@ -227,6 +314,8 @@ class Harness:
         self.clock = clock
         self.dialogs = dialogs
         self.selector = dialogs
+        self.dialog_window = None
+        self._field_events = []
         self.worker = worker if worker is not None else FakeWorker()
         self.open_directory = (
             open_directory if open_directory is not None else FakeOpener())
@@ -428,10 +517,12 @@ class Harness:
         return self.test_dialogue(None)
 
     def field_pick(self, selection):
-        """以选定路径或取消完成挂起的字段选择。
+        """放行生产选择器的字段对话框并等待完成事件投递。
 
-        与生产 WindowDialogs 一致，事件身份取自会话挂起时固定的
-        配对，不取编辑后的动态当前值，保证过期结果判定有真实输入。
+        select_path 动作已打开生产 WindowDialogs 的字段对话框并阻塞在
+        窗口门闩，这里预设结果并放行；完成事件由生产选择器生成，
+        身份取自会话挂起时固定的配对，不取编辑后的动态当前值。
+        调用方必须用 dialog_harness 并把窗口替换为带门闩的替身。
 
         Args:
             selection: 选择器返回的路径字符串；取消时为 None。
@@ -439,13 +530,30 @@ class Harness:
         Returns:
             Reply: 字段选择写入、取消或拒绝结果。
         """
-        identity = self.session.field_pick_identity()
-        assert identity is not None, '没有挂起的字段选择'
-        request_id, document, revision = identity
-        event = DialogCompleted(request_id, document, revision, selection)
-        reply = self.dispatcher.post(event)
+        dialogs = self.session._dialogs
+        assert isinstance(dialogs, WindowDialogs), (
+            '字段选择事件必须由生产选择器生成')
+        window = self.dialog_window
+        gate = getattr(window, 'gate', None)
+        assert gate is not None, '字段选择挂起需要带门闩的窗口替身'
+        window.selection = selection
+        returned = []
+        original = dialogs._poster
+
+        def record(event):
+            self._field_events.append(event)
+            result = original(event)
+            returned.append(result)
+            return result
+
+        dialogs._poster = record
+        try:
+            gate.set()
+            _wait_until(lambda: len(returned) == 1)
+        finally:
+            dialogs._poster = original
         self._sync()
-        return reply
+        return returned[0]
 
     def set_test(self, value):
         """植入测试状态，用于验证切换互斥点而无需真实 worker。"""
@@ -584,6 +692,54 @@ def _make_harness(tmp_path, monkeypatch, document, path):
         path, session, dispatcher, clock, writes, dialogs, worker,
         total_writes, open_directory, open_url, windows, cli, resolver,
         identity)
+
+
+@pytest.fixture(autouse=True)
+def fake_system(monkeypatch):
+    """以可调用的 Action 替身隔离 UI 线程委托创建。"""
+    module = types.ModuleType('System')
+    module.Action = lambda callback: callback
+    monkeypatch.setitem(sys.modules, 'System', module)
+    return module
+
+
+@pytest.fixture
+def dialog_harness(h, monkeypatch, tmp_path):
+    """把真实会话的替身选择器替换为生产原生选择器。
+
+    与测试会话工厂不同的是这里注入 WindowDialogs，让打开、另存、
+    字段与测试前保存都走原生对话框投递路径。
+    """
+    window = ProgrammableWindow()
+    dialogs = WindowDialogs(webview_module=types.SimpleNamespace(
+        FileDialog=FileDialog, windows=[window]))
+    dialogs.bind(h.session, h.dispatcher.post)
+    h.session._dialogs = dialogs
+    h.session._transactions._dialogs = dialogs
+    h.session._test_service._dialogs = dialogs
+    h.selector = dialogs
+    h.dialogs = dialogs
+    h.dialog_window = window
+    return h
+
+
+def _replace_dialogs(h, window):
+    """把会话内的替身选择器替换为给定的生产选择器。
+
+    Args:
+        h: 测试驱动。
+        window: 可编程窗口替身。
+    """
+    dialogs = WindowDialogs(webview_module=types.SimpleNamespace(
+        FileDialog=FileDialog, windows=[window]))
+    dialogs.bind(h.session, h.dispatcher.post)
+    h.session._dialogs = dialogs
+    h.session._transactions._dialogs = dialogs
+    h.session._test_service._dialogs = dialogs
+    h.selector = dialogs
+    h.dialogs = dialogs
+    h.dialog_window = window
+    return dialogs
 
 
 @pytest.fixture

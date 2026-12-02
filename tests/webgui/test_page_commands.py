@@ -6,6 +6,8 @@ import copy
 
 import pytest
 
+from conftest import GatedWindow
+from conftest import _replace_dialogs
 from modules.config_rules import Candidate
 from modules.config_rules import Issue
 from modules.webgui import page_commands
@@ -418,8 +420,15 @@ def test_monitor_target_kind_task_clears_args_and_marks_dirty(h):
     assert h.draft_tree['monitor']['launch']['args'] == ''
 
 
-def test_select_path_writes_field_and_cancel_keeps_draft(h):
-    """选择器结果按普通编辑写入字段，取消时零变更。"""
+def test_select_path_writes_field_and_cancel_keeps_draft(
+        dialog_harness, tmp_path):
+    """选择器结果按普通编辑写入字段，取消时零变更。
+
+    完成事件由生产 WindowDialogs 在字段对话框放行后生成并投递。
+    """
+    h = dialog_harness
+    window = GatedWindow(None)
+    _replace_dialogs(h, window)
     h.action('set_preferences', auto_save=False)
 
     opened = h.action('select_path', purpose='file', field={
@@ -427,6 +436,7 @@ def test_select_path_writes_field_and_cancel_keeps_draft(h):
 
     assert opened.status == 'ok', opened.code
     assert opened.code == 'path_required'
+    assert window.opened.wait(5.0)
     written = h.field_pick('C:\\Tools\\demo.exe')
     assert written.status == 'ok', written.code
     assert written.code == 'applied'
@@ -434,8 +444,10 @@ def test_select_path_writes_field_and_cancel_keeps_draft(h):
     assert written.state.revision == 1
 
     before = (written.state.revision, copy.deepcopy(h.draft_tree))
-    h.action('select_path', purpose='directory', field={
+    opened = h.action('select_path', purpose='directory', field={
         'path': ['log', 'log_directory'], 'item_id': None})
+    assert opened.code == 'path_required'
+    assert window.opened.wait(5.0)
     cancelled = h.field_pick(None)
 
     assert cancelled.status == 'ok'
@@ -443,8 +455,11 @@ def test_select_path_writes_field_and_cancel_keeps_draft(h):
     assert (cancelled.state.revision, h.draft_tree) == before
 
 
-def test_select_path_writes_directory_field(h, tmp_path):
+def test_select_path_writes_directory_field(dialog_harness, tmp_path):
     """目录选择成功时按普通编辑写入日志目录字段。"""
+    h = dialog_harness
+    window = GatedWindow(None)
+    _replace_dialogs(h, window)
     h.action('set_preferences', auto_save=False)
     selection = str(tmp_path / 'logs')
 
@@ -452,6 +467,8 @@ def test_select_path_writes_directory_field(h, tmp_path):
         'path': ['log', 'log_directory'], 'item_id': None})
 
     assert opened.status == 'ok', opened.code
+    assert opened.code == 'path_required'
+    assert window.opened.wait(5.0)
     written = h.field_pick(selection)
     assert written.status == 'ok', written.code
     assert h.draft_tree['log']['log_directory'] == selection
@@ -459,8 +476,12 @@ def test_select_path_writes_directory_field(h, tmp_path):
 
 
 @pytest.mark.parametrize('selection', [True, 5, ['C:\\Tools\\demo.exe']])
-def test_select_path_invalid_selection_type_is_invalid_field(h, selection):
+def test_select_path_invalid_selection_type_is_invalid_field(
+        dialog_harness, selection, tmp_path):
     """非字符串选择结果返回 invalid_field 且零变更。"""
+    h = dialog_harness
+    window = GatedWindow(None)
+    _replace_dialogs(h, window)
     snapshot = copy.deepcopy(h.draft_tree)
     before = h.state.revision
 
@@ -468,6 +489,8 @@ def test_select_path_invalid_selection_type_is_invalid_field(h, selection):
         'path': ['external', 'on_end'], 'item_id': None})
 
     assert opened.status == 'ok', opened.code
+    assert opened.code == 'path_required'
+    assert window.opened.wait(5.0)
     reply = h.field_pick(selection)
     assert reply.status == 'error'
     assert reply.code == 'invalid_field'
@@ -502,7 +525,12 @@ def test_select_path_without_selector_is_unavailable(h):
 
 
 def test_cross_dialog_event_does_not_swallow_field_pick(h):
-    """字段选择挂起时文件对话框事件按归属路由，不吞事件也不清挂起。"""
+    """字段选择挂起时文件对话框事件按归属路由，不吞事件也不清挂起。
+
+    字段选择与文件事务对话框在生产里不能同时真实打开（单一窗口），
+    文件事务事件以会话固定配对身份同步投递；字段挂起身份与生产
+    一致，来自会话挂起时固定的配对。
+    """
     h.action('set_preferences', auto_save=False)
     opened = h.action('select_path', purpose='file', field={
         'path': ['external', 'on_end'], 'item_id': None})
@@ -520,24 +548,34 @@ def test_cross_dialog_event_does_not_swallow_field_pick(h):
     assert h.state.transaction is None
     assert h.session._path_pick is not None
 
-    written = h.field_pick('C:\\Tools\\demo.exe')
+    identity = h.session.field_pick_identity()
+    assert identity is not None
+    request_id, document, revision = identity
+    written = h.dispatcher.post(DialogCompleted(
+        request_id, document, revision, 'C:\\Tools\\demo.exe'))
+
     assert written.status == 'ok', written.code
     assert written.code == 'applied'
     assert h.draft_tree['external']['on_end'] == 'C:\\Tools\\demo.exe'
 
 
-def test_field_pick_stale_after_edit_is_rejected(h):
+def test_field_pick_stale_after_edit_is_rejected(dialog_harness, tmp_path):
     """挂起期间编辑后，按动态身份构造的旧结果不得写入字段。
 
     字段选择挂起期间发生编辑会推进修订号；此时若完成事件的
     身份/修订取自动态当前值，必须与挂起时固定的身份配对不一致
-    而被拒绝，否则旧对话框结果会写入字段。
+    而被拒绝，否则旧对话框结果会写入字段。完成事件由生产
+    WindowDialogs 生成，身份取自会话挂起时固定的配对。
     """
+    h = dialog_harness
+    window = GatedWindow(None)
+    _replace_dialogs(h, window)
     h.action('set_preferences', auto_save=False)
     opened = h.action('select_path', purpose='file', field={
         'path': ['external', 'on_end'], 'item_id': None})
     assert opened.status == 'ok', opened.code
     assert opened.code == 'path_required'
+    assert window.opened.wait(5.0)
 
     h.edit('log.max_log_files', '16')
     before = copy.deepcopy(h.draft_tree)
@@ -552,39 +590,41 @@ def test_field_pick_stale_after_edit_is_rejected(h):
     assert h.session._path_pick is None
 
 
-def test_field_pick_event_carries_pending_fixed_identity(h, monkeypatch):
+def test_field_pick_event_carries_pending_fixed_identity(
+        dialog_harness, tmp_path):
     """字段挂起完成事件的身份必须是挂起时固定的配对。
 
     生产 WindowDialogs 对字段选择从会话读取挂起时固定的身份配对，
-    测试替身不得改用编辑后的动态当前值构造事件，否则无法验证
-    stale_document / stale_revision 拒绝逻辑的输入。
+    测试不得用编辑后的动态当前值构造事件，否则无法验证
+    stale_document / stale_revision 拒绝逻辑的输入。事件必须由
+    真实生产选择器生成，而不是用测试替身手工构造。
     """
+    h = dialog_harness
+    window = GatedWindow(None)
+    _replace_dialogs(h, window)
     h.action('set_preferences', auto_save=False)
     opened = h.action('select_path', purpose='file', field={
         'path': ['external', 'on_end'], 'item_id': None})
     assert opened.code == 'path_required'
+    assert window.opened.wait(5.0)
     fixed = h.session.field_pick_identity()
     assert fixed is not None
 
     h.edit('log.max_log_files', '16')
-
-    posted = []
-    original = h.dispatcher.post
-
-    def record(event):
-        posted.append(event)
-        return original(event)
-
-    monkeypatch.setattr(h.dispatcher, 'post', record)
     h.field_pick('C:\\Tools\\demo.exe')
 
-    assert len(posted) == 1
-    event = posted[0]
+    assert len(h._field_events) == 1
+    event = h._field_events[0]
     assert (event.transaction_id, event.document, event.revision) == fixed
 
 
 def test_field_pick_rejected_while_transaction_locked(h, tmp_path):
-    """文件事务锁定期间字段选择结果不得写入草稿。"""
+    """文件事务锁定期间字段选择结果不得写入草稿。
+
+    文件事务对话框与字段对话框在生产里不能同时真实打开，锁定分支
+    由会话挂起固定的身份配对构造完成事件来验证；身份来源与生产
+    一致，事件投递保持同步替身以便控制事务锁定窗口。
+    """
     h.action('set_preferences', auto_save=False)
     opened = h.action('select_path', purpose='file', field={
         'path': ['external', 'on_end'], 'item_id': None})
@@ -594,7 +634,11 @@ def test_field_pick_rejected_while_transaction_locked(h, tmp_path):
     assert h.state.transaction['phase'] == 'awaiting_path'
     before = copy.deepcopy(h.draft_tree)
 
-    reply = h.field_pick(str(tmp_path / 'demo.exe'))
+    identity = h.session.field_pick_identity()
+    assert identity is not None
+    request_id, document, revision = identity
+    reply = h.dispatcher.post(DialogCompleted(
+        request_id, document, revision, str(tmp_path / 'demo.exe')))
 
     assert reply.status == 'error'
     assert reply.code == 'locked'
