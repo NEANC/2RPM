@@ -28,6 +28,12 @@ from modules.webgui.test_service import TestResult
 from modules.webgui.transactions import DialogCompleted
 
 
+# 摘要读取对瞬时占用的重试参数：Windows 上目标文件被原子替换时，
+# 读取方也可能短暂抛 PermissionError(WinError 5)，重试后通常可成功
+_DIGEST_READ_RETRIES = 3
+_DIGEST_READ_RETRY_DELAY_S = 0.02
+
+
 def _wait_until(predicate, timeout=5.0):
     """轮询等待对话框异步投递完成。
 
@@ -337,13 +343,23 @@ class Harness:
     def _digest_of(self):
         """读取目标文件的当前摘要，文件尚不存在时返回 None。
 
+        目标文件被原子替换（os.replace）瞬间，读取方在 Windows 上
+        可能短暂抛 PermissionError，重试数次以容忍瞬时占用。
+
         Returns:
             str | None: 目标文件 SHA-256；缺失时为 None。
         """
-        try:
-            return hashlib.sha256(self.path.read_bytes()).hexdigest()
-        except FileNotFoundError:
-            return None
+        for attempt in range(_DIGEST_READ_RETRIES):
+            try:
+                return hashlib.sha256(
+                    self.path.read_bytes()).hexdigest()
+            except FileNotFoundError:
+                return None
+            except PermissionError:
+                if attempt == _DIGEST_READ_RETRIES - 1:
+                    raise
+                time.sleep(_DIGEST_READ_RETRY_DELAY_S)
+        return None
 
     @property
     def state(self):
@@ -398,8 +414,10 @@ class Harness:
             self._writes.append('<content>')
 
     def _call(self, function, *args):
-        self._sync()
+        # 先记录已捕获的写入数，再同步摘要：保存线程可能恰好在两者之间
+        # 完成原子替换，若顺序相反会把这次真实写入误计为 <content>
         atomic_before = len(self._writes)
+        self._sync()
         result = function(*args)
         self._sync(atomic_before)
         return result
@@ -638,11 +656,14 @@ def _install_write_counter(monkeypatch, path, writes, total):
 
     def counting(real):
         def wrapper(source, destination, *args, **kwargs):
+            # 先执行原子替换：失败的重试尝试不算写入，只有成功才计数，
+            # 保证一次保存（含瞬时占用重试）恰好计为一次
+            result = real(source, destination, *args, **kwargs)
             if Path(destination).suffix.lower() in ('.yaml', '.yml'):
                 total.append(str(destination))
                 if Path(destination) == path:
                     writes.append(str(destination))
-            return real(source, destination, *args, **kwargs)
+            return result
         return wrapper
 
     monkeypatch.setattr(document_module.os, 'replace', counting(real_replace))
