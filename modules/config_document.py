@@ -3,6 +3,7 @@ import hashlib
 import os
 import stat
 import tempfile
+import time
 from dataclasses import dataclass
 from dataclasses import field
 from pathlib import Path
@@ -15,6 +16,12 @@ from modules.config import _make_write_yaml
 from modules.config import get_default_config
 from modules.config_rules import Change
 from modules.yaml_scalar_compat import normalize_config_scalars
+
+
+# 原子替换对瞬时占用的重试参数：Windows 上目标文件被并发读取时，
+# os.replace 会短暂抛 PermissionError(WinError 5)，重试后通常可成功
+_REPLACE_RETRIES = 3
+_REPLACE_RETRY_DELAY_S = 0.02
 
 
 class ConfigReadError(ValueError):
@@ -573,6 +580,40 @@ def _check_fingerprint(path, expected):
         raise ConfigConflictError('配置文件已变化，请重新载入或另存为')
 
 
+def _commit_atomic(source, destination, expected_fingerprint):
+    """原子落盘：先复查指纹再替换，容忍 Windows 上目标被瞬时占用。
+
+    目标文件被并发打开读取时，os.replace 会短暂抛拒绝访问
+    （WinError 5）；重试前重新核对指纹，保持乐观并发控制语义，
+    避免在外部已改写目标时仍覆盖。
+
+    Args:
+        source: 已写好的临时文件路径。
+        destination: 目标配置路径。
+        expected_fingerprint: 保存开始时的基线指纹；None 表示新建。
+
+    Raises:
+        ConfigConflictError: 替换前指纹已变化，或新建时目标已存在。
+        PermissionError: 重试耗尽仍被占用，由调用方统一转为保存失败。
+    """
+    for attempt in range(_REPLACE_RETRIES):
+        _check_fingerprint(destination, expected_fingerprint)
+        try:
+            if expected_fingerprint is None:
+                os.rename(source, destination)
+            else:
+                os.replace(source, destination)
+            return
+        except FileExistsError:
+            raise ConfigConflictError(
+                '配置文件已变化，请重新载入或另存为') from None
+        except PermissionError as error:
+            if (attempt == _REPLACE_RETRIES - 1
+                    or (error.winerror is not None and error.winerror != 5)):
+                raise
+            time.sleep(_REPLACE_RETRY_DELAY_S)
+
+
 def save_document(document, destination: Path, *,
                   expected_fingerprint: str | None) -> ConfigDocument:
     descriptor = None
@@ -603,13 +644,7 @@ def save_document(document, destination: Path, *,
         text = _normalize_newlines(content.decode('utf-8'))
         fingerprint = hashlib.sha256(content).hexdigest()
         _check_fingerprint(destination, expected_fingerprint)
-        if expected_fingerprint is None:
-            try:
-                os.rename(temporary, destination)
-            except FileExistsError:
-                raise ConfigConflictError('配置文件已变化，请重新载入或另存为') from None
-        else:
-            os.replace(temporary, destination)
+        _commit_atomic(temporary, destination, expected_fingerprint)
         temporary = None
         # 新基线对应实际输出内容：后续编辑从该源布局解析说明归属
         return ConfigDocument(tree, destination, fingerprint, _source=text)
