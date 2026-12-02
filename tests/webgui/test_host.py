@@ -8,9 +8,12 @@ import types
 
 import pytest
 
+from modules.config_document import new_document
 from modules.webgui import entry
 from modules.webgui import host as host_module
 from modules.webgui.bridge import Bridge
+from modules.webgui.contracts import document_key_to_dict
+from modules.webgui.dispatcher import Dispatcher
 from modules.webgui.host import WEBVIEW2_DOWNLOAD_URL
 from modules.webgui.host import Host
 
@@ -657,3 +660,66 @@ def test_window_size_fits_work_area():
     height = fake.create_calls[1][1]['height']
     assert width <= 800
     assert height <= 600
+
+
+def _production_session(tmp_path, monkeypatch):
+    """按生产注入路径创建真实图形会话，程序目录固定为临时目录。"""
+    monkeypatch.setattr(entry, 'get_program_directory', lambda: str(tmp_path))
+    preview = tmp_path / 'preview'
+    preview.mkdir()
+    resources = types.SimpleNamespace(preview_root=preview)
+    return entry._create_session(new_document(), resources)
+
+
+def _drive_action(session, name, payload=None):
+    """用真实调度器提交动作命令并返回回复。"""
+    dispatcher = Dispatcher(session)
+    try:
+        return dispatcher.submit({
+            'type': 'action',
+            'request_id': f'{name}-1',
+            'document': document_key_to_dict(session.document_key),
+            'acknowledged_seq': 0,
+            'name': name,
+            'payload': dict(payload or {}),
+        })
+    finally:
+        dispatcher.close()
+
+
+class _FailingUser32:
+    """模拟 EnumWindows 系统失败的用户32替身。"""
+
+    def EnumWindows(self, callback, lparam):
+        """返回失败标志，迫使窗口枚举抛出 OSError。"""
+        return 0
+
+
+def test_entry_injects_production_window_lister(tmp_path, monkeypatch):
+    """生产会话注入真实窗口枚举，不再固定返回 windows_unavailable。"""
+    session = _production_session(tmp_path, monkeypatch)
+
+    assert session._window_lister is not None
+    titles = session._window_lister()
+    assert isinstance(titles, list)
+    assert all(type(title) is str and title.strip() for title in titles)
+
+
+def test_entry_list_windows_action_reaches_production(tmp_path, monkeypatch):
+    """生产会话提交 list_windows 返回 windows_listed 而非 windows_unavailable。"""
+    session = _production_session(tmp_path, monkeypatch)
+
+    reply = _drive_action(session, 'list_windows')
+
+    assert reply.status == 'ok', reply.code
+    assert reply.code == 'windows_listed'
+    assert isinstance(reply.state.page_data['windows'], list)
+
+
+def test_entry_window_lister_system_failure_raises(tmp_path, monkeypatch):
+    """Win32 枚举失败时抛异常，由会话映射为 windows_unavailable。"""
+    monkeypatch.setattr(
+        entry, '_window_user32', lambda: _FailingUser32())
+
+    with pytest.raises(OSError):
+        entry._list_window_titles()

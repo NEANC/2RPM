@@ -2,6 +2,7 @@
 # -_- coding: utf-8 -_-
 """GUI 启动入口：先处理本地标准流探针，再分流内部 worker，最后启动原生宿主。"""
 
+import ctypes
 import importlib
 import json
 import os
@@ -9,6 +10,7 @@ import secrets
 import shutil
 import sys
 import tempfile
+from ctypes import wintypes
 from pathlib import Path
 
 from modules.config_document import ConfigReadError
@@ -33,6 +35,10 @@ _FATAL_TEXT = '界面启动失败，请检查系统环境后重试。'
 _EXIT_USAGE = 2
 _EXIT_FAILED = 1
 _EXIT_WORKER_PENDING = 3
+
+# EnumWindows 回调原型：接收窗口句柄与用户数据，返回是否继续枚举。
+_ENUM_PROC_TYPE = ctypes.WINFUNCTYPE(
+    wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
 
 class _ArgumentError(ValueError):
@@ -243,6 +249,58 @@ def _build_resources():
     return Resources(preview_root=_preview_root())
 
 
+def _window_user32():
+    """返回配置窗口枚举原型的 user32 句柄。
+
+    Returns:
+        ctypes.WinDLL: 配置了 EnumWindows/IsWindowVisible/GetWindowTextW
+        原型的 user32。
+    """
+    user32 = ctypes.windll.user32
+    user32.EnumWindows.argtypes = [_ENUM_PROC_TYPE, wintypes.LPARAM]
+    user32.EnumWindows.restype = wintypes.BOOL
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    user32.GetWindowTextLengthW.restype = ctypes.c_int
+    user32.GetWindowTextW.argtypes = [
+        wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetWindowTextW.restype = ctypes.c_int
+    return user32
+
+
+def _list_window_titles():
+    """枚举顶层可见窗口的非空标题，作为生产窗口列表来源。
+
+    Returns:
+        list[str]: 可见窗口标题列表；系统枚举失败时抛出 OSError。
+
+    Raises:
+        OSError: EnumWindows 返回失败标志时抛出，由会话映射为
+        windows_unavailable。
+    """
+    titles = []
+    user32 = _window_user32()
+
+    def _collect(hwnd, _lparam):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        length = user32.GetWindowTextLengthW(hwnd)
+        if length <= 0:
+            return True
+        buffer = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buffer, length + 1)
+        title = buffer.value
+        if title and title.strip():
+            titles.append(title)
+        return True
+
+    callback = _ENUM_PROC_TYPE(_collect)
+    if not user32.EnumWindows(callback, 0):
+        raise OSError('EnumWindows failed')
+    return titles
+
+
 def _create_session(document, resources, test_worker=None, dialogs=None):
     """用与资源登记相同的会话目录创建图形会话。
 
@@ -258,7 +316,7 @@ def _create_session(document, resources, test_worker=None, dialogs=None):
     return Session(
         document, program_dir=get_program_directory(),
         session_dir=resources.preview_root, test_worker=test_worker,
-        dialogs=dialogs)
+        dialogs=dialogs, window_lister=_list_window_titles)
 
 
 def _run_gui(config_path):
