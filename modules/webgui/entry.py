@@ -301,6 +301,25 @@ def _list_window_titles():
     return titles
 
 
+def _open_directory(directory):
+    """只打开已存在的目录，不创建目录也不读取内容。
+
+    Args:
+        directory: 目录路径。
+
+    Returns:
+        None
+
+    Raises:
+        OSError: 目录不存在或系统打开失败时抛出，由会话映射为
+        open_failed。
+    """
+    path = Path(directory)
+    if not path.is_dir():
+        raise OSError('目录不存在')
+    os.startfile(str(path))
+
+
 def _create_session(document, resources, test_worker=None, dialogs=None):
     """用与资源登记相同的会话目录创建图形会话。
 
@@ -316,7 +335,8 @@ def _create_session(document, resources, test_worker=None, dialogs=None):
     return Session(
         document, program_dir=get_program_directory(),
         session_dir=resources.preview_root, test_worker=test_worker,
-        dialogs=dialogs, window_lister=_list_window_titles)
+        dialogs=dialogs, directory_opener=_open_directory,
+        window_lister=_list_window_titles)
 
 
 def _run_gui(config_path):

@@ -723,3 +723,50 @@ def test_entry_window_lister_system_failure_raises(tmp_path, monkeypatch):
 
     with pytest.raises(OSError):
         entry._list_window_titles()
+
+
+def test_entry_injects_production_directory_opener(tmp_path, monkeypatch):
+    """生产会话注入目录打开器，不再固定返回 open_failed。"""
+    session = _production_session(tmp_path, monkeypatch)
+
+    assert session._directory_opener is not None
+
+
+def test_entry_open_directory_opens_existing_dir(tmp_path, monkeypatch):
+    """生产目录打开器只打开已存在目录，不新建也不拒绝。"""
+    directory = tmp_path / 'logs'
+    directory.mkdir()
+    opened = []
+    monkeypatch.setattr(
+        entry.os, 'startfile', lambda value: opened.append(value))
+
+    entry._open_directory(directory)
+
+    assert opened == [str(directory)]
+
+
+def test_entry_open_directory_missing_raises_without_creating(tmp_path):
+    """生产目录打开器对缺失目录抛 OSError，且不创建目录。"""
+    missing = tmp_path / 'logs-missing'
+    assert not missing.exists()
+
+    with pytest.raises(OSError):
+        entry._open_directory(missing)
+
+    assert not missing.exists()
+
+
+def test_entry_open_log_dir_action_reaches_production(tmp_path, monkeypatch):
+    """生产会话提交 open_log_dir 对已存在目录返回 opened 而非 open_failed。"""
+    logs = tmp_path / 'logs'
+    logs.mkdir()
+    opened = []
+    monkeypatch.setattr(
+        entry.os, 'startfile', lambda value: opened.append(value))
+    session = _production_session(tmp_path, monkeypatch)
+
+    reply = _drive_action(session, 'open_log_dir')
+
+    assert reply.status == 'ok', reply.code
+    assert reply.code == 'opened'
+    assert opened == [str(logs)]
