@@ -44,6 +44,19 @@ def _wait_until(predicate, timeout=5.0):
     raise AssertionError('等待对话框完成超时')
 
 
+def _notice_codes(state):
+    """返回状态诊断里的通知码列表。
+
+    Args:
+        state: 状态快照。
+
+    Returns:
+        list[str]: 通知码列表。
+    """
+    return [item['code'] for item in state.diagnostics
+            if item.get('kind') == 'notice']
+
+
 @pytest.fixture(autouse=True)
 def fake_system(monkeypatch):
     """以可调用的 Action 替身隔离 UI 线程委托创建。"""
@@ -653,10 +666,19 @@ class GatedWindow(ProgrammableWindow):
         self.calls.append({'type': dialog_type, **kwargs})
         self.opened.set()
         if not self.gate.wait(5.0):
-            return None
+            raise AssertionError('门闩超时未放行，不得静默冒充用户取消')
         if self.selection is None:
             return None
         return (self.selection,)
+
+
+def test_gated_window_timeout_raises_instead_of_returning_none(monkeypatch):
+    """门闩超时不得静默冒充用户取消，必须报错暴露测试挂起。"""
+    window = GatedWindow('C:/work/demo.yaml')
+    monkeypatch.setattr(window.gate, 'wait', lambda timeout: False)
+
+    with pytest.raises(AssertionError):
+        window.create_file_dialog(FileDialog.SAVE)
 
 
 def test_test_prepare_edit_while_awaiting_path_releases_quota(tmp_path):
@@ -664,7 +686,8 @@ def test_test_prepare_edit_while_awaiting_path_releases_quota(tmp_path):
 
     保存对话框打开等待路径时发生编辑会推进修订号，对话框完成事件
     携带打开时的固定身份到达后应判定为过期并中止准备，否则准备
-    名额一直不释放，测试服务停留在 awaiting_path 无法恢复。
+    名额一直不释放，测试服务停留在 awaiting_path 无法恢复。过期
+    回调必须返回拒绝回复、记录 test_stale 提示并允许重新准备。
     """
     window = GatedWindow(str(tmp_path / 'test-base.yaml'))
     h = _make_no_path_harness(tmp_path, window)
@@ -687,8 +710,26 @@ def test_test_prepare_edit_while_awaiting_path_releases_quota(tmp_path):
     })
     assert edit_reply.status == 'ok', edit_reply.code
 
+    returned = []
+    original_poster = h.dialogs._poster
+
+    def record(event):
+        result = original_poster(event)
+        returned.append(result)
+        return result
+
+    h.dialogs._poster = record
     window.gate.set()
 
+    _wait_until(lambda: len(returned) == 1)
     _wait_until(lambda: h.state.test is None)
 
     assert h.state.test is None
+    stale = returned[0]
+    assert stale.status == 'error', stale.code
+    assert stale.code == 'stale_revision'
+    assert 'test_stale' in _notice_codes(h.state)
+
+    re_prepared = h.action('prepare_test', kind='capture')
+    assert re_prepared.status == 'ok', re_prepared.code
+    assert re_prepared.code == 'path_required'
