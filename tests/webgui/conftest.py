@@ -656,14 +656,26 @@ def _install_write_counter(monkeypatch, path, writes, total):
 
     def counting(real):
         def wrapper(source, destination, *args, **kwargs):
-            # 先执行原子替换：失败的重试尝试不算写入，只有成功才计数，
-            # 保证一次保存（含瞬时占用重试）恰好计为一次
-            result = real(source, destination, *args, **kwargs)
+            # 先计入计数再执行原子替换：os.replace 成功返回瞬间文件即已
+            # 更新，若此刻才 append 会留下“replace 返回与 append 之间”的
+            # 窗口，主线程恰在窗口内同步摘要时会因计数未变补 <content>
+            # 而把真实写入虚增为两次；失败的回退尝试随后撤销计数，保证
+            # 一次保存（含瞬时占用重试）恰好计为一次
+            recorded = None
             if Path(destination).suffix.lower() in ('.yaml', '.yml'):
-                total.append(str(destination))
+                recorded = str(destination)
+                total.append(recorded)
                 if Path(destination) == path:
-                    writes.append(str(destination))
-            return result
+                    writes.append(recorded)
+            try:
+                return real(source, destination, *args, **kwargs)
+            except Exception:
+                if recorded is not None:
+                    if total and total[-1] == recorded:
+                        total.pop()
+                    if writes and writes[-1] == recorded:
+                        writes.pop()
+                raise
         return wrapper
 
     monkeypatch.setattr(document_module.os, 'replace', counting(real_replace))
