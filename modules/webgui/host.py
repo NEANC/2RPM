@@ -10,6 +10,8 @@ import threading
 import webbrowser
 from ctypes import wintypes
 
+from modules.webgui.transactions import DialogCompleted
+
 TITLE = '2RPM 配置'
 GUI = 'edgechromium'
 
@@ -258,6 +260,192 @@ def _frame_size(client_width, client_height):
         return rect.right - rect.left, rect.bottom - rect.top
     except Exception:
         return client_width + 16, client_height + 39
+
+
+_YAML_DIALOG_FILTERS = (
+    ('配置文件 (*.yaml; *.yml)', '*.yaml; *.yml'),
+    ('所有文件 (*.*)', '*.*'),
+)
+
+
+def _dialog_spec(webview_module, purpose):
+    """按用途返回对话框类型与文件过滤器。
+
+    Args:
+        webview_module: pywebview 模块对象，提供 FileDialog 枚举。
+        purpose: 选择器用途。
+
+    Returns:
+        tuple: (对话框类型, 文件过滤器元组)。
+    """
+    file_dialog = webview_module.FileDialog
+    if purpose == 'open':
+        return file_dialog.OPEN, _YAML_DIALOG_FILTERS
+    if purpose == 'save_as':
+        return file_dialog.SAVE, _YAML_DIALOG_FILTERS
+    if purpose == 'new':
+        return file_dialog.SAVE, _YAML_DIALOG_FILTERS
+    if purpose == 'file':
+        return file_dialog.OPEN, ()
+    if purpose == 'directory':
+        return file_dialog.FOLDER, ()
+    return file_dialog.OPEN, ()
+
+
+def _marshal_to_ui(window, callback):
+    """通过 WinForms Invoke 把回调调度到窗口 UI 线程。
+
+    Args:
+        window: 原生窗口对象。
+        callback: 在 UI 线程执行的回调。
+
+    Raises:
+        RuntimeError: 原生窗口或 Invoke 不可用。
+    """
+    native = getattr(window, 'native', None)
+    invoke = getattr(native, 'Invoke', None)
+    if invoke is None:
+        raise RuntimeError('缺少原生 UI 调度入口')
+    from System import Action
+    invoke(Action(callback))
+
+
+class WindowDialogs:
+    """生产原生选择器：打开系统对话框并把结果投递回调度器。
+
+    从会话只读快照取得当前事务或测试准备身份，身份与所选路径都由
+    原生对话框产生，网页不能指定任意路径。对话框在独立线程打开，
+    避免阻塞消费者线程；完成后把 DialogCompleted 投递到调度器。
+    """
+
+    def __init__(self, webview_module=None):
+        self._webview_module = webview_module
+        self._session = None
+        self._poster = None
+
+    def bind(self, session, poster):
+        """绑定会话与事件投递入口，供入口完成组装后接线。
+
+        Args:
+            session: 会话对象。
+            poster: 把 DialogCompleted 投递回调度器的可调用对象。
+        """
+        self._session = session
+        self._poster = poster
+
+    def request(self, purpose):
+        """打开原生选择器并异步投递完成事件。
+
+        Args:
+            purpose: 选择器用途，例如 save_as、open 或 new。
+        """
+        identity = self._dialog_identity()
+        if identity is None or self._poster is None:
+            return
+        transaction_id, document, revision = identity
+        threading.Thread(
+            target=self._open_and_post,
+            args=(purpose, transaction_id, document, revision),
+            name='webgui-dialog', daemon=True).start()
+
+    def choose(self, purpose):
+        """同步打开原生选择器并返回所选路径。
+
+        Args:
+            purpose: 选择器用途，例如 file 或 directory。
+
+        Returns:
+            object | None: 所选路径；取消或不可用时为 None。
+        """
+        try:
+            return self._open(purpose)
+        except Exception:
+            return None
+
+    def _open_and_post(self, purpose, transaction_id, document, revision):
+        """在对话框线程打开选择器并投递完成事件。
+
+        Args:
+            purpose: 选择器用途。
+            transaction_id: 事务或测试准备标识。
+            document: 文档身份。
+            revision: 修订号。
+        """
+        try:
+            selection = self._open(purpose)
+        except Exception:
+            selection = None
+        self._poster(DialogCompleted(
+            transaction_id, document, revision, selection))
+
+    def _dialog_identity(self):
+        """从会话只读快照读取当前对话框应归属的事务身份。
+
+        Returns:
+            tuple | None: (transaction_id, document, revision)；
+            既无事务也无等待路径的测试准备时为 None。
+        """
+        session = self._session
+        if session is None:
+            return None
+        state = session.state_view()
+        transaction = state.transaction
+        if transaction is not None:
+            return (transaction['id'], state.document,
+                    transaction['revision'])
+        test = state.test
+        if (test is not None and test.get('phase') == 'awaiting_path'
+                and test.get('transaction_id')):
+            return (test['transaction_id'], state.document,
+                    test['revision'])
+        return None
+
+    def _open(self, purpose):
+        """在 UI 线程打开原生选择器并返回所选路径。
+
+        Args:
+            purpose: 选择器用途。
+
+        Returns:
+            object | None: 所选路径；没有窗口或取消时为 None。
+        """
+        window = self._current_window()
+        if window is None:
+            return None
+        dialog_type, file_types = _dialog_spec(self._webview(), purpose)
+        outcome = {}
+
+        def show():
+            outcome['value'] = window.create_file_dialog(
+                dialog_type, file_types=file_types)
+
+        _marshal_to_ui(window, show)
+        return outcome.get('value')
+
+    def _current_window(self):
+        """返回当前唯一窗口；没有窗口或读取失败时为 None。
+
+        Returns:
+            object | None: pywebview 窗口对象。
+        """
+        try:
+            windows = self._webview().windows
+        except Exception:
+            return None
+        if not windows:
+            return None
+        return windows[0]
+
+    def _webview(self):
+        """返回注入的 pywebview 模块，缺失时惰性导入真实模块。
+
+        Returns:
+            module: pywebview 模块对象。
+        """
+        if self._webview_module is None:
+            import webview
+            self._webview_module = webview
+        return self._webview_module
 
 
 class Host:

@@ -243,20 +243,22 @@ def _build_resources():
     return Resources(preview_root=_preview_root())
 
 
-def _create_session(document, resources, test_worker=None):
+def _create_session(document, resources, test_worker=None, dialogs=None):
     """用与资源登记相同的会话目录创建图形会话。
 
     Args:
         document: 初始配置文档。
         resources: 已绑定预览根目录的资源对象。
         test_worker: 真实 worker 传输；测试可注入替身。
+        dialogs: 生产原生选择器；缺失时文件与字段选择不可用。
 
     Returns:
         Session: 测试服务与预览登记共用同一会话目录。
     """
     return Session(
         document, program_dir=get_program_directory(),
-        session_dir=resources.preview_root, test_worker=test_worker)
+        session_dir=resources.preview_root, test_worker=test_worker,
+        dialogs=dialogs)
 
 
 def _run_gui(config_path):
@@ -269,6 +271,7 @@ def _run_gui(config_path):
         int: 进程返回码。
     """
     from modules.webgui.host import Host
+    from modules.webgui.host import WindowDialogs
     from modules.webgui.worker_transport import WorkerTransport
 
     try:
@@ -278,10 +281,12 @@ def _run_gui(config_path):
         return _EXIT_FAILED
     resources = _build_resources()
     transport = WorkerTransport()
+    dialogs = WindowDialogs()
     try:
-        session = _create_session(document, resources, transport)
+        session = _create_session(document, resources, transport, dialogs)
         dispatcher = Dispatcher(session)
         transport.on_reaped = dispatcher.post
+        dialogs.bind(session, dispatcher.post)
         bridge = Bridge(
             dispatcher, resources,
             image_registrar=session.register_test_image)
