@@ -14,6 +14,19 @@ const PAGES = [
 
 const ALLOWED_ORIGIN = 'http://127.0.0.1:4173'
 
+// 外部请求判定：数据 URL 直接允许，其余必须逐字符比对 origin，
+// 避免 http://127.0.0.1:41730/... 这类前缀伪装被字符串前缀放行。
+function isAllowedRequest(url: string): boolean {
+  if (url.startsWith('data:')) {
+    return true
+  }
+  try {
+    return new URL(url).origin === ALLOWED_ORIGIN
+  } catch {
+    return false
+  }
+}
+
 test('外壳包含七页、固定状态栏与深色主题', async ({ page }) => {
   await installFakeBridge(page)
   await page.goto('/')
@@ -67,9 +80,8 @@ test('不产生外部请求与控制台错误', async ({ page }) => {
   const external: string[] = []
   const errors: string[] = []
   page.on('request', (request) => {
-    const url = request.url()
-    if (!url.startsWith(ALLOWED_ORIGIN) && !url.startsWith('data:')) {
-      external.push(url)
+    if (!isAllowedRequest(request.url())) {
+      external.push(request.url())
     }
   })
   page.on('console', (message) => {
@@ -93,6 +105,26 @@ test('不产生外部请求与控制台错误', async ({ page }) => {
 
   expect(external).toEqual([])
   expect(errors).toEqual([])
+})
+
+test('端口前缀伪装请求被判定为外部请求', async ({ page }) => {
+  const external: string[] = []
+  page.on('request', (request) => {
+    if (!isAllowedRequest(request.url())) {
+      external.push(request.url())
+    }
+  })
+  // 41730 端口是允许来源的前缀扩展，字符串前缀相同但 origin 不同，
+  // 必须被判定为外部请求而不是放行。
+  await page.route('http://127.0.0.1:41730/**', (route) => {
+    route.fulfill({ status: 200, contentType: 'text/plain', body: 'ok' })
+  })
+  await installFakeBridge(page)
+  await page.goto('/')
+  await page.evaluate(() => fetch('http://127.0.0.1:41730/probe'))
+  await expect(page.locator('button[data-page]')).toHaveCount(7)
+
+  expect(external).toContain('http://127.0.0.1:41730/probe')
 })
 
 test('超长文件路径不撑破固定状态栏', async ({ page }) => {
