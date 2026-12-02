@@ -695,6 +695,40 @@ class _FailingUser32:
         return 0
 
 
+class _ControlledUser32:
+    """按预设窗口表驱动 EnumWindows 的 user32 替身。
+
+    每个窗口以 (hwnd, 可见标志, 标题) 描述，替身据此响应可见性、
+    标题长度与标题读取，让生产枚举回调对可见/隐藏/空标题可控。
+    """
+
+    def __init__(self, windows):
+        self.windows = windows
+        self._entries = {hwnd: entry for entry in windows
+                         for hwnd in entry[:1]}
+
+    def IsWindowVisible(self, hwnd):
+        """按预设表返回窗口可见标志。"""
+        return self._entries[hwnd][1]
+
+    def GetWindowTextLengthW(self, hwnd):
+        """按预设表返回窗口标题长度。"""
+        return len(self._entries[hwnd][2])
+
+    def GetWindowTextW(self, hwnd, buffer, size):
+        """把预设标题写入回调分配的缓冲区并返回长度。"""
+        title = self._entries[hwnd][2]
+        buffer.value = title
+        return len(title)
+
+    def EnumWindows(self, callback, lparam):
+        """按预设窗口表逐项驱动枚举回调。"""
+        for entry in self.windows:
+            if not callback(entry[0], lparam):
+                return 0
+        return 1
+
+
 def test_entry_injects_production_window_lister(tmp_path, monkeypatch):
     """生产会话注入真实窗口枚举，不再固定返回 windows_unavailable。"""
     session = _production_session(tmp_path, monkeypatch)
@@ -716,6 +750,26 @@ def test_entry_list_windows_action_reaches_production(tmp_path, monkeypatch):
     assert isinstance(reply.state.page_data['windows'], list)
 
 
+def test_entry_list_windows_deduplicates_via_production_session(
+        tmp_path, monkeypatch):
+    """可控 Win32 替身下生产会话只保留可见非空标题并去重。"""
+    fake = _ControlledUser32([
+        (1, True, '资源管理器'),
+        (2, False, '隐藏窗口'),
+        (3, True, ''),
+        (4, True, '  '),
+        (5, True, '资源管理器'),
+    ])
+    monkeypatch.setattr(entry, '_window_user32', lambda: fake)
+    session = _production_session(tmp_path, monkeypatch)
+
+    reply = _drive_action(session, 'list_windows')
+
+    assert reply.status == 'ok', reply.code
+    assert reply.code == 'windows_listed'
+    assert reply.state.page_data['windows'] == ['资源管理器']
+
+
 def test_entry_window_lister_system_failure_raises(tmp_path, monkeypatch):
     """Win32 枚举失败时抛异常，由会话映射为 windows_unavailable。"""
     monkeypatch.setattr(
@@ -723,6 +777,20 @@ def test_entry_window_lister_system_failure_raises(tmp_path, monkeypatch):
 
     with pytest.raises(OSError):
         entry._list_window_titles()
+
+
+def test_entry_window_lister_filters_hidden_and_blank_titles(monkeypatch):
+    """可控 Win32 替身下枚举只保留可见且非空白标题。"""
+    fake = _ControlledUser32([
+        (1, True, '资源管理器'),
+        (2, False, '隐藏窗口'),
+        (3, True, ''),
+        (4, True, '  '),
+        (5, True, '记事本'),
+    ])
+    monkeypatch.setattr(entry, '_window_user32', lambda: fake)
+
+    assert entry._list_window_titles() == ['资源管理器', '记事本']
 
 
 def test_entry_injects_production_directory_opener(tmp_path, monkeypatch):
