@@ -845,6 +845,7 @@ def test_write_count_waits_between_replace_and_record(h, monkeypatch):
     h._writes = writes
     entered = threading.Event()
     gate = threading.Event()
+    attempted = threading.Event()
     synced = threading.Event()
     real_replace = document_module.os.replace
 
@@ -856,13 +857,25 @@ def test_write_count_waits_between_replace_and_record(h, monkeypatch):
 
     monkeypatch.setattr(document_module.os, 'replace', replaced_then_wait)
     webgui_conftest._install_write_counter(monkeypatch, path, writes, [])
+
+    def sync_after_check():
+        lock = webgui_conftest._WRITE_COUNTER_LOCK
+        acquired = lock.acquire(blocking=False)
+        if acquired:
+            lock.release()
+        attempted.set()
+        assert not acquired, '真实替换后计数前不应释放同步锁'
+        h._sync(0)
+        synced.set()
+
     writer = threading.Thread(target=lambda: document_module.os.replace(
         source, path))
-    reader = threading.Thread(target=lambda: (h._sync(0), synced.set()))
+    reader = threading.Thread(target=sync_after_check)
     writer.start()
     try:
         assert entered.wait(5.0), '替换线程未完成真实替换'
         reader.start()
+        assert attempted.wait(5.0), '摘要同步线程尚未尝试读取'
         assert not synced.wait(0.05)
     finally:
         gate.set()
@@ -870,6 +883,8 @@ def test_write_count_waits_between_replace_and_record(h, monkeypatch):
         if reader.ident is not None:
             reader.join(timeout=5)
     assert synced.is_set()
+    assert not writer.is_alive()
+    assert not reader.is_alive()
     assert writes == [str(path)]
     assert h._digest == hashlib.sha256(path.read_bytes()).hexdigest()
 
