@@ -710,16 +710,7 @@ def dialog_harness(h, monkeypatch, tmp_path):
     与测试会话工厂不同的是这里注入 WindowDialogs，让打开、另存、
     字段与测试前保存都走原生对话框投递路径。
     """
-    window = ProgrammableWindow()
-    dialogs = WindowDialogs(webview_module=types.SimpleNamespace(
-        FileDialog=FileDialog, windows=[window]))
-    dialogs.bind(h.session, h.dispatcher.post)
-    h.session._dialogs = dialogs
-    h.session._transactions._dialogs = dialogs
-    h.session._test_service._dialogs = dialogs
-    h.selector = dialogs
-    h.dialogs = dialogs
-    h.dialog_window = window
+    _replace_dialogs(h, ProgrammableWindow())
     return h
 
 
