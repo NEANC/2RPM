@@ -570,12 +570,35 @@ def patch_document(document, changes: tuple[Change, ...]) -> ConfigDocument:
         raise ConfigSaveError('无法更新配置文档') from None
 
 
+def _read_fingerprint(path):
+    """读取目标文件当前指纹，容忍 Windows 上的瞬时占用。
+
+    目标文件被并发原子替换（os.replace）瞬间，读取方与替换方一样
+    可能短暂抛 PermissionError（WinError 5）；短暂重试后通常可成功，
+    避免把瞬时占用误判为指纹变化或保存失败。
+
+    Args:
+        path: 目标配置路径。
+
+    Returns:
+        str | None: 文件 SHA-256；文件尚不存在时为 None。
+    """
+    for attempt in range(_REPLACE_RETRIES):
+        try:
+            return hashlib.sha256(path.read_bytes()).hexdigest()
+        except FileNotFoundError:
+            return None
+        except PermissionError as error:
+            if (attempt == _REPLACE_RETRIES - 1
+                    or (error.winerror is not None and error.winerror != 5)):
+                raise
+            time.sleep(_REPLACE_RETRY_DELAY_S)
+    return None
+
+
 def _check_fingerprint(path, expected):
     _check_path(path)
-    try:
-        current = hashlib.sha256(path.read_bytes()).hexdigest()
-    except FileNotFoundError:
-        current = None
+    current = _read_fingerprint(path)
     if current != expected:
         raise ConfigConflictError('配置文件已变化，请重新载入或另存为')
 
