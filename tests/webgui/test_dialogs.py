@@ -561,6 +561,47 @@ def test_gated_window_timeout_raises_instead_of_returning_none(monkeypatch):
         window.create_file_dialog(FileDialog.SAVE)
 
 
+def test_gated_window_failure_posts_failed_via_production_host(
+        tmp_path, monkeypatch):
+    """门闩失败经生产选择器转为 failed 事件并释放准备名额。
+
+    保存对话框门闩超时由 GatedWindow 抛异常暴露测试挂起，生产
+    WindowDialogs 捕获后投递 failed=True 的 DialogCompleted；测试
+    准备必须中止并释放名额，最终回复为 path_unavailable 且允许
+    重新准备，不得静默冒充用户取消。
+    """
+    window = GatedWindow(str(tmp_path / 'test-base.yaml'))
+    monkeypatch.setattr(window.gate, 'wait', lambda timeout: False)
+    h = _make_no_path_harness(tmp_path, window)
+    h.action('set_preferences', auto_save=True)
+
+    returned = []
+    original_poster = h.dialogs._poster
+
+    def record(event):
+        result = original_poster(event)
+        returned.append(result)
+        return result
+
+    h.dialogs._poster = record
+    reply = h.action('prepare_test', kind='capture')
+
+    assert reply.code == 'path_required'
+    assert window.opened.wait(5.0)
+    _wait_until(lambda: len(returned) == 1)
+
+    final = returned[0]
+    assert final.status == 'error', final.code
+    assert final.code == 'path_unavailable'
+    assert h.state.test is None
+    assert 'path_unavailable' in _notice_codes(h.state)
+    assert h.worker.spawned == []
+
+    re_prepared = h.action('prepare_test', kind='capture')
+    assert re_prepared.status == 'ok', re_prepared.code
+    assert re_prepared.code == 'path_required'
+
+
 def test_test_prepare_edit_while_awaiting_path_releases_quota(tmp_path):
     """准备阶段 awaiting_path 挂起期间编辑后，过期回调释放准备名额。
 
