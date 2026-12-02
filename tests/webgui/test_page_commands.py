@@ -526,6 +526,32 @@ def test_cross_dialog_event_does_not_swallow_field_pick(h):
     assert h.draft_tree['external']['on_end'] == 'C:\\Tools\\demo.exe'
 
 
+def test_field_pick_stale_after_edit_is_rejected(h):
+    """挂起期间编辑后，按动态身份构造的旧结果不得写入字段。
+
+    字段选择挂起期间发生编辑会推进修订号；此时若完成事件的
+    身份/修订取自动态当前值，必须与挂起时固定的身份配对不一致
+    而被拒绝，否则旧对话框结果会写入字段。
+    """
+    h.action('set_preferences', auto_save=False)
+    opened = h.action('select_path', purpose='file', field={
+        'path': ['external', 'on_end'], 'item_id': None})
+    assert opened.status == 'ok', opened.code
+    assert opened.code == 'path_required'
+
+    h.edit('log.max_log_files', '16')
+    before = copy.deepcopy(h.draft_tree)
+    before_revision = h.state.revision
+
+    reply = h.field_pick('C:\\Tools\\demo.exe')
+
+    assert reply.status == 'error', reply.code
+    assert reply.code == 'stale_revision'
+    assert reply.state.revision == before_revision
+    assert h.draft_tree == before
+    assert h.session._path_pick is None
+
+
 def test_field_pick_rejected_while_transaction_locked(h, tmp_path):
     """文件事务锁定期间字段选择结果不得写入草稿。"""
     h.action('set_preferences', auto_save=False)

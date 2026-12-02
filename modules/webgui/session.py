@@ -1291,6 +1291,8 @@ class Session:
             return self._error(request_id, 'busy')
         self._path_pick = {
             'request_id': request_id,
+            'document': self._key,
+            'revision': self._revision,
             'list_path': list_path,
             'index': index,
             'resolved': resolved,
@@ -1302,6 +1304,9 @@ class Session:
     def field_pick_identity(self):
         """返回挂起字段选择的对话框身份。
 
+        身份与修订固定在挂起发起时，不随后续编辑或文档切换漂移，
+        保证完成事件携带的配对能与当前状态正确比对。
+
         Returns:
             tuple | None: (request_id, 文档身份, 修订号)；
             没有挂起字段选择时为 None。
@@ -1309,14 +1314,14 @@ class Session:
         pick = self._path_pick
         if pick is None:
             return None
-        return pick['request_id'], self._key, self._revision
+        return pick['request_id'], pick['document'], pick['revision']
 
     def _complete_path_pick(self, event):
         """采用挂起的字段选择结果，区分失败、取消与写值。
 
-        事件确认归属前不清除挂起，避免交叉事件误清状态；挂起期间
-        发生任何编辑都会推进修订号，此时丢弃旧对话框结果；文件事务
-        锁定期间拒绝写值，避免绕过锁定保护。
+        事件确认归属前不清除挂起，避免交叉事件误清状态；完成事件的
+        身份与修订必须同时匹配挂起时固定的配对和当前状态，任一不一致
+        即视为过期结果丢弃，挂起期间任何编辑推进修订号也会命中该判断。
 
         Args:
             event: 宿主投递的对话框完成事件。
@@ -1328,10 +1333,12 @@ class Session:
         request_id = event.transaction_id
         if pick is None or event.transaction_id != pick['request_id']:
             return self._error(request_id, 'stale_dialog')
-        if event.document != self._key:
+        if (event.document != pick['document']
+                or event.document != self._key):
             self._path_pick = None
             return self._error(request_id, 'stale_document')
-        if event.revision != self._revision:
+        if (event.revision != pick['revision']
+                or event.revision != self._revision):
             self._path_pick = None
             return self._error(request_id, 'stale_revision')
         self._path_pick = None
