@@ -659,6 +659,69 @@ def test_complete_but_invalid_value_is_saved_and_diagnosed(h):
     assert read_document(h.path).tree['monitor']['mode'] == 'bogus'
 
 
+def test_save_document_retries_transient_permission_error(
+        tmp_path, monkeypatch):
+    """目标文件被瞬时占用时原子替换应重试成功，而非直接报保存失败。"""
+    import modules.config_document as document_module
+    path = _write_config(tmp_path / 'config.yaml')
+    document = read_document(path)
+    real_replace = document_module.os.replace
+    calls = []
+
+    def flaky_replace(source, destination, *args, **kwargs):
+        calls.append((source, destination))
+        if len(calls) == 1:
+            raise PermissionError(13, '拒绝访问', None, 5)
+        return real_replace(source, destination, *args, **kwargs)
+
+    monkeypatch.setattr(document_module.os, 'replace', flaky_replace)
+    saved = save_document(
+        document, path, expected_fingerprint=document.fingerprint)
+    assert len(calls) == 2
+    assert saved.fingerprint is not None
+    assert read_document(path).tree['log']['max_log_files'] == 15
+
+
+def test_action_does_not_double_count_background_atomic_write(h, monkeypatch):
+    """背景原子替换落在 _call 的同步窗口时，不得把真实写入虚增为两次。"""
+    h.edit('log.max_log_files', '16')
+    raced = []
+    original_sync = h._sync
+
+    def racing_sync(atomic_before=None):
+        original_sync(atomic_before)
+        if atomic_before is None and not raced:
+            raced.append(1)
+            # 模拟保存线程此刻完成原子替换：写入计数器已捕获、文件已更新，
+            # 而摘要仍停留在旧值，与真实线程交错一致
+            h._writes.append(str(h.path))
+            h.path.write_text('log:\n  max_log_files: 16\n',
+                              encoding='utf-8')
+
+    monkeypatch.setattr(h, '_sync', racing_sync)
+    h.action('set_preferences', auto_save=False)
+    assert raced == [1]
+    assert h.writes == 1
+
+
+def test_sync_digest_read_retries_transient_permission_error(
+        h, monkeypatch):
+    """摘要读取在 Windows 上被瞬时占用时应重试，而非让调用线程崩溃。"""
+    from pathlib import Path
+    original_read = Path.read_bytes
+    calls = []
+
+    def flaky_read(self):
+        calls.append(self)
+        if len(calls) == 1:
+            raise PermissionError(13, '拒绝访问', None, 5)
+        return original_read(self)
+
+    monkeypatch.setattr(Path, 'read_bytes', flaky_read)
+    h._sync()
+    assert len(calls) == 2
+
+
 def test_save_outcome_exposes_public_values():
     values = set(get_args(SaveOutcome))
     assert {
