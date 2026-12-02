@@ -1,3 +1,4 @@
+import hashlib
 import io
 import threading
 import time
@@ -661,7 +662,11 @@ def test_complete_but_invalid_value_is_saved_and_diagnosed(h):
 
 def test_save_document_retries_transient_permission_error(
         tmp_path, monkeypatch):
-    """目标文件被瞬时占用时原子替换应重试成功，而非直接报保存失败。"""
+    """目标文件被瞬时占用时原子替换应重试成功，而非直接报保存失败。
+
+    同时回归实际落盘内容：返回指纹必须等于磁盘上真实内容的 SHA-256，
+    读回文档的指纹与树也应以实际输出为准。
+    """
     import modules.config_document as document_module
     path = _write_config(tmp_path / 'config.yaml')
     document = read_document(path)
@@ -678,8 +683,68 @@ def test_save_document_retries_transient_permission_error(
     saved = save_document(
         document, path, expected_fingerprint=document.fingerprint)
     assert len(calls) == 2
-    assert saved.fingerprint is not None
+    assert saved.fingerprint == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert read_document(path).fingerprint == saved.fingerprint
     assert read_document(path).tree['log']['max_log_files'] == 15
+
+
+def test_check_fingerprint_read_retries_transient_permission_error(
+        tmp_path, monkeypatch):
+    """指纹校验读取遇 WinError 5 瞬时占用时应重试，而非让保存直接失败。
+
+    与原子替换一致：保存线程替换目标文件瞬间，读取方同样可能短暂
+    抛拒绝访问，指纹读取必须短暂重试而不是把瞬时占用当作保存失败。
+    """
+    import modules.config_document as document_module
+    path = _write_config(tmp_path / 'config.yaml')
+    document = read_document(path)
+    real_read_bytes = document_module.Path.read_bytes
+    calls = []
+
+    def flaky_read(self):
+        calls.append(self)
+        if len(calls) == 1:
+            raise PermissionError(13, '拒绝访问', None, 5)
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(document_module.Path, 'read_bytes', flaky_read)
+    saved = save_document(
+        document, path, expected_fingerprint=document.fingerprint)
+    assert len(calls) >= 2
+    assert saved.fingerprint == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert read_document(path).tree['log']['max_log_files'] == 15
+
+
+def test_write_count_precedes_replace_return(monkeypatch, tmp_path):
+    """写入计数应先于原子替换生效，杜绝 replace 返回与 append 间双计窗口。
+
+    os.replace 成功返回的瞬间文件即已更新，若此刻才 append 计数，主线程
+    恰在“replace 返回与 append 之间”同步摘要时会因计数未变补 <content>，
+    把同一次真实写入虚增为两次；计数先于替换则窗口不存在。
+    """
+    import os
+    import conftest as webgui_conftest
+    import modules.config_document as document_module
+    path = _write_config(tmp_path / 'config.yaml')
+    writes = []
+    total = []
+    real_replace = os.replace
+    observed = []
+
+    def probing_replace(source, destination, *args, **kwargs):
+        observed.append(list(writes))
+        return real_replace(source, destination, *args, **kwargs)
+
+    # 先装探针再装计数 wrapper：探针成为 wrapper 内部的真实替换，
+    # 得以观察 wrapper 计数与原子替换之间的先后顺序
+    monkeypatch.setattr(document_module.os, 'replace', probing_replace)
+    webgui_conftest._install_write_counter(
+        monkeypatch, path, writes, total)
+    document = read_document(path)
+    save_document(document, path, expected_fingerprint=document.fingerprint)
+    assert observed
+    assert observed[0] == [str(path)]
+    assert writes == [str(path)]
 
 
 def test_action_does_not_double_count_background_atomic_write(h, monkeypatch):
