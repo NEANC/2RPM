@@ -390,16 +390,12 @@ class WindowDialogs:
             transaction_id: 事务或测试准备标识。
             document: 文档身份。
             revision: 修订号。
-            field: 可选字段选择上下文；非 None 时完成事件携带失败标记。
+            field: 可选字段选择上下文。
         """
         try:
             selection, failed = self._open_with_status(purpose)
         except Exception:
             selection, failed = None, True
-        if field is None:
-            self._poster(DialogCompleted(
-                transaction_id, document, revision, selection))
-            return
         self._poster(DialogCompleted(
             transaction_id, document, revision, selection, failed=failed))
 

@@ -11,6 +11,7 @@ from modules.config_document import save_document
 from modules.webgui import entry
 from modules.webgui.contracts import DocumentKey
 from modules.webgui.test_service import TestResult as WorkerResult
+from modules.webgui.transactions import DialogCompleted
 
 
 def _counters(h):
@@ -895,3 +896,23 @@ def test_upload_result_restore(h):
     assert len(h.worker.spawned) == 1
     assert h.state.test['result']['upload_url'] == (
         'https://example.test/a.png')
+
+
+def test_prepare_save_dialog_failure_is_not_cancel(h_new):
+    """测试前保存对话框未打开时终止准备，不能冒充用户取消。"""
+    h_new.action('set_preferences', auto_save=True)
+    reply = h_new.action('prepare_test', kind='capture')
+    assert reply.code == 'path_required'
+    test = h_new.state.test
+    assert test['phase'] == 'awaiting_path'
+
+    failed = h_new.dispatcher.post(DialogCompleted(
+        test['transaction_id'], h_new.state.document, h_new.state.revision,
+        None, failed=True))
+    h_new._sync()
+
+    assert failed.status == 'error'
+    assert failed.code == 'path_unavailable'
+    assert h_new.state.test is None
+    assert 'path_unavailable' in _notice_codes(h_new.state)
+    assert h_new.worker.spawned == []

@@ -356,14 +356,30 @@ def test_request_without_active_identity_does_not_post():
     assert window.calls == []
 
 
-def test_request_without_window_posts_cancel():
+def test_request_without_window_posts_failure():
+    """没有窗口时文件对话框必须投递失败标记，不能冒充用户取消。"""
     session = StubSession(transaction=_transaction_state())
     dialogs, poster = _make_dialogs(session, None)
 
     dialogs.request('open')
     _wait_until(lambda: len(poster.events) == 1)
 
-    assert poster.events[0].selection is None
+    event = poster.events[0]
+    assert event.selection is None
+    assert event.failed is True
+
+
+def test_request_without_window_posts_failure_for_test_dialog():
+    """测试准备的前保存对话框同样区分失败与取消。"""
+    session = StubSession(test=_test_state())
+    dialogs, poster = _make_dialogs(session, None)
+
+    dialogs.request('save_as')
+    _wait_until(lambda: len(poster.events) == 1)
+
+    event = poster.events[0]
+    assert event.selection is None
+    assert event.failed is True
 
 
 def test_choose_file_returns_selection():

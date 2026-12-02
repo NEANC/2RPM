@@ -247,6 +247,9 @@ class Transactions:
             return self._error(request_id, 'stale_revision')
         if active.phase != AWAITING_PATH:
             return self._error(request_id, 'unexpected_dialog')
+        if event.failed:
+            session.notify('path_unavailable', '无法打开路径选择器')
+            return self._abort_flow(FAILED, request_id)
         if event.selection is None:
             return self._abort_flow(CANCELLED, request_id)
         native = Path(str(event.selection))

@@ -416,6 +416,9 @@ class TestService:
             return self._error(request_id, 'stale_transaction')
         if event.revision != session.revision:
             return self._error(request_id, 'stale_revision')
+        if event.failed:
+            session.notify('path_unavailable', '无法打开路径选择器')
+            return self._abort(request_id, 'path_unavailable')
         if event.selection is None:
             return self._abort(request_id, 'cancelled', ok=True)
         native = Path(str(event.selection))

@@ -1393,3 +1393,31 @@ def test_pathless_save_cancel_restores_original_prompt(tmp_path):
         assert selector.requests == ['save_as']
     finally:
         dispatcher.close()
+
+
+def test_pathless_save_dialog_failure_is_not_cancel(tmp_path):
+    """文件对话框未打开（失败）必须终止事务为失败，不能冒充取消。"""
+    session, dispatcher, selector = _pathless_session(tmp_path)
+    try:
+        state = dispatcher.snapshot()
+        reply = dispatcher.submit({
+            'type': 'action',
+            'request_id': 'save-1',
+            'document': document_key_to_dict(state.document),
+            'acknowledged_seq': state.acknowledged_seq,
+            'name': 'save',
+            'payload': {},
+        })
+
+        assert reply.code == 'path_required'
+        transaction = dispatcher.snapshot().transaction
+        failed = dispatcher.post(DialogCompleted(
+            transaction['id'], state.document, state.revision, None,
+            failed=True))
+
+        assert failed.status == 'error'
+        assert failed.code == 'failed'
+        assert dispatcher.snapshot().transaction is None
+        assert 'path_unavailable' in _notice_codes(dispatcher.snapshot())
+    finally:
+        dispatcher.close()
