@@ -17,6 +17,7 @@ import pytest
 from webview import FileDialog
 
 from modules.config_document import new_document
+from modules.webgui import host as host_module
 from modules.webgui.contracts import DocumentKey
 from modules.webgui.contracts import document_key_to_dict
 from modules.webgui.dispatcher import Dispatcher
@@ -270,11 +271,23 @@ def test_request_open_posts_completed_with_transaction_identity():
     _wait_until(lambda: len(poster.events) == 1)
 
     assert window.calls[0]['type'] == FileDialog.OPEN
+    assert window.calls[0]['file_types'] == host_module._YAML_DIALOG_FILTERS
     event = poster.events[0]
     assert event.transaction_id == 't1'
     assert event.document == session.document
     assert event.revision == 3
     assert event.selection == str(Path('C:/work/config.yaml'))
+
+
+def test_yaml_dialog_filters_match_pywebview_format():
+    """过滤器必须是 pywebview 6.2.1 的描述字符串序列，能被其解析。"""
+    from webview.util import parse_file_type
+
+    assert all(isinstance(item, str) for item in host_module._YAML_DIALOG_FILTERS)
+    for item in host_module._YAML_DIALOG_FILTERS:
+        description, pattern = parse_file_type(item)
+        assert description.strip()
+        assert pattern
 
 
 def test_request_save_as_uses_save_dialog():

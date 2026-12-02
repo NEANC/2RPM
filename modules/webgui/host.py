@@ -263,8 +263,8 @@ def _frame_size(client_width, client_height):
 
 
 _YAML_DIALOG_FILTERS = (
-    ('配置文件 (*.yaml; *.yml)', '*.yaml; *.yml'),
-    ('所有文件 (*.*)', '*.*'),
+    '配置文件 (*.yaml;*.yml)',
+    '所有文件 (*.*)',
 )
 
 
