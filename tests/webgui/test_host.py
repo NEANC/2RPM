@@ -793,6 +793,19 @@ def test_entry_window_lister_filters_hidden_and_blank_titles(monkeypatch):
     assert entry._list_window_titles() == ['资源管理器', '记事本']
 
 
+def test_entry_list_windows_enum_failure_maps_to_windows_unavailable(
+        tmp_path, monkeypatch):
+    """生产会话提交 list_windows 把枚举异常映射为 windows_unavailable。"""
+    monkeypatch.setattr(entry, '_window_user32', lambda: _FailingUser32())
+    session = _production_session(tmp_path, monkeypatch)
+
+    reply = _drive_action(session, 'list_windows')
+
+    assert reply.status == 'error'
+    assert reply.code == 'windows_unavailable'
+    assert reply.state.page_data['windows'] == []
+
+
 def test_entry_injects_production_directory_opener(tmp_path, monkeypatch):
     """生产会话注入目录打开器，不再固定返回 open_failed。"""
     session = _production_session(tmp_path, monkeypatch)
