@@ -496,24 +496,43 @@ def test_save_as_with_dialog_cancel_keeps_draft(dialog_harness):
 
 def test_field_choose_writes_text_field(dialog_harness, tmp_path):
     h = dialog_harness
-    h.dialog_window.selection = str(tmp_path / 'task.exe')
+    selection = str(tmp_path / 'task.exe')
+    h.dialog_window.selection = selection
 
     reply = h.action('select_path', purpose='file',
                      field={'path': ['monitor', 'target'], 'item_id': None})
 
     assert reply.status == 'ok'
-    assert reply.code == 'applied'
-    assert h.state.raw['monitor.target'] == str(tmp_path / 'task.exe')
+    assert reply.code == 'path_required'
+    _wait_until(lambda: h.state.raw['monitor.target'] == selection)
+    assert h.session._path_pick is None
 
 
-def test_field_choose_cancel_returns_cancelled(dialog_harness):
+def test_field_choose_cancel_keeps_field(dialog_harness):
     h = dialog_harness
     h.dialog_window.selection = None
 
     reply = h.action('select_path', purpose='file',
                      field={'path': ['monitor', 'target'], 'item_id': None})
 
-    assert reply.code == 'cancelled'
+    assert reply.status == 'ok'
+    assert reply.code == 'path_required'
+    _wait_until(lambda: h.session._path_pick is None)
+    assert h.state.raw['monitor.target'] == 'notepad.exe'
+
+
+def test_field_choose_failure_reports_unavailable(dialog_harness):
+    h = dialog_harness
+    _replace_dialogs(h, None)
+
+    reply = h.action('select_path', purpose='file',
+                     field={'path': ['monitor', 'target'], 'item_id': None})
+
+    assert reply.status == 'ok'
+    assert reply.code == 'path_required'
+    _wait_until(lambda: any(
+        item['code'] == 'path_unavailable'
+        for item in h.state.diagnostics))
     assert h.state.raw['monitor.target'] == 'notepad.exe'
 
 

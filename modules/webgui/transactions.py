@@ -49,12 +49,17 @@ _FILE_NOTICES = frozenset({
 
 @dataclass(frozen=True)
 class DialogCompleted:
-    """宿主完成原生选择器后投递的内部事件。"""
+    """宿主完成原生选择器后投递的内部事件。
+
+    failed 为 True 表示对话框因窗口不可用或调度失败未能打开，
+    与用户取消（selection 为 None 且 failed 为 False）相区分。
+    """
 
     transaction_id: str
     document: object
     revision: int
     selection: str | None
+    failed: bool = False
 
 
 @dataclass(frozen=True)

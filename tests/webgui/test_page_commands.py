@@ -420,19 +420,22 @@ def test_monitor_target_kind_task_clears_args_and_marks_dirty(h):
 def test_select_path_writes_field_and_cancel_keeps_draft(h):
     """选择器结果按普通编辑写入字段，取消时零变更。"""
     h.action('set_preferences', auto_save=False)
-    h.selector.queue('C:\\Tools\\demo.exe')
 
-    reply = h.action('select_path', purpose='file', field={
+    opened = h.action('select_path', purpose='file', field={
         'path': ['external', 'on_end'], 'item_id': None})
 
-    assert reply.status == 'ok', reply.code
+    assert opened.status == 'ok', opened.code
+    assert opened.code == 'path_required'
+    written = h.field_pick('C:\\Tools\\demo.exe')
+    assert written.status == 'ok', written.code
+    assert written.code == 'applied'
     assert h.draft_tree['external']['on_end'] == 'C:\\Tools\\demo.exe'
-    assert reply.state.revision == 1
+    assert written.state.revision == 1
 
-    h.selector.queue(None)
-    before = (reply.state.revision, copy.deepcopy(h.draft_tree))
-    cancelled = h.action('select_path', purpose='directory', field={
+    before = (written.state.revision, copy.deepcopy(h.draft_tree))
+    h.action('select_path', purpose='directory', field={
         'path': ['log', 'log_directory'], 'item_id': None})
+    cancelled = h.field_pick(None)
 
     assert cancelled.status == 'ok'
     assert cancelled.code == 'cancelled'
@@ -443,26 +446,28 @@ def test_select_path_writes_directory_field(h, tmp_path):
     """目录选择成功时按普通编辑写入日志目录字段。"""
     h.action('set_preferences', auto_save=False)
     selection = str(tmp_path / 'logs')
-    h.selector.queue(selection)
 
-    reply = h.action('select_path', purpose='directory', field={
+    opened = h.action('select_path', purpose='directory', field={
         'path': ['log', 'log_directory'], 'item_id': None})
 
-    assert reply.status == 'ok', reply.code
+    assert opened.status == 'ok', opened.code
+    written = h.field_pick(selection)
+    assert written.status == 'ok', written.code
     assert h.draft_tree['log']['log_directory'] == selection
-    assert reply.state.revision == 1
+    assert written.state.revision == 1
 
 
 @pytest.mark.parametrize('selection', [True, 5, ['C:\\Tools\\demo.exe']])
 def test_select_path_invalid_selection_type_is_invalid_field(h, selection):
     """非字符串选择结果返回 invalid_field 且零变更。"""
-    h.selector.queue(selection)
     snapshot = copy.deepcopy(h.draft_tree)
     before = h.state.revision
 
-    reply = h.action('select_path', purpose='file', field={
+    opened = h.action('select_path', purpose='file', field={
         'path': ['external', 'on_end'], 'item_id': None})
 
+    assert opened.status == 'ok', opened.code
+    reply = h.field_pick(selection)
     assert reply.status == 'error'
     assert reply.code == 'invalid_field'
     assert reply.state.revision == before
@@ -476,8 +481,6 @@ def test_select_path_invalid_selection_type_is_invalid_field(h, selection):
 ])
 def test_select_path_rejects_boolean_and_hidden_fields(h, field):
     """布尔字段与隐藏字段不接受路径选择结果。"""
-    h.selector.queue('C:\\Tools\\demo.exe')
-
     reply = h.action('select_path', purpose='file', field=field)
 
     assert reply.status == 'error'

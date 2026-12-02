@@ -154,6 +154,7 @@ class Session:
         self._windows = []
         self._preview = None
         self._test_image = None
+        self._path_pick = None
         self._channel_catalog = page_commands.channel_catalog()
         self._directory_opener = directory_opener
         self._url_opener = url_opener
@@ -899,12 +900,17 @@ class Session:
     def dialog_completed(self, event):
         """在消费者内采用宿主选择器结果。
 
+        挂起的字段选择优先消费事件通道；否则按测试准备或
+        文件事务处理。
+
         Args:
             event: 宿主投递的对话框完成事件。
 
         Returns:
-            Reply: 事务推进或拒绝结果。
+            Reply: 字段写入、事务推进或拒绝结果。
         """
+        if self._path_pick is not None:
+            return self._complete_path_pick(event)
         if (self._transactions.active is None
                 and self._test_service.preparing):
             return self._test_service.dialog_completed(event)
@@ -1227,13 +1233,16 @@ class Session:
         return self._commit_changes(request_id, changes)
 
     def _select_path(self, command):
-        """把原生选择器结果按普通编辑规则写入指定字段。
+        """挂起字段选择并异步打开原生选择器。
+
+        选择结果由 dialog_completed 事件采用，消费者线程不被
+        对话框阻塞，超时后也不会在对话框结束后再写入值。
 
         Args:
             command: select_path 动作命令。
 
         Returns:
-            Reply: 写入、取消或拒绝结果。
+            Reply: 已请求选择、不可用或拒绝结果。
         """
         request_id = command.request_id
         payload = command.payload
@@ -1274,23 +1283,81 @@ class Session:
         if (resolved is None or resolved.kind != 'text'
                 or page_commands.field_hidden(resolved.path)):
             return self._error(request_id, 'invalid_field')
-        chooser = getattr(self._dialogs, 'choose', None)
-        if chooser is None:
+        dialogs = self._dialogs
+        if dialogs is None or getattr(dialogs, 'request', None) is None:
             return self._error(request_id, 'path_unavailable')
-        try:
-            selection = chooser(purpose)
-        except Exception:
+        if self._path_pick is not None:
+            return self._error(request_id, 'busy')
+        self._path_pick = {
+            'request_id': request_id,
+            'list_path': list_path,
+            'index': index,
+            'resolved': resolved,
+        }
+        self._state_version += 1
+        dialogs.request(purpose, field=field_raw)
+        return self._ok(request_id, 'path_required')
+
+    def field_pick_identity(self):
+        """返回挂起字段选择的对话框身份。
+
+        Returns:
+            tuple | None: (request_id, 文档身份, 修订号)；
+            没有挂起字段选择时为 None。
+        """
+        pick = self._path_pick
+        if pick is None:
+            return None
+        return pick['request_id'], self._key, self._revision
+
+    def _complete_path_pick(self, event):
+        """采用挂起的字段选择结果，区分失败、取消与写值。
+
+        挂起期间发生任何编辑都会推进修订号，此时丢弃旧对话框
+        结果，避免把过期选择写入新状态。
+
+        Args:
+            event: 宿主投递的对话框完成事件。
+
+        Returns:
+            Reply: 写入、取消或拒绝结果。
+        """
+        pick = self._path_pick
+        self._path_pick = None
+        request_id = event.transaction_id
+        if event.document != self._key:
+            return self._error(request_id, 'stale_document')
+        if event.transaction_id != pick['request_id']:
+            return self._error(request_id, 'stale_dialog')
+        if event.revision != self._revision:
+            return self._error(request_id, 'stale_revision')
+        self._state_version += 1
+        if event.failed:
+            self.notify('path_unavailable', '无法打开路径选择器')
             return self._error(request_id, 'path_unavailable')
-        if selection is None:
+        if event.selection is None:
             return self._ok(request_id, 'cancelled')
-        if type(selection) is not str:
+        if type(event.selection) is not str or not event.selection.strip():
             return self._error(request_id, 'invalid_field')
-        if not selection.strip():
-            return self._ok(request_id, 'cancelled')
+        return self._commit_path_pick(pick, event.selection, request_id)
+
+    def _commit_path_pick(self, pick, selection, request_id):
+        """把字段选择结果按普通编辑规则写入挂起时定位的字段。
+
+        Args:
+            pick: 挂起时的字段选择上下文。
+            selection: 已校验的路径字符串。
+            request_id: 请求标识。
+
+        Returns:
+            Reply: 写入结果。
+        """
+        resolved = pick['resolved']
         if resolved.list_path is None:
             tree_path = resolved.path
         else:
-            tree_path = list_path + (index, resolved.item_field)
+            tree_path = pick['list_path'] + (pick['index'],
+                                             resolved.item_field)
         return self._commit_changes(
             request_id,
             (Change(tree_path, _lookup(self._draft.tree, tree_path),

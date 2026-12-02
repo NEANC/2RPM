@@ -349,19 +349,21 @@ class WindowDialogs:
         self._session = session
         self._poster = poster
 
-    def request(self, purpose):
+    def request(self, purpose, field=None):
         """打开原生选择器并异步投递完成事件。
 
         Args:
             purpose: 选择器用途，例如 save_as、open 或 new。
+            field: 可选字段选择上下文；非 None 时从会话挂起
+                读取字段选择身份并区分失败与取消。
         """
-        identity = self._dialog_identity()
+        identity = self._dialog_identity(field)
         if identity is None or self._poster is None:
             return
         transaction_id, document, revision = identity
         threading.Thread(
             target=self._open_and_post,
-            args=(purpose, transaction_id, document, revision),
+            args=(purpose, transaction_id, document, revision, field),
             name='webgui-dialog', daemon=True).start()
 
     def choose(self, purpose):
@@ -374,11 +376,13 @@ class WindowDialogs:
             object | None: 所选路径；取消或不可用时为 None。
         """
         try:
-            return self._open(purpose)
+            selection, _failed = self._open_with_status(purpose)
+            return selection
         except Exception:
             return None
 
-    def _open_and_post(self, purpose, transaction_id, document, revision):
+    def _open_and_post(self, purpose, transaction_id, document, revision,
+                       field=None):
         """在对话框线程打开选择器并投递完成事件。
 
         Args:
@@ -386,24 +390,34 @@ class WindowDialogs:
             transaction_id: 事务或测试准备标识。
             document: 文档身份。
             revision: 修订号。
+            field: 可选字段选择上下文；非 None 时完成事件携带失败标记。
         """
         try:
-            selection = self._open(purpose)
+            selection, failed = self._open_with_status(purpose)
         except Exception:
-            selection = None
+            selection, failed = None, True
+        if field is None:
+            self._poster(DialogCompleted(
+                transaction_id, document, revision, selection))
+            return
         self._poster(DialogCompleted(
-            transaction_id, document, revision, selection))
+            transaction_id, document, revision, selection, failed=failed))
 
-    def _dialog_identity(self):
-        """从会话只读快照读取当前对话框应归属的事务身份。
+    def _dialog_identity(self, field):
+        """读取当前对话框应归属的事务或字段选择身份。
+
+        Args:
+            field: 字段选择上下文；None 表示文件或测试事务。
 
         Returns:
             tuple | None: (transaction_id, document, revision)；
-            既无事务也无等待路径的测试准备时为 None。
+            字段选择无挂起、且既无事务也无等待路径的测试准备时为 None。
         """
         session = self._session
         if session is None:
             return None
+        if field is not None:
+            return session.field_pick_identity()
         state = session.state_view()
         transaction = state.transaction
         if transaction is not None:
@@ -416,18 +430,18 @@ class WindowDialogs:
                     test['revision'])
         return None
 
-    def _open(self, purpose):
-        """在 UI 线程打开原生选择器并返回所选路径。
+    def _open_with_status(self, purpose):
+        """在 UI 线程打开原生选择器并返回路径与可用状态。
 
         Args:
             purpose: 选择器用途。
 
         Returns:
-            object | None: 所选路径；没有窗口或取消时为 None。
+            tuple: (所选单路径, 是否失败)；没有窗口或调度失败时失败为 True。
         """
         window = self._current_window()
         if window is None:
-            return None
+            return None, True
         dialog_type, file_types = _dialog_spec(self._webview(), purpose)
         outcome = {}
 
@@ -435,8 +449,11 @@ class WindowDialogs:
             outcome['value'] = window.create_file_dialog(
                 dialog_type, file_types=file_types)
 
-        _marshal_to_ui(window, show)
-        return _single_selection(outcome.get('value'))
+        try:
+            _marshal_to_ui(window, show)
+        except Exception:
+            return None, True
+        return _single_selection(outcome.get('value')), False
 
     def _current_window(self):
         """返回当前唯一窗口；没有窗口或读取失败时为 None。
