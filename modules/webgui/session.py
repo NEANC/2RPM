@@ -900,8 +900,8 @@ class Session:
     def dialog_completed(self, event):
         """在消费者内采用宿主选择器结果。
 
-        挂起的字段选择优先消费事件通道；否则按测试准备或
-        文件事务处理。
+        按事件归属路由：挂起的字段选择只消费自身的事件，文件事务
+        与测试准备事件按各自状态处理，避免交叉吞事件或误清挂起。
 
         Args:
             event: 宿主投递的对话框完成事件。
@@ -909,7 +909,8 @@ class Session:
         Returns:
             Reply: 字段写入、事务推进或拒绝结果。
         """
-        if self._path_pick is not None:
+        pick = self._path_pick
+        if pick is not None and event.transaction_id == pick['request_id']:
             return self._complete_path_pick(event)
         if (self._transactions.active is None
                 and self._test_service.preparing):
@@ -1313,8 +1314,9 @@ class Session:
     def _complete_path_pick(self, event):
         """采用挂起的字段选择结果，区分失败、取消与写值。
 
-        挂起期间发生任何编辑都会推进修订号，此时丢弃旧对话框
-        结果，避免把过期选择写入新状态。
+        事件确认归属前不清除挂起，避免交叉事件误清状态；挂起期间
+        发生任何编辑都会推进修订号，此时丢弃旧对话框结果；文件事务
+        锁定期间拒绝写值，避免绕过锁定保护。
 
         Args:
             event: 宿主投递的对话框完成事件。
@@ -1323,14 +1325,16 @@ class Session:
             Reply: 写入、取消或拒绝结果。
         """
         pick = self._path_pick
-        self._path_pick = None
         request_id = event.transaction_id
-        if event.document != self._key:
-            return self._error(request_id, 'stale_document')
-        if event.transaction_id != pick['request_id']:
+        if pick is None or event.transaction_id != pick['request_id']:
             return self._error(request_id, 'stale_dialog')
+        if event.document != self._key:
+            self._path_pick = None
+            return self._error(request_id, 'stale_document')
         if event.revision != self._revision:
+            self._path_pick = None
             return self._error(request_id, 'stale_revision')
+        self._path_pick = None
         self._state_version += 1
         if event.failed:
             self.notify('path_unavailable', '无法打开路径选择器')
@@ -1339,6 +1343,8 @@ class Session:
             return self._ok(request_id, 'cancelled')
         if type(event.selection) is not str or not event.selection.strip():
             return self._error(request_id, 'invalid_field')
+        if self._transactions.locked:
+            return self._error(request_id, 'locked')
         return self._commit_path_pick(pick, event.selection, request_id)
 
     def _commit_path_pick(self, pick, selection, request_id):

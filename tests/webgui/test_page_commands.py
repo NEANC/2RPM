@@ -13,6 +13,7 @@ from modules.webgui import session as session_module
 from modules.webgui.page_commands import field_hidden
 from modules.webgui.page_commands import item_id_for_path
 from modules.webgui.page_commands import page_for_path
+from modules.webgui.transactions import DialogCompleted
 
 PAGE_DATA_KEYS = {
     'summary', 'preferences', 'channel_catalog', 'image_host_providers',
@@ -498,6 +499,50 @@ def test_select_path_without_selector_is_unavailable(h):
     assert reply.status == 'error'
     assert reply.code == 'path_unavailable'
     assert h.draft_tree == before
+
+
+def test_cross_dialog_event_does_not_swallow_field_pick(h):
+    """字段选择挂起时文件对话框事件按归属路由，不吞事件也不清挂起。"""
+    h.action('set_preferences', auto_save=False)
+    opened = h.action('select_path', purpose='file', field={
+        'path': ['external', 'on_end'], 'item_id': None})
+    assert opened.code == 'path_required'
+    begun = h.action('save_as')
+    assert begun.code == 'path_required'
+    assert h.state.transaction['phase'] == 'awaiting_path'
+
+    transaction = h.state.transaction
+    file_reply = h.dispatcher.post(DialogCompleted(
+        transaction['id'], h.state.document, h.state.revision, None))
+
+    assert file_reply.status == 'ok', file_reply.code
+    assert file_reply.code == 'cancelled'
+    assert h.state.transaction is None
+    assert h.session._path_pick is not None
+
+    written = h.field_pick('C:\\Tools\\demo.exe')
+    assert written.status == 'ok', written.code
+    assert written.code == 'applied'
+    assert h.draft_tree['external']['on_end'] == 'C:\\Tools\\demo.exe'
+
+
+def test_field_pick_rejected_while_transaction_locked(h, tmp_path):
+    """文件事务锁定期间字段选择结果不得写入草稿。"""
+    h.action('set_preferences', auto_save=False)
+    opened = h.action('select_path', purpose='file', field={
+        'path': ['external', 'on_end'], 'item_id': None})
+    assert opened.code == 'path_required'
+    begun = h.action('save_as')
+    assert begun.code == 'path_required'
+    assert h.state.transaction['phase'] == 'awaiting_path'
+    before = copy.deepcopy(h.draft_tree)
+
+    reply = h.field_pick(str(tmp_path / 'demo.exe'))
+
+    assert reply.status == 'error'
+    assert reply.code == 'locked'
+    assert h.draft_tree == before
+    assert reply.state.transaction['phase'] == 'awaiting_path'
 
 
 def test_list_windows_deduplicates_and_keeps_old_on_failure(h):
