@@ -399,6 +399,10 @@ class TestService:
     def dialog_completed(self, event):
         """采用测试准备阶段的原生选择器结果。
 
+        挂起等待路径期间发生编辑或文档变化会令准备上下文失效，
+        过期回调必须释放准备名额并记录提示，避免测试服务停留在
+        awaiting_path 无法恢复。
+
         Args:
             event: 宿主投递的对话框完成事件。
 
@@ -415,7 +419,7 @@ class TestService:
         if event.transaction_id != prep.id:
             return self._error(request_id, 'stale_transaction')
         if event.revision != session.revision:
-            return self._error(request_id, 'stale_revision')
+            return self._abort(request_id, 'stale_revision', notice=True)
         if event.failed:
             session.notify('path_unavailable', '无法打开路径选择器')
             return self._abort(request_id, 'path_unavailable')

@@ -9,6 +9,7 @@ WindowDialogs 是生产 Session 注入的原生选择器：从会话状态读取
 
 import itertools
 import sys
+import threading
 import time
 import types
 from pathlib import Path
@@ -628,3 +629,66 @@ def test_test_prepare_save_dialog_cancel_aborts(tmp_path):
 
     assert h.state.test is None
     assert h.worker.spawned == []
+
+
+class GatedWindow(ProgrammableWindow):
+    """在对话框打开后阻塞，直到测试放行，用于制造挂起期间编辑。"""
+
+    def __init__(self, selection):
+        super().__init__()
+        self.selection = selection
+        self.opened = threading.Event()
+        self.gate = threading.Event()
+
+    def create_file_dialog(self, dialog_type, **kwargs):
+        """记录打开请求并阻塞到放行后返回预设选择。
+
+        Args:
+            dialog_type: pywebview 文件对话框类型。
+            **kwargs: 目录、过滤与默认文件名等参数。
+
+        Returns:
+            tuple | None: 单元素路径元组；放行时取消则为 None。
+        """
+        self.calls.append({'type': dialog_type, **kwargs})
+        self.opened.set()
+        if not self.gate.wait(5.0):
+            return None
+        if self.selection is None:
+            return None
+        return (self.selection,)
+
+
+def test_test_prepare_edit_while_awaiting_path_releases_quota(tmp_path):
+    """准备阶段 awaiting_path 挂起期间编辑后，过期回调释放准备名额。
+
+    保存对话框打开等待路径时发生编辑会推进修订号，对话框完成事件
+    携带打开时的固定身份到达后应判定为过期并中止准备，否则准备
+    名额一直不释放，测试服务停留在 awaiting_path 无法恢复。
+    """
+    window = GatedWindow(str(tmp_path / 'test-base.yaml'))
+    h = _make_no_path_harness(tmp_path, window)
+    h.action('set_preferences', auto_save=True)
+
+    reply = h.action('prepare_test', kind='capture')
+
+    assert reply.code == 'path_required'
+    assert window.opened.wait(5.0)
+    _wait_until(lambda: h.state.test is not None
+                and h.state.test.get('phase') == 'awaiting_path')
+
+    edit_reply = h.dispatcher.submit({
+        'type': 'edit',
+        'request_id': 'edit-1',
+        'document': document_key_to_dict(h.state.document),
+        'edit_seq': h.state.acknowledged_seq + 1,
+        'field': {'path': ['log', 'max_log_files'], 'item_id': None},
+        'raw': '16',
+    })
+    assert edit_reply.status == 'ok', edit_reply.code
+
+    window.gate.set()
+
+    _wait_until(lambda: h.state.test is None)
+
+    assert h.state.test is None
