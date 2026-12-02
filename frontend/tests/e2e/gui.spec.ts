@@ -21,7 +21,10 @@ function isAllowedRequest(url: string): boolean {
     return true
   }
   try {
-    return new URL(url).origin === ALLOWED_ORIGIN
+    const parsed = new URL(url)
+    // 带 userinfo 的来源伪装即使 origin 解析后与允许来源相同，
+    // 也一律按外部请求拒绝，避免 http://127.0.0.1:4173@... 被放行。
+    return parsed.username === '' && parsed.origin === ALLOWED_ORIGIN
   } catch {
     return false
   }
@@ -125,6 +128,35 @@ test('端口前缀伪装请求被判定为外部请求', async ({ page }) => {
   await expect(page.locator('button[data-page]')).toHaveCount(7)
 
   expect(external).toContain('http://127.0.0.1:41730/probe')
+})
+
+test('userinfo 伪装请求被判定为外部请求', async ({ page }) => {
+  const external: string[] = []
+  page.on('request', (request) => {
+    if (!isAllowedRequest(request.url())) {
+      external.push(request.url())
+    }
+  })
+  // 带 userinfo 的来源伪装：http://127.0.0.1:4173@127.0.0.1:4173
+  // 解析后的 origin 与允许来源相同，但 userinfo 使地址可被伪造，
+  // 防护判定必须保守拒绝，不得因 origin 相同而放行。
+  const masked = 'http://127.0.0.1:4173@127.0.0.1:4173/probe'
+  await page.route('**/probe', (route) => {
+    route.fulfill({ status: 200, contentType: 'text/plain', body: 'ok' })
+  })
+  await installFakeBridge(page)
+  await page.goto('/')
+  const requested = page.waitForRequest('**/probe')
+  await page.evaluate((href) => {
+    const link = document.createElement('a')
+    link.href = href
+    document.body.appendChild(link)
+    link.click()
+  }, masked)
+  const req = await requested
+
+  expect(external).toContain(req.url())
+  expect(isAllowedRequest(masked)).toBe(false)
 })
 
 test('超长文件路径不撑破固定状态栏', async ({ page }) => {
