@@ -866,3 +866,22 @@ def test_entry_open_log_dir_missing_does_not_create(tmp_path, monkeypatch):
     assert not logs.exists()
     assert any(item['code'] == 'log_dir_missing'
                for item in reply.state.diagnostics)
+
+
+def test_entry_open_log_dir_failure_maps_to_open_failed(tmp_path, monkeypatch):
+    """生产会话把目录打开异常映射为 open_failed。"""
+    logs = tmp_path / 'logs'
+    logs.mkdir()
+
+    def failing_startfile(_value):
+        raise OSError('startfile denied')
+
+    monkeypatch.setattr(entry.os, 'startfile', failing_startfile)
+    session = _production_session(tmp_path, monkeypatch)
+
+    reply = _drive_action(session, 'open_log_dir')
+
+    assert reply.status == 'error'
+    assert reply.code == 'open_failed'
+    assert any(item['code'] == 'open_failed'
+               for item in reply.state.diagnostics)
