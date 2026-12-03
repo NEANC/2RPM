@@ -2,6 +2,7 @@
 # -_- coding: utf-8 -_-
 """pywebview 桥接层的数据契约、命令解析与 JSON 转换。"""
 
+import copy
 from dataclasses import dataclass
 from typing import Literal
 from typing import get_args
@@ -168,13 +169,13 @@ def state_to_dict(state):
         'sensitive': list(state.sensitive),
         'dirty': state.dirty,
         'save_status': state.save_status,
-        'conflict': state.conflict,
-        'diagnostics': [dict(item) for item in state.diagnostics],
-        'transaction': state.transaction,
-        'test': state.test,
+        'conflict': copy.deepcopy(state.conflict),
+        'diagnostics': copy.deepcopy(list(state.diagnostics)),
+        'transaction': copy.deepcopy(state.transaction),
+        'test': copy.deepcopy(state.test),
         'path': state.path,
-        'page_data': state.page_data,
-        'launch': state.launch,
+        'page_data': copy.deepcopy(state.page_data),
+        'launch': copy.deepcopy(state.launch),
     }
 
 

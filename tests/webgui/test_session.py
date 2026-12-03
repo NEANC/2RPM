@@ -107,6 +107,17 @@ def test_snapshot_is_isolated(h):
     assert h.dispatcher.poll(polled['state_version'])['state'] is None
 
 
+def test_bridge_nested_state_is_isolated_between_polls(h):
+    """调用方修改桥接返回的嵌套状态不应污染下一次轮询。"""
+    original = h.dispatcher.poll(0)['state']
+    assert isinstance(original['page_data']['summary'], dict)
+    original['page_data']['summary']['tampered'] = 'injected'
+
+    repeated = h.dispatcher.poll(0)['state']
+    assert 'tampered' not in repeated['page_data']['summary']
+    assert 'tampered' not in h.dispatcher.snapshot().page_data['summary']
+
+
 def test_list_item_edit_keeps_raw_and_items_consistent(h):
     list_path = ('push', 'screenshot', 'image_host')
     key = list_key(list_path)
