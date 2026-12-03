@@ -344,7 +344,8 @@ class WorkerTransport:
             self._abort_start(process, request_fd, result_fd, started)
             raise
         with self._lock:
-            self._process = process
+            if self._request is request and self._generation == generation:
+                self._process = process
             self._threads.extend([io_thread, supervisor])
 
     def _abort_start(self, process, request_fd, result_fd, started):

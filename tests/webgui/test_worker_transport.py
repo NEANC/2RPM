@@ -611,6 +611,34 @@ def test_io_join_timeout_commits_failure(make_transport, monkeypatch):
     assert _wait_until(lambda: not _worker_threads(), timeout=5.0)
 
 
+def test_fast_reap_does_not_restore_stale_process(make_transport, monkeypatch):
+    """监督线程先完成时启动函数不得重新登记已退出进程。"""
+    real_start = threading.Thread.start
+    completed = threading.Event()
+
+    def supervised_start(thread):
+        result = real_start(thread)
+        if thread.name == 'webgui-worker-supervisor':
+            assert completed.wait(5)
+        return result
+
+    monkeypatch.setattr(threading.Thread, 'start', supervised_start)
+    transport, results, done = make_transport('echo')
+    original = transport.on_reaped
+
+    def record(result):
+        try:
+            original(result)
+        finally:
+            completed.set()
+
+    transport.on_reaped = record
+    transport.start(_request())
+    assert done.is_set()
+    assert transport.active is False
+    assert transport.pid is None
+
+
 def _install_stalling_io(monkeypatch, release, stall_generation=1):
     """让指定代际的 I/O 所有者卡住，其余代际走真实实现。
 
