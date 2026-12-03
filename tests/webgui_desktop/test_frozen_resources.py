@@ -152,6 +152,19 @@ def test_frozen_gui_serves_bundled_entry_and_assets(paired_package):
             if not ports:
                 time.sleep(0.05)
         assert len(ports) == 1, f'冻结 GUI loopback 端口异常：{ports}'
+        renderer_connected = False
+        while time.monotonic() < deadline and not renderer_connected:
+            for child in psutil.Process(process.pid).children(recursive=True):
+                if 'msedgewebview2' not in child.name().lower():
+                    continue
+                renderer_connected = any(
+                    connection.raddr and connection.raddr.port == ports[0]
+                    for connection in child.net_connections(kind='tcp'))
+                if renderer_connected:
+                    break
+            if not renderer_connected:
+                time.sleep(0.05)
+        assert renderer_connected, 'WebView2 未连接冻结 GUI 的资源服务'
         base = f'http://127.0.0.1:{ports[0]}'
         with urlopen(base + '/', timeout=5) as response:
             html = response.read().decode('utf-8')
