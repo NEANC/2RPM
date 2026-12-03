@@ -325,6 +325,7 @@ class Persistence:
             return
         if document.fingerprint == session.baseline_fingerprint:
             session.clear_disk_issues()
+            self.reschedule()
             return
         if (session.dirty
                 or is_incomplete(session.draft_document.tree)):
@@ -353,6 +354,7 @@ class Persistence:
         if document.fingerprint == session.baseline_fingerprint:
             session.clear_disk_issues()
             self._observed_fingerprint = current
+            self.reschedule()
             return
         if session.dirty or is_incomplete(session.draft_document.tree):
             session.clear_disk_issues()

@@ -115,6 +115,24 @@ def test_auto_save_skips_incomplete_and_resumes_on_complete(h):
     assert h.writes == 1
 
 
+def test_auto_save_resumes_when_external_conflict_disappears(h):
+    """外部文件恢复基线后应自动保存仍有效的脏草稿。"""
+    original = h.path.read_text(encoding='utf-8')
+    h.edit('log.max_log_files', '-')
+    h.external_write(_changed_text(h))
+    h.advance(1000)
+    assert h.state.save_status == 'conflict'
+    h.edit('log.max_log_files', '17')
+
+    h.external_write(original)
+    h.advance(1000)
+    assert h.state.save_status == 'dirty'
+    h.advance(500)
+    h.wait_save()
+    assert read_document(h.path).tree['log']['max_log_files'] == '17'
+    assert h.state.dirty is False
+
+
 def test_pending_cancel_without_write_in_flight(h):
     before = h.path.read_bytes()
     h.edit('log.max_log_files', '16')
