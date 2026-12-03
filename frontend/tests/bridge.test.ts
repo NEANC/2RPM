@@ -81,6 +81,29 @@ describe('桥接客户端', () => {
     expect(calls.map((command) => command.type)).toEqual(['edit', 'action', 'action'])
   })
 
+  it('拒绝编辑后另存为与保存确认均不得写入旧草稿', async () => {
+    const calls: BridgeCommand[] = []
+    const api = {
+      dispatch: async (command: BridgeCommand) => {
+        calls.push(command)
+        return command.type === 'edit'
+          ? { ...replyFor(command, state()), status: 'error', code: 'locked' }
+          : replyFor(command, state())
+      },
+      poll: async () => ({ state_version: 1, state: state() }),
+    }
+    const client = createClient(api)
+    await client.pollOnce()
+    await client.sendEdit(FIELD, '99')
+    await expect(client.runAction('save_as')).rejects.toBeInstanceOf(BridgeError)
+    await expect(client.confirm({
+      id: 'confirm-1', kind: 'close', document: state().document,
+      revision: 0, phase: 'awaiting_choice', choice: null,
+      expected_fingerprint: null, options: ['save', 'cancel'], path: null,
+    }, 'save')).rejects.toBeInstanceOf(BridgeError)
+    expect(calls.map((command) => command.type)).toEqual(['edit'])
+  })
+
   it('两次编辑按序发送且 edit_seq 连续', async () => {
     const calls: BridgeCommand[] = []
     const api = {

@@ -234,7 +234,7 @@ export function createClient(api: BridgeApi): BridgeClient {
       if (composing.value) {
         throw new BridgeError('composing', COMPOSING_MESSAGE)
       }
-      if (rejectedEdit !== null && !['cancel_transaction', 'open', 'new', 'close', 'save_as'].includes(name)) {
+      if (rejectedEdit !== null && !['cancel_transaction', 'open', 'new', 'close'].includes(name)) {
         throw rejectedEdit
       }
       const current = state.value
@@ -277,6 +277,9 @@ export function createClient(api: BridgeApi): BridgeClient {
     choice: string,
   ): Promise<Reply> {
     return enqueue(async () => {
+      if (rejectedEdit !== null && choice === 'save') {
+        throw rejectedEdit
+      }
       const command: ConfirmPayload = {
         type: 'confirm',
         request_id: newRequestId('confirm'),
