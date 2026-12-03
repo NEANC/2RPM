@@ -24,6 +24,9 @@ from modules.webgui.build_identity import release_names
 from tools.build_webgui import BuildError
 from tools.build_webgui import load_record
 from tools.build_webgui import parse_version
+from tools.build_webgui import resolve_head
+from tools.build_webgui import is_working_tree_dirty
+from tools.build_webgui import source_tree_digest
 
 TOOL = 'PyInstaller'
 GUI_NAME = '2RPM-GUI.exe'
@@ -249,6 +252,16 @@ def stage(root, version, *, resource_reader=None):
         raise StageError('版本参数不合法') from None
     if requested != record['version']:
         raise StageError('版本参数与构建记录不一致')
+    if not record['dirty']:
+        try:
+            unchanged = (
+                resolve_head(root) == record['commit']
+                and not is_working_tree_dirty(root)
+                and source_tree_digest(root) == record['source_digest'])
+        except (BuildError, OSError):
+            unchanged = False
+        if not unchanged:
+            raise StageError('构建身份生成后源码已变化')
 
     sources = (root / 'dist' / GUI_NAME, root / 'dist' / CLI_NAME)
     verify_pair(sources, identity, resource_reader=resource_reader)

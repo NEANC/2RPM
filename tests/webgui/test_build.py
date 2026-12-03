@@ -32,6 +32,16 @@ _COMMIT = 'a' * 40
 _VERSION = 'v4.0.0-build.abc'
 
 
+@pytest.fixture(autouse=True)
+def stage_git_snapshot(monkeypatch):
+    """隔离临时目录的 Git 状态与源码摘要。"""
+    monkeypatch.setattr(stage_webgui, 'resolve_head', lambda _root: _COMMIT)
+    monkeypatch.setattr(stage_webgui, 'is_working_tree_dirty',
+                        lambda _root: False)
+    monkeypatch.setattr(stage_webgui, 'source_tree_digest',
+                        lambda _root: 'sha256:' + '0' * 64)
+
+
 def _identity(version, commit=_COMMIT):
     """构造测试用的 PyInstaller 构建身份。
 
@@ -319,6 +329,25 @@ def test_clean_stage_replaces_previous_release(tmp_path):
     ]
 
 
+def test_clean_stage_rejects_source_changed_after_identity(tmp_path, monkeypatch):
+    """身份生成后源码变化不能进入正式 release。"""
+    identity = _prepare_root(tmp_path, _VERSION)
+    monkeypatch.setattr(
+        stage_webgui, 'resolve_head', lambda _root: _COMMIT, raising=False)
+    monkeypatch.setattr(
+        stage_webgui, 'is_working_tree_dirty', lambda _root: False,
+        raising=False)
+    monkeypatch.setattr(
+        stage_webgui, 'source_tree_digest',
+        lambda _root: 'sha256:' + 'f' * 64, raising=False)
+
+    with pytest.raises(stage_webgui.StageError):
+        stage_webgui.stage(
+            tmp_path, _VERSION, resource_reader=lambda _path: identity)
+
+    assert not (tmp_path / 'staging' / 'PyInstaller' / 'release').exists()
+
+
 def test_stage_rejects_damaged_identity_file(tmp_path):
     _prepare_root(tmp_path, _VERSION)
     (tmp_path / 'build' / 'webgui' / 'identity.json').write_bytes(b'\xff')
@@ -581,5 +610,3 @@ def test_cli_console_and_no_gui_dependency():
     for text in _strings(tree):
         for token in ('webview', '2rpm_gui', 'frontend'):
             assert token not in text, (token, text)
-
-
