@@ -101,6 +101,11 @@ describe('桥接客户端', () => {
       revision: 0, phase: 'awaiting_choice', choice: null,
       expected_fingerprint: null, options: ['save', 'cancel'], path: null,
     }, 'save')).rejects.toBeInstanceOf(BridgeError)
+    await expect(client.confirm({
+      id: 'confirm-2', kind: 'save_as', document: state().document,
+      revision: 0, phase: 'awaiting_overwrite', choice: null,
+      expected_fingerprint: null, options: ['overwrite', 'cancel'], path: null,
+    }, 'overwrite')).rejects.toBeInstanceOf(BridgeError)
     expect(calls.map((command) => command.type)).toEqual(['edit'])
   })
 

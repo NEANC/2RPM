@@ -277,7 +277,7 @@ export function createClient(api: BridgeApi): BridgeClient {
     choice: string,
   ): Promise<Reply> {
     return enqueue(async () => {
-      if (rejectedEdit !== null && choice === 'save') {
+      if (rejectedEdit !== null && ['save', 'save_as', 'overwrite', 'confirm'].includes(choice)) {
         throw rejectedEdit
       }
       const command: ConfirmPayload = {
