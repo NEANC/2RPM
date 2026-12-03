@@ -247,6 +247,18 @@ def test_external_check_two_consecutive_periods(h):
     assert h.writes == 0
 
 
+def test_external_reload_does_not_repeat_without_new_change(h):
+    """外部文件未再次变化时文档代次保持稳定。"""
+    h.external_write(_changed_text(h))
+    h.advance(1000)
+    adopted = h.state.document
+    assert adopted.generation == 2
+    assert h.session.persistence._observed_fingerprint == (
+        h.session.baseline_fingerprint)
+    h.advance(1000)
+    assert h.state.document == adopted
+
+
 def test_dirty_external_change_keeps_raw(h):
     h.action('set_preferences', auto_save=False)
     h.edit('log.max_log_files', '16')

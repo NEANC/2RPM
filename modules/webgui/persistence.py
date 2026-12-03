@@ -339,6 +339,7 @@ class Persistence:
             return
         else:
             session.adopt_external(document)
+            self._observed_fingerprint = document.fingerprint
 
     def _record_external(self, current):
         """事务进行中只记录外部变更，不重载也不更换文档身份。

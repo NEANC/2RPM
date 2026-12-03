@@ -827,7 +827,10 @@ def test_reaped_after_external_reload_does_not_commit(h):
 
     assert h.state.test['result']['status'] == 'success'
     h.advance(1000)
-    assert h.session.document_key != request.document
+    adopted = h.session.document_key
+    assert adopted != request.document
+    h.advance(1000)
+    assert h.session.document_key == adopted
 
 
 def test_first_save_aborts_while_saving(h_new, monkeypatch):
