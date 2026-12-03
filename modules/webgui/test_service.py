@@ -337,6 +337,8 @@ class TestService:
         session = self._session
         if session.has_disk_block():
             return self._abort(request_id, 'conflict')
+        if is_incomplete(session.draft_document.tree):
+            return self._abort(request_id, 'incomplete')
         outcome = session.persistence.save_current()
         if outcome == SAVED:
             return self._after_save(request_id)
@@ -473,6 +475,8 @@ class TestService:
         prep = self._preparing
         if session.persistence.is_saving():
             return self._abort(request_id, 'busy')
+        if is_incomplete(session.draft_document.tree):
+            return self._abort(request_id, 'incomplete')
         try:
             saved = session.persistence.saver(
                 session.draft_document, target,

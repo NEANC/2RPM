@@ -205,6 +205,20 @@ def test_prepare_allows_own_first_save_only(h_new):
     assert len(h_new.worker.spawned) == 1
 
 
+def test_first_save_rejects_incomplete_input_before_picker(h_new):
+    """无路径草稿包含未完成数字时测试准备不得创建文件。"""
+    assert h_new.edit('log.max_log_files', '-').code == 'applied'
+    target = h_new.path.with_name('incomplete.yaml')
+
+    reply = h_new.action('prepare_test', kind='capture')
+
+    assert reply.code == 'incomplete'
+    assert h_new.dialogs.requests == []
+    assert not target.exists()
+    assert h_new.total_writes == 0
+    assert h_new.spawned == []
+
+
 def test_saved_clean_does_not_require_save_confirmation(h):
     prepared = h.action('prepare_test', kind='capture')
 
