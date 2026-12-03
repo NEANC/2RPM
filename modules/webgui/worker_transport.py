@@ -350,7 +350,7 @@ class WorkerTransport:
             closed = self._closed
         if closed:
             self.cancel(request.request_id)
-            supervisor.join()
+            supervisor.join(timeout=CLOSE_TIMEOUT)
             raise RuntimeError('worker 已关闭')
 
     def _abort_start(self, process, request_fd, result_fd, started):
