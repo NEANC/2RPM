@@ -89,6 +89,9 @@ class FakeWindow:
     def destroy(self):
         self.destroyed += 1
 
+    def evaluate_js(self, script):
+        self.scripts.append(script)
+
 
 class FakeWebview:
     """记录建窗与启动参数、可注入启动失败的 pywebview 替身。"""
@@ -605,6 +608,8 @@ def test_all_close_paths_share_transaction():
         session, FakeResources(), webview_module=fake,
         webview2_probe=lambda: True)
     host.run(bridge)
+    host._window = fake.window
+    fake.window.scripts = []
 
     handler = fake.window.events.closing.handlers[0]
     assert len(fake.window.events.closing.handlers) == 1
@@ -612,12 +617,13 @@ def test_all_close_paths_share_transaction():
     assert handler() is False
     assert handler() is False
 
-    assert len(bridge.commands) == 1
-    command = bridge.commands[0]
-    assert command['type'] == 'action'
-    assert command['name'] == 'close'
-    assert command['document'] == DOCUMENT
-    assert command['acknowledged_seq'] == 0
+    assert bridge.commands == []
+    assert fake.window.scripts == []
+    assert host._check_exit(fake.window) is False
+    assert len(fake.window.scripts) == 1
+    assert '2rpm-close-requested' in fake.window.scripts[0]
+    assert host._check_exit(fake.window) is False
+    assert len(fake.window.scripts) == 1
     assert fake.window.destroyed == 0
 
     session.exit_requested = True
@@ -636,9 +642,31 @@ def test_completed_close_allows_window_close():
 
     handler = fake.window.events.closing.handlers[0]
 
-    assert handler() is True
-    assert len(bridge.commands) == 1
+    assert handler() is False
+    assert bridge.commands == []
     assert fake.window.destroyed == 0
+    session.exit_requested = True
+    assert handler() is True
+
+
+def test_close_notification_failure_keeps_window_and_can_retry():
+    fake = FakeWebview()
+    host = _host(fake)
+    host._window = fake.window
+    host._bridge = FakeBridge('completed')
+    attempts = []
+
+    def unavailable(script):
+        attempts.append(script)
+        raise RuntimeError('frontend not ready')
+
+    fake.window.evaluate_js = unavailable
+    for _ in range(2):
+        assert host._on_closing() is False
+        assert host._check_exit(fake.window) is False
+    assert len(attempts) == 2
+    assert fake.window.destroyed == 0
+    assert host._bridge.commands == []
 
 
 def test_top_level_navigation_stays_local():

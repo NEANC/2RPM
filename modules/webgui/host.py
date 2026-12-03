@@ -5,7 +5,6 @@
 import ctypes
 import importlib
 import importlib.metadata
-import secrets
 import threading
 import webbrowser
 from ctypes import wintypes
@@ -521,6 +520,7 @@ class Host:
         self._watcher_stop = None
         self._navigation_guarded = False
         self._force_closing = False
+        self._close_requested = threading.Event()
 
     def run(self, bridge):
         """启动原生窗口并运行 GUI 事件循环。
@@ -531,6 +531,7 @@ class Host:
         self._bridge = bridge
         self._navigation_guarded = False
         self._force_closing = False
+        self._close_requested.clear()
         try:
             webview = (
                 self._webview_module
@@ -591,22 +592,10 @@ class Host:
         Returns:
             bool: 允许关闭窗口时为 True；需保留窗口时为 False。
         """
-        bridge = self._bridge
-        if bridge is None:
-            return False
         if self._is_exiting():
             return True
-        state = self._latest_state(bridge)
-        if state.get('transaction') is not None:
-            return False
-        command = self._close_command(state)
-        if command is None:
-            return False
-        try:
-            reply = bridge.dispatch(command)
-        except Exception:
-            return False
-        return isinstance(reply, dict) and reply.get('code') == 'completed'
+        self._close_requested.set()
+        return False
 
     def _on_closing(self):
         """系统关闭按钮、WM_CLOSE 与 Alt+F4 共用的取消判定。
@@ -795,6 +784,13 @@ class Host:
             bool: 已请求退出时为 True。
         """
         if not self._is_exiting():
+            if self._close_requested.is_set():
+                self._close_requested.clear()
+                try:
+                    window.evaluate_js(
+                        "window.dispatchEvent(new Event('2rpm-close-requested'))")
+                except Exception:
+                    pass
             return False
         try:
             window.destroy()
@@ -809,53 +805,6 @@ class Host:
             bool: 已请求宿主退出时为 True。
         """
         return bool(getattr(self._session, 'exit_requested', False))
-
-    def _latest_state(self, bridge):
-        """读取桥接最近快照，不触发命令队列。
-
-        Args:
-            bridge: 受限桥接。
-
-        Returns:
-            dict: 最近状态；不可用时为空字典。
-        """
-        try:
-            snapshot = bridge.poll(-1)
-        except Exception:
-            return {}
-        if not isinstance(snapshot, dict):
-            return {}
-        state = snapshot.get('state')
-        return state if isinstance(state, dict) else {}
-
-    def _close_command(self, state):
-        """按当前文档与已确认序号构造 close 动作命令。
-
-        Args:
-            state: 最近状态快照。
-
-        Returns:
-            dict | None: 合法命令；状态缺少身份时为 None。
-        """
-        document = state.get('document')
-        acknowledged = state.get('acknowledged_seq')
-        if not isinstance(document, dict) or type(acknowledged) is not int:
-            return None
-        document_id = document.get('document_id')
-        generation = document.get('generation')
-        if type(document_id) is not str or type(generation) is not int:
-            return None
-        return {
-            'type': 'action',
-            'request_id': f'host-close-{secrets.token_hex(8)}',
-            'document': {
-                'document_id': document_id,
-                'generation': generation,
-            },
-            'acknowledged_seq': acknowledged,
-            'name': 'close',
-            'payload': {},
-        }
 
     def _webview2_available(self):
         """执行可注入的 WebView2 探测。

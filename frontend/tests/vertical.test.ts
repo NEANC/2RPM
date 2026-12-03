@@ -112,6 +112,70 @@ afterEach(() => {
 })
 
 describe('最小纵向链路', () => {
+  it.each([false, true])('原生关闭等待编辑确认并检查新输入：%s', async (changed) => {
+    let current = state()
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const commands: BridgeCommand[] = []
+    const wrapper = await mountApp({
+      dispatch: async (command) => {
+        commands.push(command)
+        if (command.type === 'edit') {
+          await gate
+          current = state({
+            state_version: current.state_version + 1,
+            acknowledged_seq: command.edit_seq,
+            raw: { 'log.max_log_files': String(command.raw) },
+            dirty: true,
+          })
+        } else {
+          current = state({ ...current, state_version: 10, transaction: transaction() })
+        }
+        return replyFor(command, current)
+      },
+      poll: async () => ({ state_version: current.state_version, state: current }),
+    })
+    await numberInput(wrapper).setValue('30')
+    await flushPromises()
+    window.dispatchEvent(new Event('2rpm-close-requested'))
+    window.dispatchEvent(new Event('2rpm-close-requested'))
+    await flushPromises()
+    expect(commands.map((command) => command.type)).toEqual(['edit'])
+    if (changed) await numberInput(wrapper).setValue('31')
+    release()
+    await flushPromises()
+    const actions = commands.filter((command) => command.type === 'action')
+    if (changed) {
+      expect(actions).toEqual([])
+      expect(wrapper.text()).toContain('输入已变化')
+    } else {
+      expect(actions).toMatchObject([{ name: 'close', acknowledged_seq: 1 }])
+      expect(wrapper.find('.modal').text()).toContain('退出确认')
+      window.dispatchEvent(new Event('2rpm-close-requested'))
+      await flushPromises()
+      expect(commands.filter((command) => command.type === 'action')).toHaveLength(1)
+    }
+  })
+
+  it('原生关闭在输入法组合期间拒绝，完成后可重试', async () => {
+    const current = state()
+    const dispatch = vi.fn(async (command: BridgeCommand) => replyFor(command, current))
+    const wrapper = await mountApp({
+      dispatch,
+      poll: async () => ({ state_version: 1, state: current }),
+    })
+    await numberInput(wrapper).trigger('compositionstart')
+    window.dispatchEvent(new Event('2rpm-close-requested'))
+    await flushPromises()
+    expect(dispatch).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('请先完成输入')
+    await numberInput(wrapper).trigger('compositionend')
+    await flushPromises()
+    window.dispatchEvent(new Event('2rpm-close-requested'))
+    await flushPromises()
+    expect(dispatch.mock.calls.some(([command]) => command.type === 'action' && command.name === 'close')).toBe(true)
+  })
+
   it('编辑真实字段后显示未保存，保存失败后显示保存失败', async () => {
     let current = state()
     const dispatch = vi.fn(async (command: BridgeCommand) => {

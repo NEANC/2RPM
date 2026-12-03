@@ -348,6 +348,7 @@ watch(
 
 onMounted(async () => {
   window.addEventListener('keydown', onKeydown)
+  window.addEventListener('2rpm-close-requested', onHostClose)
   const api = await waitForBridge()
   if (api === null) {
     bridgeMissing.value = true
@@ -361,8 +362,35 @@ onMounted(async () => {
 
 onUnmounted(() => {
   window.removeEventListener('keydown', onKeydown)
+  window.removeEventListener('2rpm-close-requested', onHostClose)
   client.value?.stopPolling()
 })
+
+let closePending = false
+
+async function onHostClose(): Promise<void> {
+  const active = client.value
+  if (active === null || active.state.value === null || closePending) {
+    return
+  }
+  if (transaction.value !== null) {
+    shellNotice.value = '请先处理当前对话框'
+    return
+  }
+  closePending = true
+  shellNotice.value = ''
+  try {
+    const reply = await active.runAction('close')
+    if (reply.status !== 'ok') {
+      shellNotice.value = '退出未完成，请按状态栏提示处理。'
+    }
+  } catch (cause) {
+    shellNotice.value = cause instanceof BridgeError
+      ? cause.message : '操作未完成，请稍后重试。'
+  } finally {
+    closePending = false
+  }
+}
 
 async function onConfirm(choice: string): Promise<void> {
   const active = transaction.value
