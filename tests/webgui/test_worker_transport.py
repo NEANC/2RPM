@@ -427,6 +427,42 @@ def test_close_during_spawn_aborts_start(make_transport, monkeypatch):
     assert _wait_no_worker_threads(timeout=1.0)
 
 
+def test_close_before_supervisor_start_aborts_pending_start(make_transport, monkeypatch):
+    """监督线程尚未启动时关闭也须使启动回退且清除活动请求。"""
+    real_start = threading.Thread.start
+    reached = threading.Event()
+    proceed = threading.Event()
+
+    def paused_start(thread):
+        if thread.name == 'webgui-worker-supervisor':
+            reached.set()
+            assert proceed.wait(5)
+        return real_start(thread)
+
+    monkeypatch.setattr(threading.Thread, 'start', paused_start)
+    transport, results, done = make_transport('echo')
+    errors = []
+
+    def start_worker():
+        try:
+            transport.start(_request())
+        except RuntimeError as error:
+            errors.append(error)
+
+    starter = threading.Thread(target=start_worker, name='starter')
+    starter.start()
+    assert reached.wait(5)
+    try:
+        transport.close()
+    finally:
+        proceed.set()
+    starter.join(5)
+    assert not starter.is_alive()
+    assert errors
+    assert transport.active is False
+    assert transport.pid is None
+
+
 def test_start_encodes_off_caller_thread(make_transport, monkeypatch):
     calls = []
     real_encode = transport_module.worker_protocol.encode_message

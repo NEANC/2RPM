@@ -347,6 +347,13 @@ class WorkerTransport:
             if self._request is request and self._generation == generation:
                 self._process = process
             self._threads.extend([io_thread, supervisor])
+            closed = self._closed
+        if closed:
+            self.cancel(request.request_id)
+            self._terminate(process)
+            io_thread.join(timeout=IO_JOIN_TIMEOUT)
+            supervisor.join(timeout=CLOSE_TIMEOUT)
+            raise RuntimeError('worker 已关闭')
 
     def _abort_start(self, process, request_fd, result_fd, started):
         """启动后段失败时杀死进程、收尾 I/O 并复位为可再次启动。
