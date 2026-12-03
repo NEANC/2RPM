@@ -34,6 +34,9 @@ def pytest_addoption(parser):
         '--worker-smoke-exe', default=None, metavar='PATH',
         help='worker 通信验证包 2RPM-GUI.exe 的绝对路径')
     parser.addoption(
+        '--nonreading-probe-exe', default=None, metavar='PATH',
+        help='独立冻结非读取管道探针的绝对路径')
+    parser.addoption(
         '--gui-exe', default=None, metavar='PATH',
         help='完整配对包中的 GUI 可执行文件路径')
     parser.addoption(
@@ -200,6 +203,19 @@ def worker_smoke_exe(request):
         return path
     pytest.fail(
         '缺少 --worker-smoke-exe 或 --gui-exe：冻结 worker 通信未验收')
+
+
+@pytest.fixture(scope='session')
+def nonreading_probe_exe(request):
+    """返回独立冻结探针；缺失或与正式 GUI 相同时拒绝验收。"""
+    path = _provided_path(request, '--nonreading-probe-exe')
+    if path is None:
+        pytest.fail('缺少 --nonreading-probe-exe：非读取管道未验收')
+    _require_mz(path, '--nonreading-probe-exe')
+    gui = _provided_path(request, '--gui-exe')
+    if gui is not None and path.resolve() == gui.resolve():
+        pytest.fail('非读取探针不能使用正式 GUI 可执行文件')
+    return path
 
 
 @pytest.fixture(scope='session')

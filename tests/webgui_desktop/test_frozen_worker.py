@@ -329,3 +329,62 @@ def test_large_request_cancel_keeps_parent_responsive(worker_smoke_exe):
     assert not [
         thread for thread in threading.enumerate()
         if thread.name.startswith('webgui-worker')]
+
+
+def test_frozen_nonreading_large_request_cancel(
+        nonreading_probe_exe, tmp_path, monkeypatch):
+    """独立冻结探针不读取 8 MiB 请求时，取消后才回收通信线程。"""
+    heartbeat = tmp_path / 'heartbeat'
+    results = []
+    done = threading.Event()
+    write_started = threading.Event()
+    write_finished = threading.Event()
+    from modules.webgui import worker_transport
+    original_write = worker_transport._write_all
+
+    def record_write(*args):
+        write_started.set()
+        try:
+            return original_write(*args)
+        finally:
+            write_finished.set()
+
+    monkeypatch.setattr(worker_transport, '_write_all', record_write)
+    transport = WorkerTransport(
+        on_reaped=lambda result: (results.append(result), done.set()),
+        command=[str(nonreading_probe_exe), '--probe-mode', 'nonreading',
+                 '--probe-heartbeat', str(heartbeat)])
+    try:
+        transport.start(_request(config={'blob': 'x' * LARGE_BYTES}))
+        deadline = time.monotonic() + 20
+        count = 0
+        while time.monotonic() < deadline:
+            try:
+                count = int(heartbeat.read_text(encoding='utf-8'))
+            except (FileNotFoundError, ValueError, PermissionError):
+                pass
+            if count >= 2:
+                break
+            time.sleep(0.02)
+        assert count >= 2, '冻结子进程未持有请求管道'
+        assert write_started.wait(5), '写请求线程尚未进入管道写入'
+        deadline = time.monotonic() + 2
+        next_count = count
+        while time.monotonic() < deadline and next_count <= count:
+            try:
+                next_count = int(heartbeat.read_text(encoding='utf-8'))
+            except (FileNotFoundError, ValueError, PermissionError):
+                pass
+            time.sleep(0.02)
+        assert next_count > count, '写请求阻塞期间子进程心跳未递增'
+        assert transport.active is True
+        assert not done.is_set()
+        assert not write_finished.is_set(), '请求写入尚未证实被管道阻塞'
+        transport.cancel(REQUEST_ID)
+        assert _wait_reaped(done, results, timeout=5.0).status == 'cancelled'
+        assert transport.active is False
+    finally:
+        transport.close()
+    assert not [
+        thread for thread in threading.enumerate()
+        if thread.name.startswith('webgui-worker')]

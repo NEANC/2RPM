@@ -578,6 +578,8 @@ class WorkerTransport:
                 break
             except subprocess.TimeoutExpired:
                 continue
+        if cancelled:
+            self._cancel_io()
         io_thread.join(timeout=IO_JOIN_TIMEOUT)
         if io_thread.is_alive():
             self._cancel_io()
