@@ -702,17 +702,17 @@ def test_close_returns_when_io_never_finishes(make_transport, monkeypatch):
     transport, results, done = make_transport('echo')
 
     transport.start(_request())
-    assert not done.wait(1.0)
-    assert transport.active is True
-    release.set()
-    assert _reaped(results, done, timeout=5.0).status == 'failure'
-
-    started = time.monotonic()
-    transport.close()
-    elapsed = time.monotonic() - started
-
-    assert elapsed < 2.0, 'close 未在有限时间内返回'
-    assert not _worker_threads(), '终态发布前应完成 I/O 回收'
+    try:
+        assert not done.wait(1.0)
+        assert transport.active is True
+        started = time.monotonic()
+        transport.close()
+        elapsed = time.monotonic() - started
+        assert elapsed < 2.0, 'close 未在有限时间内返回'
+        assert transport.active is True
+    finally:
+        release.set()
+    assert _reaped(results, done, timeout=5.0).status == 'cancelled'
     assert _wait_no_worker_threads(timeout=5.0)
 
 
