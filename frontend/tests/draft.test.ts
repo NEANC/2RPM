@@ -149,6 +149,35 @@ describe('草稿与输入确认', () => {
     expect((input.element as HTMLInputElement).value).toBe('42')
   })
 
+  it('切换身份后旧排队输入被拒不污染新字段', async () => {
+    let release: ((reply: unknown) => void) | null = null
+    let current = state()
+    const dispatch = vi.fn((command: BridgeCommand) =>
+      new Promise((resolve) => { release = resolve }))
+    const wrapper = await mountApp({
+      dispatch,
+      poll: async () => ({ state_version: current.state_version, state: current }),
+    })
+    const input = numberInput(wrapper)
+    await input.setValue('1')
+    await input.setValue('12')
+    await flushPromises()
+    current = state({
+      document: { document_id: 'doc-2', generation: 1 },
+      state_version: 3,
+      raw: { 'log.max_log_files': '42' },
+    })
+    await new Promise((resolve) => setTimeout(resolve, 260))
+    await flushPromises()
+    release!(replyFor(dispatch.mock.calls[0][0] as BridgeCommand, state({
+      state_version: 2, acknowledged_seq: 1,
+    })))
+    await flushPromises()
+    expect((input.element as HTMLInputElement).value).toBe('42')
+    expect(wrapper.text()).not.toContain('输入所属配置已切换')
+    expect(dispatch).toHaveBeenCalledTimes(1)
+  })
+
   it('切换页面保留草稿与选区', async () => {
     const dispatch = vi.fn(async (command: BridgeCommand) =>
       replyFor(command, state({

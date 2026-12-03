@@ -68,6 +68,7 @@ export function useDraft(field: FieldRef, client: BridgeClient): Draft {
 
   function send(raw: InputValue): Promise<void> {
     const version = ++localVersion
+    const sentDocument = document
     lastSent = raw
     const job = client.sendEdit(field, raw).then(
       (reply) => {
@@ -94,6 +95,11 @@ export function useDraft(field: FieldRef, client: BridgeClient): Draft {
         throw new BridgeError(reply.code, error.value)
       },
       (cause) => {
+        if (sentDocument !== null && document !== null
+            && (sentDocument.document_id !== document.document_id
+              || sentDocument.generation !== document.generation)) {
+          return
+        }
         ackedVersion = Math.max(ackedVersion, version)
         error.value = messageOf(cause)
         throw cause
@@ -115,6 +121,9 @@ export function useDraft(field: FieldRef, client: BridgeClient): Draft {
       return
     }
     void send(raw).catch((cause) => {
+      if (cause instanceof BridgeError && cause.code === 'stale_document') {
+        return
+      }
       error.value = messageOf(cause)
     })
   }
