@@ -602,6 +602,7 @@ function onKeydown(event: KeyboardEvent): void {
       v-if="transaction !== null"
       :transaction="transaction"
       :message="dialogMessage"
+      :error="shellNotice"
       @confirm="onConfirm"
     />
     <TestDialog
@@ -619,6 +620,7 @@ function onKeydown(event: KeyboardEvent): void {
       v-if="testTransaction !== null"
       :transaction="testTransaction"
       :message="testDialogMessage"
+      :error="shellNotice"
       @confirm="onTestConfirm"
     />
     <LaunchDialog

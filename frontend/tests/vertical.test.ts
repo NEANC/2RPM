@@ -244,7 +244,8 @@ describe('最小纵向链路', () => {
     expect(save).toBeDefined()
     await save!.trigger('click')
     await flushPromises()
-    expect(wrapper.text()).toContain('输入未被后端接受，请重试。')
+    expect(wrapper.find('.modal [role="alert"]').text())
+      .toBe('输入未被后端接受，请重试。')
     expect(dispatch.mock.calls.map(([command]) => command.type)).toEqual(['edit'])
   })
 

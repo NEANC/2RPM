@@ -6,6 +6,7 @@ import type { TransactionView } from '../bridge/contracts'
 const props = defineProps<{
   transaction: TransactionView
   message: string
+  error?: string
 }>()
 
 const emit = defineEmits<{
@@ -59,6 +60,7 @@ function labelFor(choice: string): string {
     <div class="modal" role="dialog" aria-modal="true" :aria-label="title">
       <h2 class="modal-title">{{ title }}</h2>
       <p class="modal-message">{{ message }}</p>
+      <p v-if="error" class="modal-message" role="alert">{{ error }}</p>
       <div class="modal-actions">
         <button
           v-for="choice in transaction.options"
