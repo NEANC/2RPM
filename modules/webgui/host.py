@@ -6,6 +6,7 @@ import ctypes
 import importlib
 import importlib.metadata
 import threading
+import time
 import webbrowser
 from ctypes import wintypes
 
@@ -14,6 +15,7 @@ from modules.webgui.transactions import DialogCompleted
 
 TITLE = '2RPM 配置'
 GUI = 'edgechromium'
+STARTUP_TIMEOUT = 30.0
 
 CONTENT_WIDTH = 900
 CONTENT_HEIGHT = 680
@@ -521,6 +523,8 @@ class Host:
         self._navigation_guarded = False
         self._force_closing = False
         self._close_requested = threading.Event()
+        self._startup_ready = threading.Event()
+        self._startup_error = None
 
     def run(self, bridge):
         """启动原生窗口并运行 GUI 事件循环。
@@ -532,6 +536,8 @@ class Host:
         self._navigation_guarded = False
         self._force_closing = False
         self._close_requested.clear()
+        self._startup_ready.clear()
+        self._startup_error = None
         try:
             webview = (
                 self._webview_module
@@ -567,6 +573,7 @@ class Host:
             return False
         self._window = window
         window.events.closing += self._on_closing
+        window.events.before_show += self._on_before_show
         window.events.before_load += self._on_before_load
         window.events.loaded += self._on_loaded
         self._watcher_stop = threading.Event()
@@ -606,6 +613,21 @@ class Host:
         if self._force_closing:
             return True
         return self.request_close()
+
+    def _on_before_show(self):
+        """在原生 UI 线程订阅 WebView2 初始化结果。"""
+        try:
+            self._window.native.webview.CoreWebView2InitializationCompleted += (
+                self._on_webview_initialized)
+        except Exception as error:
+            self._startup_error = f'WebView2 初始化监控失败：{error}'
+
+    def _on_webview_initialized(self, sender, args):
+        """把异步失败交给后台监视线程，避免在原生回调中销毁控件。"""
+        if not args.IsSuccess:
+            self._startup_error = (
+                f'WebView2 初始化失败：{args.InitializationException}\n\n'
+                '请检查沙盒权限或修复 WebView2 运行时后重试。')
 
     def _on_before_load(self, window=None):
         """在 pywebview 注入桥接之前校验原生当前地址与导航守卫。"""
@@ -656,6 +678,8 @@ class Host:
         except Exception:
             outcome['reason'] = 'navigation'
         if outcome['ok']:
+            if target.events._pywebviewready.is_set():
+                self._startup_ready.set()
             return
         if outcome['reason'] == 'renderer':
             self._abort_startup(target, _RENDERER_TEXT)
@@ -698,6 +722,8 @@ class Host:
             window: 原生窗口对象。
             text: 原生提示正文。
         """
+        if self._force_closing:
+            return
         self._force_closing = True
         self._message_box(text, TITLE, MB_OK | MB_ICONERROR)
         try:
@@ -767,10 +793,18 @@ class Host:
 
     def _watch_exit(self):
         """在事务确认完成后销毁窗口，避免网页拥有窗口控制能力。"""
+        deadline = time.monotonic() + STARTUP_TIMEOUT
         while not self._watcher_stop.wait(self._watcher_interval):
             window = self._window
             if window is None:
                 return
+            if not self._startup_ready.is_set():
+                error = self._startup_error
+                if error is None and time.monotonic() >= deadline:
+                    error = 'WebView2 界面启动超时，请检查沙盒权限或系统环境后重试。'
+                if error is not None:
+                    self._abort_startup(window, error)
+                    return
             if self._check_exit(window):
                 return
 
@@ -784,7 +818,7 @@ class Host:
             bool: 已请求退出时为 True。
         """
         if not self._is_exiting():
-            if self._close_requested.is_set():
+            if self._startup_ready.is_set() and self._close_requested.is_set():
                 self._close_requested.clear()
                 try:
                     window.evaluate_js(

@@ -112,6 +112,38 @@ afterEach(() => {
 })
 
 describe('最小纵向链路', () => {
+  it.each([false, true])('缓存首次状态到达前的关闭并合并重复通知：%s', async (beforeBridge) => {
+    let release!: (value: unknown) => void
+    const firstPoll = new Promise<unknown>((resolve) => { release = resolve })
+    const commands: BridgeCommand[] = []
+    let current = state({ dirty: true, save_status: 'dirty' })
+    const api = {
+      dispatch: async (command: BridgeCommand) => {
+        commands.push(command)
+        current = state({ state_version: 2, transaction: transaction() })
+        return replyFor(command, current)
+      },
+      poll: async () => firstPoll,
+    }
+    if (!beforeBridge) window.pywebview = { api }
+    const wrapper = mount(App)
+    wrappers.push(wrapper)
+    await flushPromises()
+    window.dispatchEvent(new Event('2rpm-close-requested'))
+    window.dispatchEvent(new Event('2rpm-close-requested'))
+    if (beforeBridge) {
+      window.pywebview = { api }
+      window.dispatchEvent(new Event('pywebviewready'))
+    }
+    await flushPromises()
+    expect(commands).toEqual([])
+    release({ state_version: 1, state: current })
+    await flushPromises()
+    expect(commands).toMatchObject([{ type: 'action', name: 'close' }])
+    expect(commands).toHaveLength(1)
+    expect(wrapper.find('.modal').text()).toContain('退出确认')
+  })
+
   it.each([false, true])('原生关闭等待编辑确认并检查新输入：%s', async (changed) => {
     let current = state()
     let release!: () => void

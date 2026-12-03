@@ -367,10 +367,22 @@ onUnmounted(() => {
 })
 
 let closePending = false
+let earlyCloseRequested = false
+
+watch(state, (current) => {
+  if (current !== null && earlyCloseRequested) {
+    earlyCloseRequested = false
+    void onHostClose()
+  }
+})
 
 async function onHostClose(): Promise<void> {
   const active = client.value
-  if (active === null || active.state.value === null || closePending) {
+  if (active === null || active.state.value === null) {
+    earlyCloseRequested = true
+    return
+  }
+  if (closePending) {
     return
   }
   if (transaction.value !== null) {

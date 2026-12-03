@@ -4,6 +4,7 @@
 
 import json
 import sys
+import threading
 import types
 
 import pytest
@@ -61,7 +62,9 @@ class FakeNative:
         core = types.SimpleNamespace(
             NavigationStarting=FakeNavigationStarting(failure),
             Source='http://127.0.0.1:1234/')
-        self.webview = types.SimpleNamespace(CoreWebView2=core)
+        self.webview = types.SimpleNamespace(
+            CoreWebView2=core,
+            CoreWebView2InitializationCompleted=FakeEvent())
         self.Handle = types.SimpleNamespace(ToInt32=lambda: 0)
         self.invoked = 0
         self.invoke_failure = invoke_failure
@@ -81,7 +84,9 @@ class FakeWindow:
 
     def __init__(self, native=_DEFAULT_NATIVE):
         self.events = types.SimpleNamespace(
-            closing=FakeEvent(), loaded=FakeEvent(), before_load=FakeEvent())
+            closing=FakeEvent(), loaded=FakeEvent(), before_load=FakeEvent(),
+            before_show=FakeEvent(), _pywebviewready=threading.Event())
+        self.events._pywebviewready.set()
         self.native = FakeNative() if native is _DEFAULT_NATIVE else native
         self.destroyed = 0
         self._js_api = None
@@ -210,6 +215,100 @@ def _host(webview, **kwargs):
     kwargs.setdefault('webview2_probe', lambda: True)
     return Host(
         FakeSession(), FakeResources(), webview_module=webview, **kwargs)
+
+
+@pytest.mark.parametrize('outcome', ['failure', 'timeout', 'initialized', 'loaded'])
+def test_startup_lifecycle(monkeypatch, outcome):
+    """初始化失败和加载超时须退出，完整加载后不得误超时。"""
+    monkeypatch.setattr(host_module, 'STARTUP_TIMEOUT', 0.03, raising=False)
+    fake = FakeWebview()
+    messages = []
+    closed = threading.Event()
+    host = _host(
+        fake, watcher_interval=0.001,
+        message_box=lambda text, *_: messages.append(text))
+    bridge = FakeBridge()
+
+    def destroy():
+        """模拟事件循环因窗口关闭而退出。"""
+        assert host._on_closing() is True
+        fake.window.destroyed += 1
+        closed.set()
+
+    def start(**kwargs):
+        """按原生事件顺序发送结果，不向 start 抛出异步异常。"""
+        for callback in fake.window.events.before_show.handlers:
+            callback()
+        if outcome != 'timeout':
+            args = types.SimpleNamespace(
+                IsSuccess=outcome != 'failure',
+                InitializationException=RuntimeError('sandbox denied'))
+            for callback in (
+                    fake.window.native.webview
+                    .CoreWebView2InitializationCompleted.handlers):
+                callback(None, args)
+        if outcome == 'loaded':
+            for callback in fake.window.events.before_load.handlers:
+                callback()
+            for callback in fake.window.events.loaded.handlers:
+                callback()
+            assert not closed.wait(0.1)
+        else:
+            assert closed.wait(1), '启动失败后仍未关闭白屏窗口'
+
+    fake.window.destroy = destroy
+    fake.start = start
+    result = host.run(bridge)
+
+    assert result is (outcome == 'loaded')
+    assert host._resources.stopped == 1
+    assert host._window is None
+    if outcome == 'loaded':
+        assert messages == []
+        assert fake.window._js_api is bridge
+        assert fake.window.destroyed == 0
+    else:
+        assert len(messages) == 1
+        assert 'WebView2' in messages[0]
+        assert ('sandbox denied' if outcome == 'failure' else '超时') in messages[0]
+        assert fake.window.destroyed == 1
+        assert fake.window._js_api is None
+
+
+@pytest.mark.parametrize('injection_fails', [False, True])
+def test_loaded_requires_successful_injection(monkeypatch, injection_fails):
+    from webview import util
+    from webview.event import Event
+
+    fake = FakeWebview()
+    window = fake.window
+    host = _host(fake)
+    host._window = window
+    window._expose_lock = threading.Lock()
+    window._functions = {}
+    window.events.before_load = Event(window, should_lock=True)
+    window.events.loaded = Event(window, should_lock=True)
+    window.events._pywebviewready.clear()
+    window.events.loaded += host._on_loaded
+    window.scripts = []
+
+    def run_js(script):
+        if injection_fails and script == 'finish':
+            raise RuntimeError('injection failed')
+
+    window.run_js = run_js
+    monkeypatch.setattr(util, 'load_js_files', lambda *_: ('api', 'finish'))
+    monkeypatch.setattr(
+        util, 'Thread', lambda target: types.SimpleNamespace(start=target))
+
+    util.inject_pywebview('edgechromium', window)
+    host.request_close()
+    host._check_exit(window)
+
+    assert window.events.loaded.is_set()
+    assert host._startup_ready.is_set() is (not injection_fails)
+    assert bool(window.scripts) is (not injection_fails)
+    assert host._close_requested.is_set() is injection_fails
 
 
 def _guard_webview_imports(monkeypatch):
@@ -600,6 +699,73 @@ def test_native_window_decorations():
         assert not hasattr(bridge, name)
 
 
+def test_close_before_startup_waits_until_ready():
+    """启动前保留关闭请求，就绪后仅派发一次关闭事务通知。"""
+    fake = FakeWebview()
+    fake.window.scripts = []
+    host = _host(fake)
+    host._window = fake.window
+
+    assert host._on_closing() is False
+    for _ in range(2):
+        assert host._check_exit(fake.window) is False
+        assert fake.window.scripts == []
+        assert host._close_requested.is_set()
+        assert fake.window.destroyed == 0
+
+    host._on_loaded(fake.window)
+    assert host._startup_ready.is_set()
+    assert host._check_exit(fake.window) is False
+    assert host._check_exit(fake.window) is False
+    assert fake.window.scripts == [
+        "window.dispatchEvent(new Event('2rpm-close-requested'))"]
+    assert not host._close_requested.is_set()
+    assert fake.window.destroyed == 0
+
+
+@pytest.mark.parametrize('outcome', ['timeout', 'failure'])
+def test_pending_close_does_not_interrupt_startup_watch(monkeypatch, outcome):
+    """关闭请求不得进入 JS 等待，后续启动超时和失败仍须处理。"""
+    fake = FakeWebview()
+    fake.window.scripts = []
+    messages = []
+    host = _host(fake, message_box=lambda text, *_: messages.append(text))
+    host._window = fake.window
+    ticks = iter([0.0, 0.0, 30.0])
+    monkeypatch.setattr(host_module.time, 'monotonic', lambda: next(ticks))
+    polls = []
+
+    def wait(interval):
+        """推进两次监视轮询，在第二次发布异步失败。"""
+        polls.append(interval)
+        if len(polls) == 2 and outcome == 'failure':
+            host._startup_error = 'WebView2 初始化失败：sandbox denied'
+        return len(polls) > 2
+
+    host._watcher_stop = types.SimpleNamespace(wait=wait)
+    assert host._on_closing() is False
+    host._watch_exit()
+
+    assert fake.window.scripts == []
+    assert fake.window.destroyed == 1
+    assert host._window is None
+    assert host._on_closing() is True
+    assert len(messages) == 1
+    assert ('超时' if outcome == 'timeout' else 'sandbox denied') in messages[0]
+
+
+def test_confirmed_exit_before_startup_destroys_without_js():
+    """已完成退出确认时不依赖前端就绪即可销毁窗口。"""
+    fake = FakeWebview()
+    fake.window.scripts = []
+    host = _host(fake)
+    host._session.exit_requested = True
+
+    assert host._check_exit(fake.window) is True
+    assert fake.window.destroyed == 1
+    assert fake.window.scripts == []
+
+
 def test_all_close_paths_share_transaction():
     fake = FakeWebview()
     session = FakeSession()
@@ -609,6 +775,7 @@ def test_all_close_paths_share_transaction():
         webview2_probe=lambda: True)
     host.run(bridge)
     host._window = fake.window
+    host._on_loaded(fake.window)
     fake.window.scripts = []
 
     handler = fake.window.events.closing.handlers[0]
@@ -653,6 +820,7 @@ def test_close_notification_failure_keeps_window_and_can_retry():
     fake = FakeWebview()
     host = _host(fake)
     host._window = fake.window
+    host._on_loaded(fake.window)
     host._bridge = FakeBridge('completed')
     attempts = []
 
