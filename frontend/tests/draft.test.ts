@@ -237,4 +237,29 @@ describe('草稿与输入确认', () => {
 
     expect((input.element as HTMLInputElement).value).toBe('42')
   })
+
+  it('输入被拒后不会继续派发保存动作', async () => {
+    const dispatch = vi.fn(async (command: BridgeCommand) => {
+      if (command.type === 'edit') {
+        return {
+          request_id: command.request_id,
+          status: 'error',
+          code: 'locked',
+          state: state(),
+        }
+      }
+      return replyFor(command, state())
+    })
+    const wrapper = await mountApp({
+      dispatch,
+      poll: async () => ({ state_version: 1, state: state() }),
+    })
+
+    await numberInput(wrapper).setValue('99')
+    await flushPromises()
+    await wrapper.find('button[data-action="save"]').trigger('click')
+    await flushPromises()
+
+    expect(dispatch.mock.calls.map(([command]) => command.type)).toEqual(['edit'])
+  })
 })

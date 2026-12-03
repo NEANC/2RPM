@@ -141,6 +141,7 @@ export function createClient(api: BridgeApi): BridgeClient {
   let queue: Promise<unknown> = Promise.resolve()
   let timer: ReturnType<typeof setInterval> | null = null
   let pollInFlight = false
+  let rejectedEdit: BridgeError | null = null
 
   function enqueue<T>(job: () => Promise<T>): Promise<T> {
     const run = queue.then(job, job)
@@ -209,6 +210,9 @@ export function createClient(api: BridgeApi): BridgeClient {
       const reply = parseReply(await api.dispatch(command))
       applyEditReply(reply.state)
       applyState(reply.state)
+      rejectedEdit = reply.status === 'ok'
+        ? null
+        : new BridgeError(reply.code, '输入未被后端接受，请重试。')
       return reply
     })
     return job.finally(() => {
@@ -226,6 +230,9 @@ export function createClient(api: BridgeApi): BridgeClient {
     return enqueue(async () => {
       if (composing.value) {
         throw new BridgeError('composing', COMPOSING_MESSAGE)
+      }
+      if (rejectedEdit !== null && name !== 'cancel_transaction') {
+        throw rejectedEdit
       }
       const current = state.value
       if (current === null) {

@@ -76,6 +76,7 @@ export function useDraft(field: FieldRef, client: BridgeClient): Draft {
         // 被拒也是一次已处理结果；放行后续重载值回填控件。
         ackedVersion = Math.max(ackedVersion, version)
         error.value = '输入未被后端接受，请重试。'
+        throw new BridgeError(reply.code, error.value)
       },
       (cause) => {
         ackedVersion = Math.max(ackedVersion, version)
