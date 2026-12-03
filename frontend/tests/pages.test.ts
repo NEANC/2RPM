@@ -90,6 +90,21 @@ describe('七页外壳', () => {
 })
 
 describe('设置页', () => {
+  it('连续切换不同偏好不会用旧状态覆盖前一次选择', async () => {
+    const { wrapper, calls } = await mountApp({ state: makeState() })
+    await wrapper.find('button[data-page="settings"]').trigger('click')
+    const page = wrapper.find('[data-page-root="settings"]')
+
+    await page.find('[data-preference="theme"]').setValue(false)
+    await page.find('[data-preference="auto_save"]').setValue(true)
+    await settle()
+
+    expect(namedActions(calls, 'set_preferences').map(
+      (command) => command.payload)).toEqual([
+      { theme: 'light' }, { auto_save: true },
+    ])
+  })
+
   it('深色模式与自动保存通过 set_preferences 提交且无材质下拉', async () => {
     const { wrapper, calls } = await mountApp({
       state: makeState(),
@@ -98,14 +113,14 @@ describe('设置页', () => {
           return null
         }
         const payload = command.payload as {
-          theme: 'dark' | 'light'
-          auto_save: boolean
+          theme?: 'dark' | 'light'
+          auto_save?: boolean
         }
         return {
           page_data: makePageData({
             preferences: {
-              theme: payload.theme,
-              auto_save: payload.auto_save,
+              theme: payload.theme ?? 'light',
+              auto_save: payload.auto_save ?? false,
             },
           }),
         }
@@ -122,7 +137,7 @@ describe('设置页', () => {
     await settle()
 
     const themeCall = namedActions(calls, 'set_preferences').at(-1)
-    expect(themeCall?.payload).toEqual({ theme: 'light', auto_save: false })
+    expect(themeCall?.payload).toEqual({ theme: 'light' })
     expect(wrapper.find('.app').attributes('data-theme')).toBe('light')
 
     const autoSwitch = page.find('[data-preference="auto_save"]')
@@ -130,7 +145,7 @@ describe('设置页', () => {
     await settle()
 
     const autoCall = namedActions(calls, 'set_preferences').at(-1)
-    expect(autoCall?.payload).toEqual({ theme: 'light', auto_save: true })
+    expect(autoCall?.payload).toEqual({ auto_save: true })
     expect(page.find('select').exists()).toBe(false)
   })
 

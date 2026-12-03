@@ -34,16 +34,13 @@ const notices = computed(() => {
 })
 
 async function submit(
-  next: Preferences,
+  next: Partial<Preferences>,
   input: HTMLInputElement,
   fallback: boolean,
 ): Promise<void> {
   notice.value = ''
   try {
-    const reply = await props.client.runAction('set_preferences', {
-      theme: next.theme,
-      auto_save: next.auto_save,
-    })
+    const reply = await props.client.runAction('set_preferences', next)
     if (reply.status !== 'ok') {
       input.checked = fallback
       notice.value = '偏好设置未保存，请稍后重试。'
@@ -58,19 +55,15 @@ async function submit(
 
 function onThemeChange(event: Event): void {
   const input = event.target as HTMLInputElement
-  const next: Preferences = {
+  const next: Partial<Preferences> = {
     theme: input.checked ? 'dark' : 'light',
-    auto_save: preferences.value.auto_save,
   }
   void submit(next, input, preferences.value.theme === 'dark')
 }
 
 function onAutoSaveChange(event: Event): void {
   const input = event.target as HTMLInputElement
-  const next: Preferences = {
-    theme: preferences.value.theme,
-    auto_save: input.checked,
-  }
+  const next: Partial<Preferences> = { auto_save: input.checked }
   void submit(next, input, preferences.value.auto_save)
 }
 
