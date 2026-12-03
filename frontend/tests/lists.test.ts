@@ -425,6 +425,42 @@ describe('稳定列表', () => {
     expect((port.element as HTMLInputElement).value).toBe('5555')
   })
 
+  it('删除端口时保留输入原文且不提交未完成目标', async () => {
+    const { wrapper, calls } = await mountApp({ state: makeState() })
+    await openPage(wrapper, 'screenshot')
+
+    const port = wrapper.find('input[data-target-port]')
+    await port.setValue('')
+    await settle()
+
+    expect((port.element as HTMLInputElement).value).toBe('')
+    expect(editCalls(calls)).toHaveLength(0)
+
+    await port.setValue('6666')
+    await settle()
+    expect(editCalls(calls).at(-1)?.raw).toBe('127.0.0.1:6666')
+  })
+
+  it('清空端口后外部目标变化会展示新端口', async () => {
+    const { wrapper, fake } = await mountApp({ state: makeState() })
+    await openPage(wrapper, 'screenshot')
+    const port = wrapper.find('input[data-target-port]')
+    await port.setValue('')
+    await settle()
+    expect((port.element as HTMLInputElement).value).toBe('')
+
+    await fake.api.dispatch({
+      type: 'edit', request_id: 'external-update', edit_seq: 1,
+      document: fake.current().document,
+      field: { path: ['push', 'screenshot', 'targets', 'target'], item_id: 'tgt2' },
+      raw: '127.0.0.1:7777',
+    })
+    await new Promise((resolve) => setTimeout(resolve, 260))
+    await settle()
+
+    expect((port.element as HTMLInputElement).value).toBe('7777')
+  })
+
   it('端口步进不越界', async () => {
     const target = '127.0.0.1:65535'
     const { wrapper, calls } = await mountApp({

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 
 import { BridgeError, type BridgeClient } from '../bridge/client'
 import type { FieldRef } from '../bridge/contracts'
@@ -39,6 +39,12 @@ const targetKey = fieldKey(targetField)
 const pickerOpen = ref(false)
 const pickerBusy = ref(false)
 const pickerMessage = ref('')
+const incompletePort = ref<string | null>(null)
+const documentIdentity = computed(() => {
+  const document = props.client.state.value?.document
+  return document === undefined ? ''
+    : `${document.document_id}:${document.generation}`
+})
 
 function textOf(draft: Draft): string {
   const value = draft.value.value
@@ -76,7 +82,11 @@ const adb = computed(() => parseAdb(targetText.value))
 const addressText = computed(
   () => (adb.value === null ? targetText.value : adb.value.address))
 const portText = computed(
-  () => (adb.value === null ? '' : adb.value.port))
+  () => (incompletePort.value ?? (adb.value === null ? '' : adb.value.port)))
+
+watch([documentIdentity, () => props.target, targetText], () => {
+  incompletePort.value = null
+})
 
 const windows = computed<string[]>(() => {
   const pageData = props.client.state.value?.page_data ?? {}
@@ -127,7 +137,15 @@ function onPortInput(event: Event): void {
   const input = event.target as HTMLInputElement
   const value = input.value
   const parts = adb.value
-  if (parts === null || !/^\d+$/.test(value)) {
+  if (parts === null) {
+    input.value = portText.value
+    return
+  }
+  if (value === '') {
+    incompletePort.value = value
+    return
+  }
+  if (!/^\d+$/.test(value)) {
     input.value = portText.value
     return
   }
@@ -136,10 +154,12 @@ function onPortInput(event: Event): void {
     input.value = portText.value
     return
   }
+  incompletePort.value = null
   targetDraft.setInput(`${parts.address}:${value}`)
 }
 
 function stepPort(delta: number): void {
+  incompletePort.value = null
   const parts = adb.value
   if (parts === null) {
     return
