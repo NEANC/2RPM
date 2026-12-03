@@ -210,13 +210,15 @@ def screenshot_conditions(config: dict, template_key: str) -> dict[str, bool]:
     targets, _ = allocate_targets(section.get('targets'), set(values))
     settings = push.get('push_channel_settings')
     channels = settings.get('channels') if isinstance(settings, Mapping) else None
+    parsed_channels = (
+        (channel for raw in channels for channel in parse_push_channels(raw))
+        if isinstance(channels, list) else ())
     return {
         'enabled': (template.get('enable', True) is True
                     and template.get('capture_screenshot', True) is True),
         'channels': any(
-            isinstance(channel, Mapping)
-            and channel.get('provider') in KNOWN_PROVIDERS
-            for channel in parse_push_channels(channels)),
+            channel.get('provider') in KNOWN_PROVIDERS
+            for channel in parsed_channels),
         'references': fields is not None and not validate_template_fields(
             title, content, values, names) and any(
                 name == 'screenshot' or name in names

@@ -10,7 +10,9 @@ from pathlib import Path
 from urllib.parse import unquote
 
 from modules.image_host.core import ImageHostError
+from modules.image_host.core import resolve_token
 from modules.image_host.core import validate_image_url
+from modules.image_host.context import UploadContext
 from modules.image_host.registry import upload_with_fallback
 from modules.notification import _CHANNEL_AUTH_FIELDS
 from modules.notification import send_notification
@@ -190,7 +192,7 @@ def _capture_preview(request):
 
 
 def _credential_values(host):
-    """取得图床映射中按通知规则识别的非空凭证值。
+    """取得上传图床实际使用的非空凭证值。
 
     Args:
         host: 选中的图床映射。
@@ -198,10 +200,9 @@ def _credential_values(host):
     Returns:
         list[str]: 需要避免出现在结果地址中的凭证值。
     """
-    return [
-        value for key, value in host.items()
-        if isinstance(key, str) and _auth_name(key) in _CHANNEL_AUTH_FIELDS
-        and type(value) is str and value]
+    value = host.get('token')
+    token = resolve_token(value)
+    return [token] if token else []
 
 
 def _contains_credential(url, values):
@@ -251,15 +252,27 @@ def _upload_image(request):
         image_bytes = image_path.read_bytes()
     except OSError:
         return _failure(request, UPLOAD_INVALID_PROBLEM, UPLOAD_INVALID_SOLUTION)
-    result = upload_with_fallback(
-        image_bytes, image_path.name, [host])
+    try:
+        credentials = _credential_values(host)
+    except ImageHostError:
+        return _failure(request, UPLOAD_HOST_PROBLEM, UPLOAD_HOST_SOLUTION)
+    token = host.get('token')
+    if type(token) is str and token.startswith('${'):
+        context = UploadContext(resolved_tokens={0: credentials[0]})
+        try:
+            result = upload_with_fallback(
+                image_bytes, image_path.name, [host], context=context)
+        finally:
+            context.close()
+    else:
+        result = upload_with_fallback(image_bytes, image_path.name, [host])
     if not result.success or not result.url:
         return _failure(request, UPLOAD_FAILED_PROBLEM, UPLOAD_FAILED_SOLUTION)
     try:
         url = validate_image_url(result.url)
     except ImageHostError:
         return _failure(request, UPLOAD_URL_PROBLEM, UPLOAD_URL_SOLUTION)
-    if _contains_credential(url, _credential_values(host)):
+    if _contains_credential(url, credentials):
         return _failure(request, UPLOAD_URL_PROBLEM, UPLOAD_URL_SOLUTION)
     return _result(request, 'success', upload_url=url)
 
@@ -308,7 +321,7 @@ def _channel_record(index, provider, ok, reason=''):
 
 
 def _notify(request):
-    """每个原始通道独立发送固定测试消息并收集有序安全结果。
+    """逐个发送解析后的通道并收集有序安全结果。
 
     Args:
         request: 测试请求。
@@ -324,20 +337,24 @@ def _notify(request):
         parsed = (
             parse_push_channels(channel)
             if isinstance(channel, (dict, str)) else [])
-        provider = parsed[0].get('provider') if parsed else None
-        if type(provider) is not str or not _PROVIDER.fullmatch(provider):
+        if not parsed:
             records.append(_channel_record(
                 index, UNKNOWN_PROVIDER, False, CHANNEL_INVALID_REASON))
-            continue
-        snapshot = prepare_notification_snapshot(request.config)
-        snapshot['push']['push_channel_settings']['channels'] = [parsed[0]]
-        try:
-            sent = send_notification(snapshot, TEST_TEMPLATE_KEY)
-            ok = bool(sent) and all(success for _, success in sent)
-        except Exception:
-            ok = False
-        records.append(_channel_record(
-            index, provider, ok, '' if ok else CHANNEL_FAILED_REASON))
+        for item in parsed:
+            provider = item.get('provider')
+            if type(provider) is not str or not _PROVIDER.fullmatch(provider):
+                records.append(_channel_record(
+                    index, UNKNOWN_PROVIDER, False, CHANNEL_INVALID_REASON))
+                continue
+            snapshot = prepare_notification_snapshot(request.config)
+            snapshot['push']['push_channel_settings']['channels'] = [item]
+            try:
+                sent = send_notification(snapshot, TEST_TEMPLATE_KEY)
+                ok = bool(sent) and all(success for _, success in sent)
+            except Exception:
+                ok = False
+            records.append(_channel_record(
+                index, provider, ok, '' if ok else CHANNEL_FAILED_REASON))
     status = summarize_notification(
         [(item['provider'], item['status'] == 'success') for item in records])
     if status == 'failure':

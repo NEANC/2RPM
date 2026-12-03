@@ -150,6 +150,14 @@ def test_screenshot_conditions_require_known_channel(channels):
     assert screenshot_conditions(config, 'on_end')['channels'] is False
 
 
+def test_screenshot_conditions_accept_legacy_multi_channel_item():
+    """旧式单条多通道配置可满足已知推送通道条件。"""
+    config = _config(channels=[
+        '[serverchan, first-secret];[bark, second-secret]'])
+
+    assert screenshot_conditions(config, 'on_end')['channels'] is True
+
+
 @pytest.mark.parametrize('targets', [
     [{'provider': 'window', 'target': ''}],
     [{'provider': 'unknown', 'target': 'demo'}],

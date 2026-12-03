@@ -155,6 +155,27 @@ def test_notify_sends_fixed_message_per_channel(monkeypatch, tmp_path):
     assert config == before
 
 
+def test_notify_sends_all_channels_in_one_legacy_item(monkeypatch, tmp_path):
+    """单条分号配置解析出的每个通道都独立发送。"""
+    config = _config(channels=[
+        '[serverchan, first-secret];[bark, second-secret]'])
+    sent = []
+
+    def sender(snapshot, _key, **_kwargs):
+        """记录实际进入发送器的通道。"""
+        channel = snapshot['push']['push_channel_settings']['channels'][0]
+        sent.append(channel['provider'])
+        return [(channel['provider'], True)]
+
+    monkeypatch.setattr(test_actions, 'send_notification', sender)
+    result = test_actions.run_test(_request(tmp_path, 'notify', config=config))
+
+    assert sent == ['serverchan', 'bark']
+    assert result.status == 'success'
+    assert [(item['index'], item['provider']) for item in result.channels] == [
+        (0, 'serverchan'), (0, 'bark')]
+
+
 def test_notify_partial_failure_keeps_fixed_message_and_yaml(
         monkeypatch, tmp_path):
     """部分通道失败不报整体成功，且不触发截图、上传、清理或外部动作。"""
@@ -513,8 +534,109 @@ def test_upload_url_with_credential_is_rejected(
         'host': {'provider': 'wmimg', 'token': SECRET}}))
 
     assert result.status == 'failure'
+    assert result.problem == '图床回调地址无效'
     assert result.upload_url is None
     assert encoded not in repr(result)
+
+
+@pytest.mark.parametrize('encoding', [0, 1, 2])
+def test_upload_url_with_resolved_environment_credential_is_rejected(
+        monkeypatch, tmp_path, encoding):
+    """环境变量解析后的真实凭证及编码形式不进入上传结果。"""
+    image = tmp_path / 'image.png'
+    image.write_bytes(b'img')
+    token = 'review-secret:123'
+    monkeypatch.setenv('RPM_REVIEW_TOKEN', token)
+    encoded = token
+    for _ in range(encoding):
+        encoded = quote(encoded)
+    url = f'https://images.example/file?token={encoded}'
+    seen = []
+
+    def uploader(_data, _name, hosts, *, context):
+        """在关闭上下文前确认上传层得到冻结的凭证。"""
+        seen.append(context.resolve_credential(0, hosts[0]))
+        return UploadResult(True, 'wmimg', url, (), ())
+
+    monkeypatch.setattr(test_actions, 'upload_with_fallback', uploader)
+
+    result = test_actions.run_test(_request(tmp_path, 'upload', {
+        'image_path': str(image),
+        'host': {'provider': 'wmimg', 'token': '${RPM_REVIEW_TOKEN}'}}))
+
+    assert result.status == 'failure'
+    assert result.problem == '图床回调地址无效'
+    assert result.upload_url is None
+    assert encoded not in repr(result)
+    assert seen == [token]
+
+
+def test_upload_url_checks_credential_used_before_environment_changes(
+        monkeypatch, tmp_path):
+    """上传期间环境变量变化不应泄漏实际用于上传的旧凭证。"""
+    image = tmp_path / 'image.png'
+    image.write_bytes(b'img')
+    monkeypatch.setenv('RPM_REVIEW_TOKEN', 'original-secret')
+
+    def uploader(_data, _name, hosts, *, context):
+        """模拟凭证被上传层读取后环境变量变化。"""
+        assert hosts[0]['token'] == '${RPM_REVIEW_TOKEN}'
+        assert context.resolve_credential(0, hosts[0]) == 'original-secret'
+        monkeypatch.setenv('RPM_REVIEW_TOKEN', 'replacement-secret')
+        return UploadResult(True, 'wmimg',
+                            'https://images.example/?token=original-secret',
+                            (), ())
+
+    monkeypatch.setattr(test_actions, 'upload_with_fallback', uploader)
+    result = test_actions.run_test(_request(tmp_path, 'upload', {
+        'image_path': str(image),
+        'host': {'provider': 'wmimg', 'token': '${RPM_REVIEW_TOKEN}'}}))
+
+    assert result.status == 'failure'
+    assert result.problem == '图床回调地址无效'
+    assert result.upload_url is None
+
+
+def test_upload_preserves_literal_environment_reference_in_resolved_token(
+        monkeypatch, tmp_path):
+    """凭证内容中的字面环境引用不能被上传层再次解析。"""
+    image = tmp_path / 'image.png'
+    image.write_bytes(b'img')
+    monkeypatch.setenv('RPM_REVIEW_TOKEN', 'key-${INNER}')
+    monkeypatch.delenv('INNER', raising=False)
+    used = []
+
+    def uploader(_data, _name, hosts, *, context):
+        """只取上传层实际获得的冻结凭证。"""
+        used.append(context.resolve_credential(0, hosts[0]))
+        return UploadResult(True, 'wmimg',
+                            'https://images.example/photo.png', (), ())
+
+    monkeypatch.setattr(test_actions, 'upload_with_fallback', uploader)
+    result = test_actions.run_test(_request(tmp_path, 'upload', {
+        'image_path': str(image),
+        'host': {'provider': 'wmimg', 'token': '${RPM_REVIEW_TOKEN}'}}))
+
+    assert used == ['key-${INNER}']
+    assert result.status == 'success'
+
+
+def test_upload_ignores_unused_environment_field(monkeypatch, tmp_path):
+    """图床不会解析的扩展字段不能阻止真实上传。"""
+    image = tmp_path / 'image.png'
+    image.write_bytes(b'img')
+    uploaded = Mock(return_value=UploadResult(
+        True, 'catbox', 'https://images.example/photo.png', (), ()))
+    monkeypatch.setattr(test_actions, 'upload_with_fallback', uploaded)
+    monkeypatch.delenv('RPM_MISSING_UNUSED', raising=False)
+
+    result = test_actions.run_test(_request(tmp_path, 'upload', {
+        'image_path': str(image),
+        'host': {'provider': 'catbox',
+                 'key': '${RPM_MISSING_UNUSED}'}}))
+
+    assert result.status == 'success'
+    uploaded.assert_called_once()
 
 
 @pytest.mark.parametrize('image_path', ['relative.jpg', 'missing.jpg'])
