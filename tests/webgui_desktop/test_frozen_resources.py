@@ -141,27 +141,39 @@ def test_frozen_gui_serves_bundled_entry_and_assets(paired_package):
         deadline = time.monotonic() + 10.0
         ports = []
         while time.monotonic() < deadline and not ports:
-            descendants = psutil.Process(process.pid).children(recursive=True)
-            for candidate in [psutil.Process(process.pid), *descendants]:
-                if candidate.name().lower() != '2rpm-gui.exe':
-                    continue
-                ports.extend(connection.laddr.port for connection in
-                             candidate.net_connections(kind='tcp')
-                             if connection.status == 'LISTEN'
-                             and connection.laddr.ip == '127.0.0.1')
+            try:
+                descendants = psutil.Process(process.pid).children(
+                    recursive=True)
+                for candidate in [psutil.Process(process.pid), *descendants]:
+                    if candidate.name().lower() != '2rpm-gui.exe':
+                        continue
+                    ports.extend(connection.laddr.port for connection in
+                                 candidate.net_connections(kind='tcp')
+                                 if connection.status == 'LISTEN'
+                                 and connection.laddr.ip == '127.0.0.1')
+            except psutil.Error:
+                ports.clear()
             if not ports:
                 time.sleep(0.05)
         assert len(ports) == 1, f'冻结 GUI loopback 端口异常：{ports}'
+        deadline = time.monotonic() + 10.0
         renderer_connected = False
         while time.monotonic() < deadline and not renderer_connected:
-            for child in psutil.Process(process.pid).children(recursive=True):
-                if 'msedgewebview2' not in child.name().lower():
-                    continue
-                renderer_connected = any(
-                    connection.raddr and connection.raddr.port == ports[0]
-                    for connection in child.net_connections(kind='tcp'))
-                if renderer_connected:
-                    break
+            try:
+                for child in psutil.Process(process.pid).children(
+                        recursive=True):
+                    if 'msedgewebview2' not in child.name().lower():
+                        continue
+                    renderer_connected = any(
+                        connection.status == 'ESTABLISHED'
+                        and connection.raddr
+                        and connection.raddr.ip == '127.0.0.1'
+                        and connection.raddr.port == ports[0]
+                        for connection in child.net_connections(kind='tcp'))
+                    if renderer_connected:
+                        break
+            except psutil.Error:
+                renderer_connected = False
             if not renderer_connected:
                 time.sleep(0.05)
         assert renderer_connected, 'WebView2 未连接冻结 GUI 的资源服务'
