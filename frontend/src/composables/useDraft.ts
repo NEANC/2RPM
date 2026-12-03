@@ -62,6 +62,8 @@ export function useDraft(field: FieldRef, client: BridgeClient): Draft {
     }
     const presented = next.raw[key]
     if (value.value !== presented) {
+      lastSent = null
+      lastAcked = null
       value.value = presented
     }
   }, { immediate: true })

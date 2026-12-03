@@ -253,6 +253,58 @@ describe('草稿与输入确认', () => {
     expect((input.element as HTMLInputElement).value).toBe('15')
   })
 
+  it.each(['12', '012'])('同文档后端字段变化后可重新提交已确认原文 %s', async (raw) => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    let current = state()
+    const dispatch = vi.fn(async (command: BridgeCommand) => {
+      if (command.type === 'edit') {
+        current = state({
+          state_version: current.state_version + 1,
+          acknowledged_seq: command.edit_seq,
+          raw: { 'log.max_log_files': '12' },
+        })
+      }
+      return replyFor(command, current)
+    })
+    const wrapper = await mountApp({
+      dispatch,
+      poll: async () => ({ state_version: current.state_version, state: current }),
+    })
+    const input = numberInput(wrapper)
+
+    await input.setValue(raw)
+    await flushPromises()
+    expect(editCalls(dispatch)).toHaveLength(1)
+    expect((input.element as HTMLInputElement).value).toBe('12')
+
+    current = { ...current, state_version: current.state_version + 1 }
+    await vi.advanceTimersByTimeAsync(260)
+    await flushPromises()
+    await input.setValue(raw)
+    await flushPromises()
+    expect(editCalls(dispatch)).toHaveLength(1)
+
+    current = {
+      ...current,
+      state_version: current.state_version + 1,
+      raw: { 'log.max_log_files': '42' },
+    }
+    await vi.advanceTimersByTimeAsync(260)
+    await flushPromises()
+    expect((input.element as HTMLInputElement).value).toBe('42')
+
+    await input.setValue(raw)
+    await flushPromises()
+    expect(editCalls(dispatch)).toHaveLength(2)
+    expect(editCalls(dispatch)[1]).toMatchObject({
+      document: { document_id: 'doc-1', generation: 1 },
+      edit_seq: 2,
+      raw,
+    })
+    expect(current.raw['log.max_log_files']).toBe('12')
+    expect((input.element as HTMLInputElement).value).toBe('12')
+  })
+
   it('提交失败后相同原文可以重试', async () => {
     let attempt = 0
     const dispatch = vi.fn(async (command: BridgeCommand) => {
