@@ -246,7 +246,7 @@ describe('桥接客户端', () => {
     expect(reply.status).toBe('ok')
   })
 
-  it('切换文档后排队编辑的序号重新从 1 开始', async () => {
+  it('切换文档后旧排队输入不转发到新文档', async () => {
     const calls: BridgeCommand[] = []
     let releaseFirst: ((value: unknown) => void) | null = null
     let document = { document_id: 'doc-1', generation: 1 }
@@ -281,12 +281,15 @@ describe('桥接客户端', () => {
       document,
       state_version: 2,
     })))
-    await Promise.all([first, second])
+    await first
+    await expect(second).rejects.toMatchObject({ code: 'stale_document' })
+    await client.sendEdit(FIELD, '3')
 
     const edits = calls.filter((call) => call.type === 'edit') as Array<{
       document: { document_id: string }
       edit_seq: number
     }>
+    expect(edits).toHaveLength(2)
     expect(edits[1].document.document_id).toBe('doc-2')
     expect(edits[1].edit_seq).toBe(1)
   })

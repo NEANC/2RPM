@@ -199,9 +199,12 @@ export function createClient(api: BridgeApi): BridgeClient {
       return Promise.reject(
         new BridgeError('not_ready', '桥接尚未返回初始状态'))
     }
+    const document = currentDocument()
     pendingEdits.value += 1
     const job = enqueue(async () => {
-      const document = currentDocument()
+      if (!sameDocument(document, currentDocument())) {
+        throw new BridgeError('stale_document', '输入所属配置已切换，请重新输入。')
+      }
       const command: EditPayload = {
         type: 'edit',
         request_id: newRequestId('edit'),
@@ -213,9 +216,11 @@ export function createClient(api: BridgeApi): BridgeClient {
       const reply = parseReply(await api.dispatch(command))
       applyEditReply(reply.state)
       applyState(reply.state)
-      rejectedEdit = reply.status === 'ok'
-        ? null
-        : new BridgeError(reply.code, '输入未被后端接受，请重试。')
+      if (sameDocument(document, currentDocument())) {
+        rejectedEdit = reply.status === 'ok'
+          ? null
+          : new BridgeError(reply.code, '输入未被后端接受，请重试。')
+      }
       return reply
     })
     return job.finally(() => {
