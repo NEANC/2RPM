@@ -169,9 +169,10 @@ describe('草稿与输入确认', () => {
     })
     await new Promise((resolve) => setTimeout(resolve, 260))
     await flushPromises()
-    release!(replyFor(dispatch.mock.calls[0][0] as BridgeCommand, state({
-      state_version: 2, acknowledged_seq: 1,
-    })))
+    release!({
+      ...replyFor(dispatch.mock.calls[0][0] as BridgeCommand, current),
+      status: 'error', code: 'stale_document',
+    })
     await flushPromises()
     expect((input.element as HTMLInputElement).value).toBe('42')
     expect(wrapper.text()).not.toContain('输入所属配置已切换')

@@ -72,10 +72,15 @@ export function useDraft(field: FieldRef, client: BridgeClient): Draft {
     lastSent = raw
     const job = client.sendEdit(field, raw).then(
       (reply) => {
+        if (sentDocument !== null && document !== null
+            && (sentDocument.document_id !== document.document_id
+              || sentDocument.generation !== document.generation)) {
+          throw new BridgeError('stale_document', '输入所属配置已切换，请重新输入。')
+        }
         if (client.state.value === null
             || client.state.value.document.document_id !== reply.state.document.document_id
             || client.state.value.document.generation !== reply.state.document.generation) {
-          return
+          throw new BridgeError('stale_document', '输入所属配置已切换，请重新输入。')
         }
         if (reply.status === 'ok') {
           ackedVersion = Math.max(ackedVersion, version)
@@ -98,7 +103,7 @@ export function useDraft(field: FieldRef, client: BridgeClient): Draft {
         if (sentDocument !== null && document !== null
             && (sentDocument.document_id !== document.document_id
               || sentDocument.generation !== document.generation)) {
-          return
+          throw cause
         }
         ackedVersion = Math.max(ackedVersion, version)
         error.value = messageOf(cause)
