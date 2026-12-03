@@ -23,6 +23,7 @@ const STATUS_LABELS: Record<string, string> = {
 
 const previewSrc = ref<string | null>(null)
 const previewFailed = ref(false)
+const retryPending = ref(false)
 
 const result = computed(() => props.view.result)
 const running = computed(
@@ -94,21 +95,31 @@ function channelStatus(status: string): string {
 
 /** 运行中请求取消当前测试。 */
 async function cancelTest(): Promise<void> {
-  await props.client.runAction('cancel_test')
+  await props.client.runAction('cancel_test', {
+    active_request_id: props.view.request_id,
+  })
 }
 
 /** 回到选择弹窗重新确认参数，不复用旧选择。 */
 async function retry(): Promise<void> {
+  if (retryPending.value) {
+    return
+  }
   const kind = props.view.kind
   if (kind !== 'capture' && kind !== 'upload') {
     return
   }
-  const reply = await props.client.runAction('retry_test')
-  if (reply.status !== 'ok') {
-    return
+  retryPending.value = true
+  try {
+    const reply = await props.client.runAction('retry_test')
+    if (reply.status !== 'ok') {
+      return
+    }
+    dismissedRequestId.value = null
+    openTest(kind)
+  } finally {
+    retryPending.value = false
   }
-  dismissedRequestId.value = null
-  openTest(kind)
 }
 </script>
 
@@ -128,6 +139,7 @@ async function retry(): Promise<void> {
           class="icon-button"
           type="button"
           data-test-close
+          :disabled="retryPending"
           title="关闭"
           aria-label="关闭"
           @click="emit('close')"

@@ -251,6 +251,38 @@ def test_upload_send_confirmation(h):
     assert h.session.test_image_registered(str(image)) is False
 
 
+def test_stale_preparation_cancel_does_not_release_new_owner(h):
+    """旧选择框不能取消同类型的新准备权。"""
+    assert h.action('prepare_test', kind='capture').status == 'ok'
+    old_id = h.state.test['transaction_id']
+    assert h.action('cancel_test', transaction_id=old_id).code == 'cancelled'
+    assert h.action('prepare_test', kind='capture').status == 'ok'
+    new_id = h.state.test['transaction_id']
+
+    stale = h.action('cancel_test', transaction_id=old_id)
+
+    assert stale.status == 'error'
+    assert h.state.test['transaction_id'] == new_id
+    assert h.action('cancel_test', transaction_id=new_id).code == 'cancelled'
+
+
+def test_old_selection_cannot_start_new_preparation(h):
+    """旧选择框参数不得启动同文档的新准备事务。"""
+    h.action('prepare_test', kind='capture')
+    old_id = h.state.test['transaction_id']
+    h.action('cancel_test', transaction_id=old_id)
+    h.action('prepare_test', kind='capture')
+    new_id = h.state.test['transaction_id']
+
+    stale = h.action(
+        'select_test', transaction_id=old_id,
+        parameters={'source': 'window', 'target': '记事本'})
+
+    assert stale.status == 'error'
+    assert h.state.test['transaction_id'] == new_id
+    assert h.worker.spawned == []
+
+
 def test_cancel_send_does_not_start_worker(h):
     h.action('prepare_test', kind='notify')
     h.action('select_test', parameters={})
@@ -344,7 +376,7 @@ def test_cancel_not_reaped_still_busy(h):
     h.start_test('capture')
     request = h.worker.spawned[0]
 
-    cancelling = h.action('cancel_test')
+    cancelling = h.action('cancel_test', active_request_id=request.request_id)
 
     assert cancelling.code == 'cancelling'
     assert h.worker.cancelled == [request.request_id]
@@ -494,7 +526,8 @@ def test_notify_entry_busy_during_active_test(h):
 def test_cancel_during_preparation_releases_right(h):
     h.action('prepare_test', kind='capture')
 
-    cancelled = h.action('cancel_test')
+    cancelled = h.action(
+        'cancel_test', transaction_id=h.state.test['transaction_id'])
 
     assert cancelled.code == 'cancelled'
     assert h.state.test is None
@@ -569,7 +602,7 @@ def test_cancel_test_allowed_while_conflict_menu_active(h):
     h.advance(1000)
     assert h.transaction['kind'] == 'conflict'
 
-    cancelling = h.action('cancel_test')
+    cancelling = h.action('cancel_test', active_request_id=request.request_id)
 
     assert cancelling.status == 'ok'
     assert cancelling.code == 'cancelling'

@@ -21,6 +21,10 @@ const target = ref('')
 const hostId = ref('')
 const imagePath = ref('')
 const message = ref('')
+let preparingRequest: Promise<void> | null = null
+let preparationId: string | null = null
+let cancelling = false
+let selecting = false
 
 const test = computed<TestView | null>(() => (
   (props.client.state.value?.test ?? null) as unknown as TestView | null))
@@ -162,6 +166,8 @@ async function begin(): Promise<void> {
   if (current !== null && current.stage === 'preparing') {
     if (current.kind !== props.kind) {
       message.value = '已有测试正在进行，请稍后重试'
+    } else {
+      preparationId = current.transaction_id
     }
     return
   }
@@ -175,6 +181,11 @@ async function begin(): Promise<void> {
     })
     if (reply.status !== 'ok') {
       message.value = prepareMessage(reply.code)
+    } else {
+      const prepared = reply.state.test as TestView | null
+      if (prepared?.stage === 'preparing' && prepared.kind === props.kind) {
+        preparationId = prepared.transaction_id
+      }
     }
   } catch (cause) {
     message.value = cause instanceof BridgeError
@@ -184,7 +195,7 @@ async function begin(): Promise<void> {
 }
 
 onMounted(() => {
-  void begin()
+  preparingRequest = begin()
 })
 
 /** 选择本地图片并校验扩展名。 */
@@ -205,9 +216,10 @@ async function chooseImage(): Promise<void> {
 
 /** 提交当前选择参数；关闭弹窗后由结果弹窗接管。 */
 async function start(): Promise<void> {
-  if (!awaitingParameters.value) {
+  if (selecting || cancelling || !awaitingParameters.value) {
     return
   }
+  selecting = true
   let parameters: Record<string, unknown> = {}
   if (props.kind === 'capture') {
     parameters = { source: source.value, target: target.value.trim() }
@@ -219,7 +231,10 @@ async function start(): Promise<void> {
   }
   message.value = ''
   try {
-    const reply = await props.client.runAction('select_test', { parameters })
+    const reply = await props.client.runAction('select_test', {
+      parameters,
+      transaction_id: preparationId,
+    })
     if (reply.status !== 'ok') {
       message.value = selectMessage(reply.code)
       return
@@ -229,19 +244,38 @@ async function start(): Promise<void> {
     message.value = cause instanceof BridgeError
       ? cause.message
       : '测试启动失败，请稍后重试。'
+  } finally {
+    selecting = false
   }
 }
 
 /** 取消选择：仍持有准备权时释放，否则只关闭本地弹窗。 */
 async function cancel(): Promise<void> {
+  if (cancelling) {
+    return
+  }
+  cancelling = true
+  if (selecting) {
+    message.value = '正在启动测试，请在结果窗口取消。'
+    cancelling = false
+    return
+  }
+  if (preparingRequest !== null) {
+    await preparingRequest
+    preparingRequest = null
+  }
   const current = test.value
   if (current !== null
       && current.stage === 'preparing'
-      && current.kind === props.kind) {
+      && current.kind === props.kind
+      && current.transaction_id === preparationId) {
     try {
-      await props.client.runAction('cancel_test')
+      await props.client.runAction('cancel_test', {
+        transaction_id: preparationId,
+      })
     } catch {
       message.value = '取消失败，请稍后重试'
+      cancelling = false
       return
     }
   }

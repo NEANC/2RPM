@@ -136,6 +136,7 @@ describe('测试选择弹窗', () => {
     expect(select).toHaveLength(1)
     expect(select[0].payload).toEqual({
       parameters: { source: 'adb', target: '127.0.0.1:16384' },
+      transaction_id: 'tx-test',
     })
     expect(mounted.wrapper.find('[data-test-result]').exists()).toBe(true)
     expect(mounted.wrapper.find('[data-test-status]').text())
@@ -161,8 +162,43 @@ describe('测试选择弹窗', () => {
 
     expect(namedActions(mounted.calls, 'select_test')).toHaveLength(0)
     expect(namedActions(mounted.calls, 'cancel_test')).toHaveLength(1)
+    expect(namedActions(mounted.calls, 'cancel_test')[0].payload)
+      .toEqual({ transaction_id: 'tx-test' })
     expect(mounted.wrapper.find('[data-test-dialog="capture"]').exists())
       .toBe(false)
+  })
+
+  it('选择请求在途时关闭按钮不假装已经阻止启动', async () => {
+    let release: (() => void) | undefined
+    const pending = new Promise<void>((resolve) => { release = resolve })
+    const mounted = await mountApp({
+      state: makeState(),
+      onAction: (command) => command.type === 'action'
+        && command.name === 'prepare_test'
+        ? { test: preparing('capture', 'awaiting_parameters') }
+        : null,
+    })
+    const original = mounted.fake.api.dispatch
+    mounted.fake.api.dispatch = async (command) => {
+      if (command.type === 'action' && command.name === 'select_test') {
+        await pending
+      }
+      return original(command)
+    }
+    await openPage(mounted, 'screenshot')
+    await mounted.wrapper.find('button[data-action="capture_test"]')
+      .trigger('click')
+    await settle()
+    const dialog = mounted.wrapper.find('[data-test-dialog="capture"]')
+    await dialog.find('[data-test-target]').setValue('记事本')
+    await dialog.find('[data-test-start]').trigger('click')
+    await dialog.find('[data-test-cancel]').trigger('click')
+
+    expect(dialog.exists()).toBe(true)
+    expect(dialog.text()).toContain('正在启动测试')
+    expect(namedActions(mounted.calls, 'cancel_test')).toHaveLength(0)
+    release?.()
+    await settle()
   })
 
   it('无路径时提示先保存且只能取消', async () => {
@@ -305,6 +341,7 @@ describe('测试选择弹窗', () => {
         host_item_id: 'img2',
         image_path: 'C:\\Pics\\shot.PNG',
       },
+      transaction_id: 'tx-test',
     })
   })
 
@@ -602,6 +639,11 @@ describe('测试结果弹窗', () => {
     expect(dialog.find('[data-test-start]').attributes('disabled'))
       .toBeDefined()
     expect(mounted.wrapper.find('[data-test-result]').exists()).toBe(false)
+
+    await dialog.find('[data-test-cancel]').trigger('click')
+    await settle()
+    expect(namedActions(mounted.calls, 'cancel_test')[0]?.payload)
+      .toEqual({ transaction_id: 'tx-retry' })
   })
 
   it('运行中取消发送 cancel_test', async () => {

@@ -465,6 +465,10 @@ class Harness:
             ack = self.state.acknowledged_seq
         body = dict(payload or {})
         body.update(values)
+        if name == 'select_test' and 'transaction_id' not in body:
+            test = self.state.test
+            if test is not None:
+                body['transaction_id'] = test.get('transaction_id')
         command = self._command(
             'action', document, request_id, acknowledged_seq=ack,
             name=name, payload=body)

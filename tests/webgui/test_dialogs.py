@@ -534,7 +534,9 @@ def test_test_prepare_save_dialog_proceeds(tmp_path):
                 and h.state.test.get('phase') == 'awaiting_parameters')
     assert target.exists()
     assert window.calls[0]['type'] == FileDialog.SAVE
-    started = h.action('select_test', parameters={})
+    started = h.action(
+        'select_test', transaction_id=h.state.test['transaction_id'],
+        parameters={'source': 'window', 'target': '记事本'})
     assert started.status == 'ok'
     assert h.state.test['active'] is True
 

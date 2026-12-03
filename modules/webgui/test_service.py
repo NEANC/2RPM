@@ -243,7 +243,9 @@ class TestService:
         if name == 'select_test':
             return self.select(command)
         if name == 'cancel_test':
-            return self.cancel(request_id)
+            return self.cancel(
+                request_id, transaction_id=command.payload.get('transaction_id'),
+                active_request_id=command.payload.get('active_request_id'))
         if name == 'show_result':
             return self.show_result(request_id)
         if name == 'hide_result':
@@ -544,6 +546,8 @@ class TestService:
         prep = self._preparing
         if prep is None:
             return self._error(request_id, 'no_test')
+        if command.payload.get('transaction_id') != prep.id:
+            return self._error(request_id, 'stale_transaction')
         if command.document != self._session.document_key:
             return self._error(request_id, 'stale_document')
         if prep.phase != AWAITING_PARAMETERS:
@@ -678,20 +682,29 @@ class TestService:
         session.clear_test_image()
         return self._ok(request_id, 'test_started')
 
-    def cancel(self, request_id=''):
+    def cancel(self, request_id='', *, transaction_id=None,
+               active_request_id=None):
         """准备阶段释放准备权；运行阶段只设置取消信号。
 
         Args:
             request_id: 请求标识。
+            transaction_id: 指定准备事务的身份。
+            active_request_id: 指定运行请求身份。
 
         Returns:
             Reply: 取消或回收中结果。
         """
         if self._preparing is not None:
+            if transaction_id != self._preparing.id:
+                return self._error(request_id, 'stale_transaction')
             return self._abort(request_id, 'cancelled', ok=True)
         active = self._active
         if active is None:
             return self._error(request_id, 'no_test')
+        if transaction_id is not None:
+            return self._error(request_id, 'stale_transaction')
+        if active_request_id != active.request.request_id:
+            return self._error(request_id, 'test_stale')
         if not active.cancel_requested:
             active.cancel_requested = True
             self.worker.cancel(active.request.request_id)
