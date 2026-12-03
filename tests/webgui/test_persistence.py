@@ -133,6 +133,25 @@ def test_auto_save_resumes_when_external_conflict_disappears(h):
     assert h.state.dirty is False
 
 
+def test_conflict_recovery_does_not_save_during_transaction(h):
+    """保护事务中磁盘恢复也不得自动写盘。"""
+    original = h.path.read_text(encoding='utf-8')
+    h.edit('log.max_log_files', '17')
+    h.action('save_as')
+    assert h.transaction['phase'] == 'awaiting_path'
+
+    h.external_write(_changed_text(h))
+    h.advance(1000)
+    assert h.state.save_status == 'conflict'
+    h.external_write(original)
+    h.advance(1000)
+    h.advance(500)
+    h.wait_save()
+    assert h.transaction['phase'] == 'awaiting_path'
+    assert h.writes == 0
+    assert h.path.read_text(encoding='utf-8') == original
+
+
 def test_pending_cancel_without_write_in_flight(h):
     before = h.path.read_bytes()
     h.edit('log.max_log_files', '16')

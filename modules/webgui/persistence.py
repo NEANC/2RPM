@@ -197,7 +197,8 @@ class Persistence:
             revision: 登记时的修订号；过期判定按文档身份进行。
         """
         session = self._session
-        if not session.auto_save_enabled or session.has_disk_block():
+        if (not session.auto_save_enabled or session.has_disk_block()
+                or session.transactions.active is not None):
             return
         if document != session.document_key:
             return
