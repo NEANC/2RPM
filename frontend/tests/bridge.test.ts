@@ -55,6 +55,32 @@ afterEach(() => {
 })
 
 describe('桥接客户端', () => {
+  it('拒绝编辑后仍可切换文档并保存新文档', async () => {
+    const calls: BridgeCommand[] = []
+    const newer = state({
+      document: { document_id: 'doc-2', generation: 1 },
+      state_version: 4,
+    })
+    let current = state()
+    const api = {
+      dispatch: async (command: BridgeCommand) => {
+        calls.push(command)
+        return command.type === 'edit'
+          ? { ...replyFor(command, state()), status: 'error', code: 'locked' }
+          : replyFor(command, newer)
+      },
+      poll: async () => ({ state_version: current.state_version, state: current }),
+    }
+    const client = createClient(api)
+    await client.pollOnce()
+    await client.sendEdit(FIELD, '99')
+    current = newer
+    await client.pollOnce()
+    await client.runAction('open')
+    await client.runAction('save')
+    expect(calls.map((command) => command.type)).toEqual(['edit', 'action', 'action'])
+  })
+
   it('两次编辑按序发送且 edit_seq 连续', async () => {
     const calls: BridgeCommand[] = []
     const api = {

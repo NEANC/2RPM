@@ -178,6 +178,9 @@ export function createClient(api: BridgeApi): BridgeClient {
     if (current !== null && next.state_version <= current.state_version) {
       return
     }
+    if (current !== null && !sameDocument(current.document, next.document)) {
+      rejectedEdit = null
+    }
     state.value = next
   }
 
@@ -231,7 +234,7 @@ export function createClient(api: BridgeApi): BridgeClient {
       if (composing.value) {
         throw new BridgeError('composing', COMPOSING_MESSAGE)
       }
-      if (rejectedEdit !== null && name !== 'cancel_transaction') {
+      if (rejectedEdit !== null && !['cancel_transaction', 'open', 'new', 'close', 'save_as'].includes(name)) {
         throw rejectedEdit
       }
       const current = state.value
@@ -248,6 +251,9 @@ export function createClient(api: BridgeApi): BridgeClient {
       }
       const reply = parseReply(await api.dispatch(command))
       applyState(reply.state)
+      if (reply.status === 'ok' && !sameDocument(current.document, reply.state.document)) {
+        rejectedEdit = null
+      }
       return reply
     })
   }
