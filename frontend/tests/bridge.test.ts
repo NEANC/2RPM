@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { BridgeError, createClient, waitForBridge } from '../src/bridge/client'
 import { isDocumentKey } from '../src/bridge/contracts'
-import type { BridgeCommand, FieldRef, Reply, StateView } from '../src/bridge/contracts'
+import type { ActionName, BridgeCommand, FieldRef, Reply, StateView } from '../src/bridge/contracts'
 
 const FIELD: FieldRef = { path: ['log', 'max_log_files'], item_id: null }
 
@@ -55,6 +55,64 @@ afterEach(() => {
 })
 
 describe('桥接客户端', () => {
+  describe.each(['runAction', 'commitAndRun'] as const)('%s 等待编辑 ACK', (entry) => {
+    it.each(
+      (['prepare_test', 'select_test', 'retry_test', 'launch_cli', 'new', 'open', 'close', 'save'] as const)
+        .flatMap((name) => ['新输入', '改回原值', 'IME 开始后结束', '无新输入'].map(
+          (change) => ({ name, change }),
+        )),
+    )('$name：$change', async ({ name, change }) => {
+      const calls: BridgeCommand[] = []
+      let release!: (value: unknown) => void
+      const client = createClient({
+        dispatch: (command: BridgeCommand) => {
+          calls.push(command)
+          if (command.type === 'edit' && command.edit_seq === 1) {
+            return new Promise((resolve) => { release = resolve })
+          }
+          return Promise.resolve(command.type === 'edit'
+            ? editReply(command, command.raw as string)
+            : replyFor(command, state()))
+        },
+        poll: async () => ({ state_version: 1, state: state() }),
+      })
+      await client.pollOnce()
+      const edit = client.sendEdit(FIELD, '30')
+      const action = entry === 'runAction'
+        ? client.runAction(name)
+        : client.commitAndRun(name, {}, [{ commit: async () => { await edit } }])
+      const outcome = action.then(() => null, (cause: unknown) => cause)
+      await Promise.resolve()
+      expect(calls.map((command) => command.type)).toEqual(['edit'])
+
+      const laterEdits: Promise<Reply>[] = []
+      if (change === '新输入' || change === '改回原值') {
+        laterEdits.push(client.sendEdit(FIELD, '40'))
+        if (change === '改回原值') {
+          laterEdits.push(client.sendEdit(FIELD, '30'))
+        }
+      } else if (change === 'IME 开始后结束') {
+        client.composing.value = true
+        client.composing.value = false
+      }
+      release(editReply(calls[0], '30'))
+      await edit
+      const error = await outcome
+      await Promise.all(laterEdits)
+      const actions = () => calls.filter((command) => command.type === 'action')
+      if (name !== 'save' && change !== '无新输入') {
+        expect(error).toBeInstanceOf(BridgeError)
+        expect(error).toMatchObject({ code: 'input_changed' })
+        expect(actions()).toHaveLength(0)
+        await client.runAction(name as ActionName)
+      } else {
+        expect(error).toBeNull()
+      }
+      expect(actions()).toHaveLength(1)
+      expect(actions()[0]).toMatchObject({ name })
+    })
+  })
+
   it('拒绝编辑后仍可切换文档并保存新文档', async () => {
     const calls: BridgeCommand[] = []
     const newer = state({

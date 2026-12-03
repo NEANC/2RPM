@@ -1,4 +1,4 @@
-import { computed, ref, type ComputedRef, type Ref } from 'vue'
+import { computed, ref, watch, type ComputedRef, type Ref } from 'vue'
 
 import { isDocumentKey } from './contracts'
 import type {
@@ -142,6 +142,16 @@ export function createClient(api: BridgeApi): BridgeClient {
   let timer: ReturnType<typeof setInterval> | null = null
   let pollInFlight = false
   let rejectedEdit: BridgeError | null = null
+  let inputGeneration = 0
+
+  watch(composing, () => { inputGeneration += 1 }, { flush: 'sync' })
+
+  function checkActionInput(name: ActionName, generation: number): void {
+    if (generation !== inputGeneration
+        && ['prepare_test', 'select_test', 'retry_test', 'launch_cli', 'new', 'open', 'close'].includes(name)) {
+      throw new BridgeError('input_changed', '输入已变化，请重新发起操作。')
+    }
+  }
 
   function enqueue<T>(job: () => Promise<T>): Promise<T> {
     const run = queue.then(job, job)
@@ -200,6 +210,7 @@ export function createClient(api: BridgeApi): BridgeClient {
         new BridgeError('not_ready', '桥接尚未返回初始状态'))
     }
     const document = currentDocument()
+    inputGeneration += 1
     pendingEdits.value += 1
     const job = enqueue(async () => {
       if (!sameDocument(document, currentDocument())) {
@@ -235,7 +246,9 @@ export function createClient(api: BridgeApi): BridgeClient {
     if (composing.value) {
       return Promise.reject(new BridgeError('composing', COMPOSING_MESSAGE))
     }
+    const generation = inputGeneration
     return enqueue(async () => {
+      checkActionInput(name, generation)
       if (composing.value) {
         throw new BridgeError('composing', COMPOSING_MESSAGE)
       }
@@ -271,8 +284,10 @@ export function createClient(api: BridgeApi): BridgeClient {
     if (composing.value) {
       throw new BridgeError('composing', COMPOSING_MESSAGE)
     }
+    const generation = inputGeneration
     for (const draft of drafts) {
       await draft.commit()
+      checkActionInput(name, generation)
     }
     return runAction(name, payload)
   }
