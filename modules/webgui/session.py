@@ -300,6 +300,24 @@ class Session:
             return None
         return copy.deepcopy(values[index])
 
+    def check_image_choice(self, command, selection=None):
+        """在消费者中校验上传准备身份，复验成功后才登记图片。"""
+        test = self._test
+        if self._transactions.locked or test is None:
+            return False
+        if (test['kind'] != 'upload'
+                or test['phase'] != 'awaiting_parameters'
+                or test['transaction_id'] != command.transaction_id
+                or command.document != self._key
+                or command.revision != self._revision
+                or test['revision'] != command.revision
+                or test['document'] != {
+                    'document_id': command.document.document_id,
+                    'generation': command.document.generation,
+                }):
+            return False
+        return selection is None or self.register_test_image(selection)
+
     def register_test_image(self, path):
         """登记本会话选择的上传图片，只接受绝对路径与允许的图片后缀。
 

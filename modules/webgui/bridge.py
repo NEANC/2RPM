@@ -75,14 +75,12 @@ def _default_choose_image():
 class Bridge:
     """网页唯一可见的 Python 能力，不提供窗口、路径或通用执行。"""
 
-    def __init__(self, dispatcher, resources=None, image_chooser=None,
-                 image_registrar=None):
+    def __init__(self, dispatcher, resources=None, image_chooser=None):
         self._dispatcher = dispatcher
         self._resources = resources
         self._image_chooser = image_chooser
-        self._image_registrar = image_registrar
 
-    def choose_image(self):
+    def choose_image(self, context=None):
         """用受限图片选择器返回本地图片路径，异常或取消返回 None。
 
         Returns:
@@ -92,18 +90,24 @@ class Bridge:
             self._image_chooser if self._image_chooser is not None
             else _default_choose_image)
         try:
+            if not isinstance(context, dict) or _contains_oversized_string(context):
+                return None
+            command = parse_command({
+                **context, 'type': 'confirm', 'request_id': 'choose-image',
+                'choice': 'choose-image',
+            })
+            if self._dispatcher.check_image_choice(command) is not True:
+                return None
             selection = chooser()
         except Exception:
             return None
         if type(selection) is not str or not selection.strip():
             return None
-        if self._image_registrar is None:
-            return selection
         try:
-            registered = self._image_registrar(selection)
+            registered = self._dispatcher.check_image_choice(command, selection)
         except Exception:
             return None
-        if not registered:
+        if registered is not True:
             return None
         return selection
 

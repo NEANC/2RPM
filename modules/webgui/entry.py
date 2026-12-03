@@ -373,9 +373,7 @@ def _run_gui(config_path):
         dispatcher = Dispatcher(session)
         transport.on_reaped = dispatcher.post
         dialogs.bind(session, dispatcher.post)
-        bridge = Bridge(
-            dispatcher, resources,
-            image_registrar=session.register_test_image)
+        bridge = Bridge(dispatcher, resources)
         try:
             started = Host(session, resources).run(bridge)
         finally:

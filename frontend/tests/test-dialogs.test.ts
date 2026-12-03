@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type {
   BridgeCommand,
@@ -279,6 +279,7 @@ describe('测试选择弹窗', () => {
   })
 
   it('上传按顺序列出图床，校验图片并发送精确参数', async () => {
+    const chooseImage = vi.fn(async () => 'C:\\Pics\\shot.PNG')
     const onAction: FakeActionOverride = (command) => {
       if (command.type !== 'action') {
         return null
@@ -294,7 +295,7 @@ describe('测试选择弹窗', () => {
     const mounted = await mountApp({
       state: makeState(),
       onAction,
-      chooseImage: async () => 'C:\\Pics\\shot.PNG',
+      chooseImage,
     })
     await openPage(mounted, 'screenshot')
     await mounted.wrapper.find('button[data-action="upload_test"]')
@@ -318,6 +319,11 @@ describe('测试选择弹窗', () => {
     await dialog.find('[data-test-image-button]').trigger('click')
     await settle()
     expect(dialog.find('[data-test-image]').text()).toContain('shot.PNG')
+    expect(chooseImage).toHaveBeenCalledWith({
+      transaction_id: 'tx-test',
+      document: mounted.fake.current().document,
+      revision: mounted.fake.current().revision,
+    })
     expect(dialog.find('[data-test-start]').attributes('disabled'))
       .toBeUndefined()
 

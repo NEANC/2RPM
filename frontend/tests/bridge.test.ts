@@ -55,6 +55,35 @@ afterEach(() => {
 })
 
 describe('桥接客户端', () => {
+  it.each(['取消', '替换事务', '切换文档', '修改修订'])('选择图片期间%s丢弃迟到结果', async (change) => {
+    let release!: (value: unknown) => void
+    const initial = state()
+    const test = {
+      kind: 'upload', phase: 'awaiting_parameters', transaction_id: 'upload-1',
+      document: initial.document, revision: 0,
+    }
+    let current = state({ test })
+    const client = createClient({
+      dispatch: async (command) => replyFor(command, current),
+      poll: async () => ({ state_version: current.state_version, state: current }),
+      choose_image: () => new Promise((resolve) => { release = resolve }),
+    })
+    await client.pollOnce()
+    const pending = client.chooseImage()
+    current = state({
+      state_version: 2,
+      test: change === '取消' ? null : {
+        ...test,
+        transaction_id: change === '替换事务' ? 'upload-2' : test.transaction_id,
+        document: { ...initial.document, generation: change === '切换文档' ? 2 : 1 },
+        revision: change === '修改修订' ? 1 : 0,
+      },
+    })
+    await client.pollOnce()
+    release('C:\\Pics\\old.png')
+    expect(await pending).toBeNull()
+  })
+
   describe.each(['runAction', 'commitAndRun'] as const)('%s 等待编辑 ACK', (entry) => {
     it.each(
       (['prepare_test', 'select_test', 'retry_test', 'launch_cli', 'new', 'open', 'close', 'save'] as const)

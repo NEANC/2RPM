@@ -184,55 +184,52 @@ def test_bridge_only_exposes_control_surface():
     assert public == {'dispatch', 'poll', 'preview', 'choose_image'}
 
 
-def test_choose_image_returns_selected_path():
-    bridge = Bridge(FakeDispatcher(), image_chooser=lambda: 'C:\\图片\\shot.png')
-
-    assert bridge.choose_image() == 'C:\\图片\\shot.png'
+def _image_bridge(h, chooser):
+    """创建绑定真实上传准备事务的桥接。"""
+    h.action('prepare_test', kind='upload')
+    test = h.state.test
+    context = {key: test[key] for key in (
+        'transaction_id', 'document', 'revision')}
+    return Bridge(h.dispatcher, image_chooser=chooser), context
 
 
 @pytest.mark.parametrize('value', (None, '', '   ', 3, ['a']))
-def test_choose_image_rejects_empty_or_non_string(value):
-    bridge = Bridge(FakeDispatcher(), image_chooser=lambda: value)
+def test_choose_image_rejects_empty_or_non_string(h, value):
+    bridge, context = _image_bridge(h, lambda: value)
 
-    assert bridge.choose_image() is None
+    assert bridge.choose_image(context) is None
 
 
-def test_choose_image_contains_chooser_failure():
+def test_choose_image_contains_chooser_failure(h):
     def fail():
         raise RuntimeError('chooser failed')
 
-    bridge = Bridge(FakeDispatcher(), image_chooser=fail)
+    bridge, context = _image_bridge(h, fail)
 
-    assert bridge.choose_image() is None
-
-
-def test_choose_image_registers_selection():
-    registered = []
-    bridge = Bridge(
-        FakeDispatcher(), image_chooser=lambda: 'C:\\图片\\shot.png',
-        image_registrar=lambda path: registered.append(path) or True)
-
-    assert bridge.choose_image() == 'C:\\图片\\shot.png'
-    assert registered == ['C:\\图片\\shot.png']
+    assert bridge.choose_image(context) is None
 
 
-def test_choose_image_returns_none_when_registration_rejected():
-    bridge = Bridge(
-        FakeDispatcher(), image_chooser=lambda: 'C:\\图片\\shot.png',
-        image_registrar=lambda _path: False)
+def test_choose_image_registers_selection(h):
+    bridge, context = _image_bridge(h, lambda: 'C:\\图片\\shot.png')
 
-    assert bridge.choose_image() is None
+    assert bridge.choose_image(context) == 'C:\\图片\\shot.png'
+    assert h.session.test_image_registered('C:\\图片\\shot.png')
 
 
-def test_choose_image_contains_registrar_failure():
+def test_choose_image_returns_none_when_registration_rejected(h):
+    bridge, context = _image_bridge(h, lambda: 'C:\\图片\\shot.gif')
+
+    assert bridge.choose_image(context) is None
+
+
+def test_choose_image_contains_registrar_failure(h, monkeypatch):
     def fail(_path):
         raise RuntimeError('registrar failed')
 
-    bridge = Bridge(
-        FakeDispatcher(), image_chooser=lambda: 'C:\\图片\\shot.png',
-        image_registrar=fail)
+    bridge, context = _image_bridge(h, lambda: 'C:\\图片\\shot.png')
+    monkeypatch.setattr(h.session, 'register_test_image', fail)
 
-    assert bridge.choose_image() is None
+    assert bridge.choose_image(context) is None
 
 
 def test_preview_returns_only_registered_ids():

@@ -20,12 +20,14 @@ export const COMPOSING_MESSAGE = '请先完成输入'
 export const BRIDGE_MISSING_MESSAGE = '无法连接本地桥接（等待超时），界面功能不可用。请重新启动 2RPM 配置。'
 export const BRIDGE_READY_TIMEOUT_MS = 5000
 
+type ImageChoiceContext = Pick<ConfirmPayload, 'transaction_id' | 'document' | 'revision'>
+
 interface BridgeApi {
   dispatch(command: BridgeCommand): Promise<unknown>
   poll(afterVersion: number): Promise<unknown>
   preview?(previewId: string): Promise<unknown>
-  chooseImage?(): Promise<unknown>
-  choose_image?(): Promise<unknown>
+  chooseImage?(context: ImageChoiceContext): Promise<unknown>
+  choose_image?(context: ImageChoiceContext): Promise<unknown>
 }
 
 export interface CommittableDraft {
@@ -329,11 +331,29 @@ export function createClient(api: BridgeApi): BridgeClient {
 
   async function chooseImage(): Promise<string | null> {
     const method = api.choose_image ?? api.chooseImage
-    if (typeof method !== 'function') {
+    const test = state.value?.test
+    if (typeof method !== 'function' || test?.kind !== 'upload'
+        || test.phase !== 'awaiting_parameters'
+        || typeof test.transaction_id !== 'string' || !test.transaction_id
+        || typeof test.revision !== 'number' || !isDocumentKey(test.document)) {
       return null
     }
+    const context = {
+      transaction_id: test.transaction_id,
+      document: { ...test.document },
+      revision: test.revision,
+    }
     try {
-      const value = await method.call(api)
+      const value = await method.call(api, context)
+      const current = state.value?.test
+      if (current?.transaction_id !== context.transaction_id
+          || current.phase !== 'awaiting_parameters'
+          || current.revision !== context.revision
+          || !isDocumentKey(current.document)
+          || current.document.document_id !== context.document.document_id
+          || current.document.generation !== context.document.generation) {
+        return null
+      }
       return typeof value === 'string' && value !== '' ? value : null
     } catch {
       return null

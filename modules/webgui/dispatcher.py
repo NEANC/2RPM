@@ -39,6 +39,15 @@ class _ClockAdvance:
         self.milliseconds = milliseconds
 
 
+class _ImageChoice:
+    """内部图片选择校验事件，不执行原生选择器。"""
+
+    def __init__(self, context, selection):
+        """保存不可变准备身份及可选选择结果。"""
+        self.context = context
+        self.selection = selection
+
+
 class _Job:
     """队列任务：命令、内部事件或快照请求。"""
 
@@ -176,6 +185,9 @@ class Dispatcher:
             job.result = self._session.state_view()
         elif isinstance(job.event, DialogCompleted):
             job.result = self._session.dialog_completed(job.event)
+        elif isinstance(job.event, _ImageChoice):
+            job.result = self._session.check_image_choice(
+                job.event.context, job.event.selection)
         elif isinstance(job.event, TestResult):
             job.result = self._session.apply_test_reaped(job.event)
         elif job.event is None:
@@ -191,6 +203,19 @@ class Dispatcher:
             bool: 调度器未关闭并成功入队时为 True。
         """
         return self._enqueue(_Job(event=event))
+
+    def check_image_choice(self, context, selection=None):
+        """串行检查或登记，超时取消尚未开始的任务以避免迟到登记。"""
+        job = _Job(event=_ImageChoice(context, selection))
+        if not self._enqueue(job):
+            return False
+        if not self._wait(job):
+            with self._lock:
+                if not job.started and not job.done.is_set():
+                    job.cancelled = True
+                    return False
+            job.done.wait()
+        return job.result is True
 
     def submit(self, command):
         """解析并入队一条桥接命令，等待消费者处理完成。
