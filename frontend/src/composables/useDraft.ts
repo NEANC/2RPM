@@ -41,11 +41,21 @@ export function useDraft(field: FieldRef, client: BridgeClient): Draft {
   let pending: Promise<void> | null = null
   let lastSent: InputValue | null = null
   let lastAcked: InputValue | null = null
+  let document = client.state.value?.document ?? null
 
   watch(() => client.state.value, (next) => {
     if (next === null || !(key in next.raw)) {
       return
     }
+    if (document !== null && (document.document_id !== next.document.document_id
+        || document.generation !== next.document.generation)) {
+      localVersion = 0
+      ackedVersion = 0
+      lastSent = null
+      lastAcked = null
+      pending = null
+    }
+    document = next.document
     // 本地输入版本高于已确认版本时不替换控件值，避免晚到响应覆盖。
     if (localVersion > ackedVersion) {
       return
@@ -61,6 +71,11 @@ export function useDraft(field: FieldRef, client: BridgeClient): Draft {
     lastSent = raw
     const job = client.sendEdit(field, raw).then(
       (reply) => {
+        if (client.state.value === null
+            || client.state.value.document.document_id !== reply.state.document.document_id
+            || client.state.value.document.generation !== reply.state.document.generation) {
+          return
+        }
         if (reply.status === 'ok') {
           ackedVersion = Math.max(ackedVersion, version)
           lastAcked = raw

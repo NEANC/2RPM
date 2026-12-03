@@ -120,6 +120,35 @@ describe('草稿与输入确认', () => {
     expect((input.element as HTMLInputElement).value).toBe('12')
   })
 
+  it('旧文档编辑回复不会回填到已切换的文档', async () => {
+    let release: ((reply: unknown) => void) | null = null
+    let current = state()
+    const dispatch = vi.fn((command: BridgeCommand) =>
+      new Promise((resolve) => { release = resolve }))
+    const wrapper = await mountApp({
+      dispatch,
+      poll: async () => ({ state_version: current.state_version, state: current }),
+    })
+    const input = numberInput(wrapper)
+
+    await input.setValue('99')
+    await flushPromises()
+    current = state({
+      document: { document_id: 'doc-2', generation: 1 },
+      state_version: 3,
+      raw: { 'log.max_log_files': '42' },
+    })
+    await new Promise((resolve) => setTimeout(resolve, 260))
+    await flushPromises()
+    release!(replyFor(dispatch.mock.calls[0][0] as BridgeCommand, state({
+      state_version: 2,
+      acknowledged_seq: 1,
+      raw: { 'log.max_log_files': '09' },
+    })))
+    await flushPromises()
+    expect((input.element as HTMLInputElement).value).toBe('42')
+  })
+
   it('切换页面保留草稿与选区', async () => {
     const dispatch = vi.fn(async (command: BridgeCommand) =>
       replyFor(command, state({
