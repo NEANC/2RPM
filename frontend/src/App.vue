@@ -369,7 +369,13 @@ async function onConfirm(choice: string): Promise<void> {
   if (active === null || client.value === null) {
     return
   }
-  await client.value.confirm(active, choice)
+  shellNotice.value = ''
+  try {
+    await client.value.confirm(active, choice)
+  } catch (cause) {
+    shellNotice.value = cause instanceof BridgeError
+      ? cause.message : '操作未完成，请稍后重试。'
+  }
 }
 
 /** 关闭结果弹窗只隐藏，不取消正在执行的测试。 */
@@ -384,7 +390,13 @@ async function onTestConfirm(choice: string): Promise<void> {
   if (active === null || client.value === null) {
     return
   }
-  await client.value.confirm(active, choice)
+  shellNotice.value = ''
+  try {
+    await client.value.confirm(active, choice)
+  } catch (cause) {
+    shellNotice.value = cause instanceof BridgeError
+      ? cause.message : '操作未完成，请稍后重试。'
+  }
 }
 
 /** 处理启动 CLI 的规范化差异确认，并反馈创建结果。 */

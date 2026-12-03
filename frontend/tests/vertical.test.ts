@@ -223,6 +223,31 @@ describe('最小纵向链路', () => {
     expect(confirm.revision).toBe(1)
   })
 
+  it('确认保存被输入拒绝拦截时显示明确提示', async () => {
+    const closeState = state({
+      state_version: 2,
+      dirty: true,
+      save_status: 'dirty',
+      transaction: transaction(),
+    })
+    const dispatch = vi.fn(async (command: BridgeCommand) => command.type === 'edit'
+      ? { ...replyFor(command, closeState), status: 'error', code: 'locked' }
+      : replyFor(command, closeState))
+    const wrapper = await mountApp({
+      dispatch,
+      poll: async () => ({ state_version: 2, state: closeState }),
+    })
+    await numberInput(wrapper).setValue('99')
+    await flushPromises()
+    const save = wrapper.find('.modal').findAll('button')
+      .find((button) => button.text() === '保存并退出')
+    expect(save).toBeDefined()
+    await save!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('输入未被后端接受，请重试。')
+    expect(dispatch.mock.calls.map(([command]) => command.type)).toEqual(['edit'])
+  })
+
   it('不绘制窗口按钮与拖动区，状态栏独占一行', async () => {
     const wrapper = await mountApp({
       dispatch: async (command) => replyFor(command, state()),
