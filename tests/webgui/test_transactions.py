@@ -564,6 +564,23 @@ def test_external_change_during_test_confirmation_records_only(h):
     assert h.writes == 0
 
 
+def test_cancel_close_preserves_real_running_test_until_reaped(h):
+    """取消关闭后外部变更不得在回收前替换活动测试的文档。"""
+    h.start_test('capture')
+    request = h.session.test_service.request
+    assert h.action('close').code == 'test_required'
+    h.external_write(_changed_text(h))
+    h.advance(1000)
+
+    assert h.answer('cancel').code == 'cancelled'
+    assert h.session.document_key == request.document
+    assert h.session.test_service.active is True
+    assert h.state.test['active'] is True
+    assert h.session.exit_requested is False
+    h.reap('success')
+    assert h.state.test['result']['status'] == 'success'
+
+
 def test_reload_stops_original_operation(h):
     h.action('set_preferences', auto_save=False)
     h.edit('log.max_log_files', '16')

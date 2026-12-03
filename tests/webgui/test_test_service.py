@@ -821,12 +821,13 @@ def test_reaped_after_external_reload_does_not_commit(h):
     h.external_write(_changed_text(h))
     h.advance(1000)
 
-    assert h.session.document_key != request.document
+    assert h.session.document_key == request.document
     assert h.state.test['active'] is True
     h.reap('success', preview_id='preview-old')
 
-    assert h.state.test is None
-    assert _notice_codes(h.state) == ['test_stale']
+    assert h.state.test['result']['status'] == 'success'
+    h.advance(1000)
+    assert h.session.document_key != request.document
 
 
 def test_first_save_aborts_while_saving(h_new, monkeypatch):

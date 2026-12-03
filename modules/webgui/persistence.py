@@ -315,23 +315,28 @@ class Persistence:
         if session.transactions.active is not None:
             self._record_external(current)
             return
-        self._observed_fingerprint = current
         if current is None:
+            self._observed_fingerprint = current
             session.mark_unreadable()
             return
         try:
             document = read_document(path)
         except ConfigReadError:
+            self._observed_fingerprint = current
             session.mark_unreadable()
             return
         if document.fingerprint == session.baseline_fingerprint:
+            self._observed_fingerprint = current
             session.clear_disk_issues()
             self.reschedule()
             return
         if (session.dirty
                 or is_incomplete(session.draft_document.tree)):
+            self._observed_fingerprint = current
             session.clear_disk_issues()
             session.mark_conflict()
+        elif session.test_service.active:
+            return
         else:
             session.adopt_external(document)
 
