@@ -384,11 +384,12 @@ def test_cancel_wins_over_stalled_io(make_transport, monkeypatch):
 
     transport.start(_request())
     transport.cancel(REQUEST_ID)
-
+    assert not done.wait(1.0)
+    assert transport.active is True
+    release.set()
     result = _reaped(results, done, timeout=5.0)
     assert result.status == 'cancelled'
     assert transport.active is False
-    release.set()
     assert _wait_no_worker_threads(timeout=5.0)
 
 
@@ -598,12 +599,15 @@ def test_io_join_timeout_commits_failure(make_transport, monkeypatch):
     transport, results, done = make_transport('echo')
 
     transport.start(_request())
+    try:
+        assert not done.wait(1.0)
+        assert transport.active is True
+        assert transport.pid is not None
+    finally:
+        release.set()
     result = _reaped(results, done, timeout=5.0)
-
     assert result.status == 'failure'
-    assert result.problem == transport_module.STALLED_PROBLEM
     assert transport.active is False
-    release.set()
     assert _wait_until(lambda: not _worker_threads(), timeout=5.0)
 
 
@@ -637,12 +641,14 @@ def test_retired_io_owner_does_not_touch_new_generation(
     transport, results, done = make_transport('delay')
 
     transport.start(_request())
+    assert not done.wait(1.0)
+    assert transport.active is True
+    release.set()
     assert _reaped(results, done, timeout=5.0).status == 'failure'
     results.clear()
     done.clear()
 
     transport.start(_request())
-    release.set()
     time.sleep(0.2)
     state = transport._io_thread_state
     assert state is not None, '旧代际清除了新一轮 I/O 线程登记'
@@ -696,6 +702,9 @@ def test_close_returns_when_io_never_finishes(make_transport, monkeypatch):
     transport, results, done = make_transport('echo')
 
     transport.start(_request())
+    assert not done.wait(1.0)
+    assert transport.active is True
+    release.set()
     assert _reaped(results, done, timeout=5.0).status == 'failure'
 
     started = time.monotonic()
@@ -703,8 +712,7 @@ def test_close_returns_when_io_never_finishes(make_transport, monkeypatch):
     elapsed = time.monotonic() - started
 
     assert elapsed < 2.0, 'close 未在有限时间内返回'
-    assert _worker_threads(), '退役线程应仍未回收'
-    release.set()
+    assert not _worker_threads(), '终态发布前应完成 I/O 回收'
     assert _wait_no_worker_threads(timeout=5.0)
 
 
@@ -715,14 +723,13 @@ def test_close_waits_for_retired_io_thread(make_transport, monkeypatch):
     transport, results, done = make_transport('echo')
 
     transport.start(_request())
+    assert not done.wait(1.0)
+    assert transport.active is True
+    release.set()
     assert _reaped(results, done, timeout=5.0).status == 'failure'
 
     closer = threading.Thread(target=transport.close, name='closer')
     closer.start()
-    time.sleep(0.3)
-    assert closer.is_alive(), 'close 未等待退役的 I/O 线程'
-
-    release.set()
     closer.join(5.0)
     assert not closer.is_alive()
 

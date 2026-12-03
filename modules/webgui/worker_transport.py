@@ -574,8 +574,11 @@ class WorkerTransport:
                 continue
         io_thread.join(timeout=IO_JOIN_TIMEOUT)
         if io_thread.is_alive():
+            self._cancel_io()
             io_thread.join(timeout=STALLED_RECHECK_SECONDS)
         stalled = io_thread.is_alive()
+        if stalled:
+            io_thread.join()
         with self._lock:
             frames = list(self._frames)
             io_failed = self._io_failed
