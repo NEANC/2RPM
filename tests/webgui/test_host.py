@@ -750,6 +750,19 @@ def test_entry_list_windows_action_reaches_production(tmp_path, monkeypatch):
     assert isinstance(reply.state.page_data['windows'], list)
 
 
+def test_entry_open_external_reaches_system_browser(tmp_path, monkeypatch):
+    """生产会话的外链动作交给系统浏览器。"""
+    opened = []
+    monkeypatch.setattr(entry, '_open_url', opened.append, raising=False)
+    session = _production_session(tmp_path, monkeypatch)
+
+    reply = _drive_action(
+        session, 'open_external', {'url': 'https://example.com/guide'})
+
+    assert reply.code == 'opened'
+    assert opened == ['https://example.com/guide']
+
+
 def test_entry_list_windows_deduplicates_via_production_session(
         tmp_path, monkeypatch):
     """可控 Win32 替身下生产会话只保留可见非空标题并去重。"""

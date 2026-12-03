@@ -10,6 +10,7 @@ import secrets
 import shutil
 import sys
 import tempfile
+import webbrowser
 from ctypes import wintypes
 from pathlib import Path
 
@@ -320,6 +321,12 @@ def _open_directory(directory):
     os.startfile(str(path))
 
 
+def _open_url(url):
+    """把已校验的外部链接交给系统默认浏览器。"""
+    if not webbrowser.open(url):
+        raise OSError('无法打开浏览器')
+
+
 def _create_session(document, resources, test_worker=None, dialogs=None):
     """用与资源登记相同的会话目录创建图形会话。
 
@@ -336,6 +343,7 @@ def _create_session(document, resources, test_worker=None, dialogs=None):
         document, program_dir=get_program_directory(),
         session_dir=resources.preview_root, test_worker=test_worker,
         dialogs=dialogs, directory_opener=_open_directory,
+        url_opener=_open_url,
         window_lister=_list_window_titles)
 
 
