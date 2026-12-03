@@ -476,15 +476,13 @@ def test_select_path_writes_directory_field(dialog_harness, tmp_path):
 
 
 def test_select_monitor_file_updates_target_and_parent_cwd(dialog_harness):
-    """主动选择新程序文件时同步更新目标与其工作目录。"""
+    """启动工作目录为空时选择程序文件同步补齐其父目录。"""
     h = dialog_harness
     window = GatedWindow(None)
     _replace_dialogs(h, window)
     h.action('set_preferences', auto_save=False)
     h.edit('monitor.mode', 'launch')
-    assert h.action('monitor_target_kind', kind='file',
-                    target='C:\\Old\\app.exe').code == 'applied'
-    assert h.draft_tree['monitor']['launch']['cwd'] == 'C:\\Old'
+    assert h.draft_tree['monitor']['launch']['cwd'] in (None, '')
 
     opened = h.action('select_path', purpose='file', field={
         'path': ['monitor', 'target'], 'item_id': None})
@@ -495,6 +493,48 @@ def test_select_monitor_file_updates_target_and_parent_cwd(dialog_harness):
     assert reply.code == 'applied'
     assert h.draft_tree['monitor']['target'] == 'C:\\New\\app.exe'
     assert h.draft_tree['monitor']['launch']['cwd'] == 'C:\\New'
+
+
+@pytest.mark.parametrize('mode', ['watch', 'launch'])
+def test_select_monitor_file_preserves_custom_cwd(dialog_harness, mode):
+    """已有自定义工作目录不因重新选文件而被覆盖。"""
+    h = dialog_harness
+    window = GatedWindow(None)
+    _replace_dialogs(h, window)
+    h.action('set_preferences', auto_save=False)
+    h.edit('monitor.mode', mode)
+    h.session._draft.tree['monitor']['launch']['cwd'] = 'D:\\Custom'
+    opened = h.action('select_path', purpose='file', field={
+        'path': ['monitor', 'target'], 'item_id': None})
+    assert opened.code == 'path_required'
+    assert window.opened.wait(5.0)
+
+    reply = h.field_pick('C:\\New\\app.exe')
+
+    assert reply.code == 'applied'
+    assert h.draft_tree['monitor']['target'] == 'C:\\New\\app.exe'
+    assert h.draft_tree['monitor']['launch']['cwd'] == 'D:\\Custom'
+
+
+def test_select_monitor_file_preserves_legacy_cwd_matching_parent(
+        dialog_harness):
+    """旧配置显式工作目录即使等于目标父目录也不应被重写。"""
+    h = dialog_harness
+    window = GatedWindow(None)
+    _replace_dialogs(h, window)
+    h.action('set_preferences', auto_save=False)
+    h.edit('monitor.mode', 'launch')
+    h.edit('monitor.target', 'C:\\Old\\app.exe')
+    h.session._draft.tree['monitor']['launch']['cwd'] = 'C:\\Old'
+
+    opened = h.action('select_path', purpose='file', field={
+        'path': ['monitor', 'target'], 'item_id': None})
+    assert opened.code == 'path_required'
+    assert window.opened.wait(5.0)
+    reply = h.field_pick('C:\\New\\app.exe')
+
+    assert reply.code == 'applied'
+    assert h.draft_tree['monitor']['launch']['cwd'] == 'C:\\Old'
 
 
 @pytest.mark.parametrize('selection', [True, 5, ['C:\\Tools\\demo.exe']])

@@ -1382,10 +1382,13 @@ class Session:
                 return self._reject_monitor_target(request_id)
             if target.kind != 'file':
                 return self._reject_monitor_target(request_id)
-            cwd_path = ('monitor', 'launch', 'cwd')
-            changes.append(Change(
-                cwd_path, _lookup(self._draft.tree, cwd_path),
-                ntpath.dirname(target.value), 'set'))
+            if mode == 'launch':
+                cwd_path = ('monitor', 'launch', 'cwd')
+                current_cwd = _lookup(self._draft.tree, cwd_path)
+                if current_cwd in (None, ''):
+                    changes.append(Change(
+                        cwd_path, current_cwd,
+                        ntpath.dirname(target.value), 'set'))
         return self._commit_changes(
             request_id, changes)
 
