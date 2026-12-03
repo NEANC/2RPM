@@ -1371,10 +1371,23 @@ class Session:
         else:
             tree_path = pick['list_path'] + (pick['index'],
                                              resolved.item_field)
+        changes = [Change(tree_path, _lookup(self._draft.tree, tree_path),
+                          selection, 'set')]
+        if tree_path == ('monitor', 'target'):
+            mode = _lookup(self._draft.tree, ('monitor', 'mode'))
+            try:
+                target = resolve_monitor_target(
+                    mode, selection, self._target_config_dir())
+            except (ValueError, TypeError, OSError):
+                return self._reject_monitor_target(request_id)
+            if target.kind != 'file':
+                return self._reject_monitor_target(request_id)
+            cwd_path = ('monitor', 'launch', 'cwd')
+            changes.append(Change(
+                cwd_path, _lookup(self._draft.tree, cwd_path),
+                ntpath.dirname(target.value), 'set'))
         return self._commit_changes(
-            request_id,
-            (Change(tree_path, _lookup(self._draft.tree, tree_path),
-                    selection, 'set'),))
+            request_id, changes)
 
     def _list_windows(self, command):
         """枚举可见窗口标题，去重并过滤空串。

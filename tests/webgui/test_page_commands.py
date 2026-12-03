@@ -475,6 +475,28 @@ def test_select_path_writes_directory_field(dialog_harness, tmp_path):
     assert written.state.revision == 1
 
 
+def test_select_monitor_file_updates_target_and_parent_cwd(dialog_harness):
+    """主动选择新程序文件时同步更新目标与其工作目录。"""
+    h = dialog_harness
+    window = GatedWindow(None)
+    _replace_dialogs(h, window)
+    h.action('set_preferences', auto_save=False)
+    h.edit('monitor.mode', 'launch')
+    assert h.action('monitor_target_kind', kind='file',
+                    target='C:\\Old\\app.exe').code == 'applied'
+    assert h.draft_tree['monitor']['launch']['cwd'] == 'C:\\Old'
+
+    opened = h.action('select_path', purpose='file', field={
+        'path': ['monitor', 'target'], 'item_id': None})
+    assert opened.code == 'path_required'
+    assert window.opened.wait(5.0)
+    reply = h.field_pick('C:\\New\\app.exe')
+
+    assert reply.code == 'applied'
+    assert h.draft_tree['monitor']['target'] == 'C:\\New\\app.exe'
+    assert h.draft_tree['monitor']['launch']['cwd'] == 'C:\\New'
+
+
 @pytest.mark.parametrize('selection', [True, 5, ['C:\\Tools\\demo.exe']])
 def test_select_path_invalid_selection_type_is_invalid_field(
         dialog_harness, selection, tmp_path):
