@@ -159,6 +159,33 @@ def test_normalization_requires_safe_confirmation(h):
     assert h.total_writes == 0
 
 
+def test_launch_confirmation_is_not_taken_by_test_preparation(h):
+    """待确认的 CLI 启动不与测试准备共存。"""
+    _add_unknown(h)
+    assert h.action('launch_cli').code == 'normalize_required'
+    transaction_id = h.state.launch['transaction_id']
+
+    prepare = h.action('prepare_test', kind='capture')
+
+    assert prepare.status == 'error'
+    assert h.state.test is None or h.state.test['stage'] != 'preparing'
+    assert h.answer('confirm', transaction_id=transaction_id).code == 'launched'
+    assert len(h.cli.spawned) == 1
+
+
+def test_test_preparation_prevents_launch_confirmation_overlap(h):
+    """测试准备权占用期间不会建立第二个启动确认事务。"""
+    _add_unknown(h)
+    assert h.action('prepare_test', kind='capture').status == 'ok'
+
+    launch = h.action('launch_cli')
+
+    assert launch.status == 'error'
+    assert launch.code == 'test_busy'
+    assert h.state.launch is None
+    assert h.cli.spawned == []
+
+
 def test_normalization_confirm_saves_and_launches(h):
     _add_unknown(h)
     assert h.action('launch_cli').code == 'normalize_required'

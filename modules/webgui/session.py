@@ -826,6 +826,9 @@ class Session:
                      or command.name in ('save', 'close'))):
             return self._error(command.request_id, 'test_busy')
         if command.name in _TEST_ACTIONS:
+            if (command.name in ('prepare_test', 'retry_test')
+                    and self._launch_service.pending):
+                return self._error(command.request_id, 'busy')
             if (self._transactions.active is not None
                     and command.name != 'cancel_test'):
                 return self._error(command.request_id, 'busy')
@@ -835,6 +838,8 @@ class Session:
                      or (command.name == 'save' and self.path is None))):
             return self._error(command.request_id, 'test_active')
         if command.name == 'launch_cli':
+            if self._test_service.preparing:
+                return self._error(command.request_id, 'test_busy')
             if command.payload:
                 return self._error(command.request_id, 'invalid_command')
             return self._launch_service.prepare(command.request_id)
