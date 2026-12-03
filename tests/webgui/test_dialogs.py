@@ -8,6 +8,7 @@ WindowDialogs 是生产 Session 注入的原生选择器：从会话状态读取
 """
 
 import itertools
+import threading
 import types
 from pathlib import Path
 
@@ -222,6 +223,36 @@ def _make_no_path_harness(tmp_path, window):
     dispatcher = Dispatcher(session)
     dialogs.bind(session, dispatcher.post)
     return NoPathHarness(session, dispatcher, dialogs, worker)
+
+
+@pytest.fixture
+def make_no_path_harness(tmp_path, request):
+    def factory(window):
+        existing_threads = set(threading.enumerate())
+        h = _make_no_path_harness(tmp_path, window)
+
+        def cleanup():
+            def dialogs_finished():
+                if isinstance(window, GatedWindow):
+                    window.gate.set()
+                threads = [
+                    thread for thread in threading.enumerate()
+                    if thread not in existing_threads
+                    and thread.name == 'webgui-dialog']
+                for thread in threads:
+                    thread.join(timeout=0.01)
+                return not any(thread.is_alive() for thread in threads)
+
+            try:
+                _wait_until(dialogs_finished)
+                h.session.persistence.wait_for_save()
+            finally:
+                h.dispatcher.close()
+
+        request.addfinalizer(cleanup)
+        return h
+
+    return factory
 
 
 def test_request_open_posts_completed_with_transaction_identity():
@@ -520,11 +551,11 @@ def test_field_choose_rejects_hidden_field_without_dialog(dialog_harness):
     assert h.dialog_window.calls == []
 
 
-def test_test_prepare_save_dialog_proceeds(tmp_path):
+def test_test_prepare_save_dialog_proceeds(tmp_path, make_no_path_harness):
     window = ProgrammableWindow()
     target = tmp_path / 'test-base.yaml'
     window.selection = str(target)
-    h = _make_no_path_harness(tmp_path, window)
+    h = make_no_path_harness(window)
     h.action('set_preferences', auto_save=True)
 
     reply = h.action('prepare_test', kind='capture')
@@ -541,10 +572,10 @@ def test_test_prepare_save_dialog_proceeds(tmp_path):
     assert h.state.test['active'] is True
 
 
-def test_test_prepare_save_dialog_cancel_aborts(tmp_path):
+def test_test_prepare_save_dialog_cancel_aborts(tmp_path, make_no_path_harness):
     window = ProgrammableWindow()
     window.selection = None
-    h = _make_no_path_harness(tmp_path, window)
+    h = make_no_path_harness(window)
     h.action('set_preferences', auto_save=True)
 
     h.action('prepare_test', kind='capture')
@@ -564,7 +595,7 @@ def test_gated_window_timeout_raises_instead_of_returning_none(monkeypatch):
 
 
 def test_gated_window_failure_posts_failed_via_production_host(
-        tmp_path, monkeypatch):
+        tmp_path, monkeypatch, make_no_path_harness):
     """门闩失败经生产选择器转为 failed 事件并释放准备名额。
 
     保存对话框门闩超时由 GatedWindow 抛异常暴露测试挂起，生产
@@ -574,7 +605,7 @@ def test_gated_window_failure_posts_failed_via_production_host(
     """
     window = GatedWindow(str(tmp_path / 'test-base.yaml'))
     monkeypatch.setattr(window.gate, 'wait', lambda timeout: False)
-    h = _make_no_path_harness(tmp_path, window)
+    h = make_no_path_harness(window)
     h.action('set_preferences', auto_save=True)
 
     returned = []
@@ -604,7 +635,8 @@ def test_gated_window_failure_posts_failed_via_production_host(
     assert re_prepared.code == 'path_required'
 
 
-def test_test_prepare_edit_while_awaiting_path_releases_quota(tmp_path):
+def test_test_prepare_edit_while_awaiting_path_releases_quota(
+        tmp_path, make_no_path_harness):
     """准备阶段 awaiting_path 挂起期间编辑后，过期回调释放准备名额。
 
     保存对话框打开等待路径时发生编辑会推进修订号，对话框完成事件
@@ -613,7 +645,7 @@ def test_test_prepare_edit_while_awaiting_path_releases_quota(tmp_path):
     回调必须返回拒绝回复、记录 test_stale 提示并允许重新准备。
     """
     window = GatedWindow(str(tmp_path / 'test-base.yaml'))
-    h = _make_no_path_harness(tmp_path, window)
+    h = make_no_path_harness(window)
     h.action('set_preferences', auto_save=True)
 
     reply = h.action('prepare_test', kind='capture')
