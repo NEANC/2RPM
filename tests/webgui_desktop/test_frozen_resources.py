@@ -4,8 +4,12 @@
 
 import io
 import json
+import re
 import subprocess
 import time
+from urllib.request import urlopen
+
+import psutil
 
 from desktop_support import GUI_TITLE
 from desktop_support import IMAGE_SUBSYSTEM_CONSOLE
@@ -125,6 +129,43 @@ def test_frozen_gui_starts_from_copied_package(paired_package):
     finally:
         terminate(process)
         sampler.stop()
+
+
+def test_frozen_gui_serves_bundled_entry_and_assets(paired_package):
+    """从复制包的实际 loopback 服务读取入口及其引用的静态分块。"""
+    process = _launch_gui(paired_package['gui'], paired_package['cwd'])
+    try:
+        hwnd, _ = wait_for_window(
+            process.pid, GUI_TITLE, timeout=20.0, require_webview2=True)
+        assert hwnd is not None, '冻结 GUI 未显示窗口与 WebView2'
+        deadline = time.monotonic() + 10.0
+        ports = []
+        while time.monotonic() < deadline and not ports:
+            descendants = psutil.Process(process.pid).children(recursive=True)
+            for candidate in [psutil.Process(process.pid), *descendants]:
+                if candidate.name().lower() != '2rpm-gui.exe':
+                    continue
+                ports.extend(connection.laddr.port for connection in
+                             candidate.net_connections(kind='tcp')
+                             if connection.status == 'LISTEN'
+                             and connection.laddr.ip == '127.0.0.1')
+            if not ports:
+                time.sleep(0.05)
+        assert len(ports) == 1, f'冻结 GUI loopback 端口异常：{ports}'
+        base = f'http://127.0.0.1:{ports[0]}'
+        with urlopen(base + '/', timeout=5) as response:
+            html = response.read().decode('utf-8')
+        assert '<div id="app"></div>' in html
+        assets = re.findall(r'(?:src|href)="(\./assets/[^\"]+)"', html)
+        assert assets and any(asset.endswith('.js') for asset in assets)
+        for asset in assets:
+            with urlopen(base + '/' + asset[2:], timeout=5) as response:
+                assert response.status == 200
+                assert response.read(), f'冻结分块为空：{asset}'
+        assert post_close(hwnd), '冻结 GUI 关闭请求失败'
+        assert wait_exit(process, 15.0), '冻结 GUI 未在 15s 内退出'
+    finally:
+        terminate(process)
 
 
 def test_frozen_stream_probe_reports_no_standard_streams(paired_package):
