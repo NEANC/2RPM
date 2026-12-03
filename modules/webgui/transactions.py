@@ -649,7 +649,8 @@ class Transactions:
             self._request('save_as')
             return self._error(request_id, 'same_path')
         decision, value = classify_save_target(
-            target, session.path, session.baseline_fingerprint)
+            target, None if active.kind == 'new' else session.path,
+            session.baseline_fingerprint)
         if decision == 'install':
             return self._install(request_id, target, value)
         active.path = target

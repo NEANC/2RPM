@@ -657,6 +657,21 @@ def test_new_save_success_continues_to_picker(h, tmp_path):
     assert h.state.raw['log.max_log_files'] == '15'
 
 
+def test_new_same_path_requires_explicit_overwrite(h):
+    """新建配置选回当前文件也须先确认覆盖。"""
+    original = h.path.read_bytes()
+    h.action('new')
+    reply = h.pick(h.path)
+
+    assert reply.code == 'overwrite_required'
+    assert h.transaction['phase'] == 'awaiting_overwrite'
+    assert h.path.read_bytes() == original
+    assert h.writes == 0
+    cancelled = h.answer('cancel')
+    assert cancelled.code == 'cancelled'
+    assert h.path.read_bytes() == original
+
+
 def test_conflict_save_as_requires_different_path(h, tmp_path):
     h.action('set_preferences', auto_save=False)
     h.edit('log.max_log_files', '16')
