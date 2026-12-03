@@ -8,6 +8,7 @@ import json
 import platform
 import shutil
 import sys
+import zlib
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -130,6 +131,9 @@ def _write_inputs(root, *, head=_COMMIT, dirty=False, allow_dirty=False):
     Returns:
         dict: 生成的构建记录。
     """
+    assets = root / 'frontend' / 'dist'
+    assets.mkdir(parents=True, exist_ok=True)
+    (assets / 'index.html').write_bytes(b'index')
     return build_webgui.write_inputs(
         root, _VERSION, _COMMIT, allow_dirty=allow_dirty,
         head_resolver=lambda _root: head,
@@ -242,6 +246,9 @@ def _prepare_root(root, version, *, dirty=False):
     """
     build = root / 'build' / 'webgui'
     build.mkdir(parents=True, exist_ok=True)
+    assets = root / 'frontend' / 'dist'
+    assets.mkdir(parents=True, exist_ok=True)
+    (assets / 'index.html').write_bytes(b'index')
     identity = _identity(version)
     (build / 'identity.json').write_text(
         identity_to_json(identity), encoding='utf-8')
@@ -252,6 +259,7 @@ def _prepare_root(root, version, *, dirty=False):
         'commit': _COMMIT,
         'dirty': dirty,
         'source_digest': 'sha256:' + '0' * 64,
+        'frontend_digest': build_webgui.frontend_dist_digest(root),
     }
     (build / 'build-record.json').write_text(
         json.dumps(record), encoding='utf-8')
@@ -262,7 +270,14 @@ def _prepare_root(root, version, *, dirty=False):
     return identity
 
 
-def test_pair_has_full_tag_arch_commit(tmp_path):
+@pytest.fixture
+def staged_archive(monkeypatch):
+    """让伪 EXE 只提供与临时 dist 对应的归档条目。"""
+    monkeypatch.setattr(stage_webgui, 'verify_embedded_frontend',
+                        lambda _executable, _root: None)
+
+
+def test_pair_has_full_tag_arch_commit(tmp_path, staged_archive):
     identity = _prepare_root(tmp_path, _VERSION)
 
     manifest = stage_webgui.stage(
@@ -286,7 +301,7 @@ def test_pair_has_full_tag_arch_commit(tmp_path):
     release_manifest = json.loads(
         (release / 'manifest.json').read_text(encoding='utf-8'))
     for key in ('version', 'tool', 'architecture', 'commit', 'dirty',
-                'releasable', 'source_digest'):
+                'releasable', 'source_digest', 'frontend_digest'):
         assert release_manifest[key] == manifest[key]
     assert [
         item['name'] for item in release_manifest['files']
@@ -298,7 +313,7 @@ def test_pair_has_full_tag_arch_commit(tmp_path):
         assert f'{digest}  {name}' in lines
 
 
-def test_dirty_pair_only_stages_local(tmp_path):
+def test_dirty_pair_only_stages_local(tmp_path, staged_archive):
     version = 'v4.0.0-pywebview.local'
     identity = _prepare_root(tmp_path, version, dirty=True)
 
@@ -312,7 +327,7 @@ def test_dirty_pair_only_stages_local(tmp_path):
     assert not (base / 'release').exists()
 
 
-def test_clean_stage_replaces_previous_release(tmp_path):
+def test_clean_stage_replaces_previous_release(tmp_path, staged_archive):
     _prepare_root(tmp_path, 'v4.0.0')
     stage_webgui.stage(
         tmp_path, 'v4.0.0',
@@ -348,6 +363,101 @@ def test_clean_stage_rejects_source_changed_after_identity(tmp_path, monkeypatch
     assert not (tmp_path / 'staging' / 'PyInstaller' / 'release').exists()
 
 
+def test_clean_stage_rejects_frontend_dist_changed_after_identity(
+        tmp_path, monkeypatch):
+    """身份生成后替换实际打包的前端资源不能进入 release。"""
+    identity = _prepare_root(tmp_path, _VERSION)
+    assets = tmp_path / 'frontend' / 'dist'
+    expected = build_webgui.frontend_dist_digest(tmp_path)
+    (assets / 'index.html').write_bytes(b'replaced')
+    assert build_webgui.load_record(tmp_path)['frontend_digest'] == expected
+
+    with pytest.raises(stage_webgui.StageError):
+        stage_webgui.stage(
+            tmp_path, _VERSION, resource_reader=lambda _path: identity)
+
+    assert not (tmp_path / 'staging' / 'PyInstaller' / 'release').exists()
+
+
+def test_frontend_digest_distinguishes_adjacent_file_contents(tmp_path):
+    """不同文件之间不能通过移动字节边界得到同一摘要。"""
+    assets = tmp_path / 'frontend' / 'dist'
+    assets.mkdir(parents=True)
+    (assets / 'index.html').write_bytes(b'index')
+    (assets / 'a').write_bytes(b'x')
+    (assets / 'b').write_bytes(b'b\0yz')
+    before = build_webgui.frontend_dist_digest(tmp_path)
+    (assets / 'a').write_bytes(b'xb\0')
+    (assets / 'b').write_bytes(b'yz')
+
+    assert build_webgui.frontend_dist_digest(tmp_path) != before
+
+
+def test_frontend_digest_requires_entry_file(tmp_path):
+    """只有分块而没有页面入口的资源目录不能生成构建身份。"""
+    assets = tmp_path / 'frontend' / 'dist'
+    assets.mkdir(parents=True)
+    (assets / 'asset.js').write_bytes(b'valid-js')
+
+    with pytest.raises(build_webgui.BuildError):
+        build_webgui.frontend_dist_digest(tmp_path)
+
+
+def test_embedded_frontend_rejects_old_executable(tmp_path, monkeypatch):
+    """磁盘 dist 已更新但 GUI 内仍是旧分块时不能完成配对归档。"""
+    pytest.importorskip('PyInstaller')
+    from PyInstaller.archive.readers import CArchiveReader
+    assets = tmp_path / 'frontend' / 'dist'
+    assets.mkdir(parents=True)
+    (assets / 'index.html').write_bytes(b'current')
+    executable = tmp_path / '2RPM-GUI.exe'
+    executable.write_bytes(b'fake')
+    monkeypatch.setattr(CArchiveReader, '__init__', lambda self, _path: None)
+    monkeypatch.setattr(CArchiveReader, 'extract',
+                        lambda self, _name: b'old')
+    monkeypatch.setattr(CArchiveReader, 'toc',
+                        {'frontend\\dist\\index.html': None}, raising=False)
+
+    with pytest.raises(stage_webgui.StageError):
+        stage_webgui.verify_embedded_frontend(executable, tmp_path)
+
+
+def test_embedded_frontend_reports_invalid_archive(tmp_path):
+    """损坏的单文件包按归档验证失败返回稳定错误。"""
+    pytest.importorskip('PyInstaller')
+    assets = tmp_path / 'frontend' / 'dist'
+    assets.mkdir(parents=True)
+    (assets / 'index.html').write_bytes(b'index')
+    executable = tmp_path / '2RPM-GUI.exe'
+    executable.write_bytes(b'not-a-pyinstaller-archive')
+
+    with pytest.raises(stage_webgui.StageError):
+        stage_webgui.verify_embedded_frontend(executable, tmp_path)
+
+
+def test_embedded_frontend_reports_corrupt_compressed_entry(
+        tmp_path, monkeypatch):
+    """可读归档内压缩条目损坏时返回稳定归档错误。"""
+    pytest.importorskip('PyInstaller')
+    from PyInstaller.archive.readers import CArchiveReader
+
+    assets = tmp_path / 'frontend' / 'dist'
+    assets.mkdir(parents=True)
+    (assets / 'index.html').write_bytes(b'index')
+    executable = tmp_path / '2RPM-GUI.exe'
+    executable.write_bytes(b'fake')
+    monkeypatch.setattr(CArchiveReader, '__init__', lambda self, _path: None)
+
+    def corrupted(_archive, _name):
+        """模拟前端压缩条目的解压异常。"""
+        raise zlib.error('corrupt')
+
+    monkeypatch.setattr(CArchiveReader, 'extract', corrupted)
+
+    with pytest.raises(stage_webgui.StageError):
+        stage_webgui.verify_embedded_frontend(executable, tmp_path)
+
+
 def test_stage_rejects_damaged_identity_file(tmp_path):
     _prepare_root(tmp_path, _VERSION)
     (tmp_path / 'build' / 'webgui' / 'identity.json').write_bytes(b'\xff')
@@ -356,7 +466,8 @@ def test_stage_rejects_damaged_identity_file(tmp_path):
         stage_webgui.stage(tmp_path, _VERSION)
 
 
-def test_stage_reports_release_write_failure(tmp_path, monkeypatch):
+def test_stage_reports_release_write_failure(tmp_path, monkeypatch,
+                                             staged_archive):
     identity = _prepare_root(tmp_path, _VERSION)
 
     def fail(_directory):
@@ -396,7 +507,7 @@ def test_stage_rejects_missing_executable(tmp_path, missing):
             tmp_path, _VERSION, resource_reader=lambda _path: identity)
 
 
-def test_dirty_stage_refuses_existing_release(tmp_path):
+def test_dirty_stage_refuses_existing_release(tmp_path, staged_archive):
     version = 'v4.0.0-pywebview.local'
     identity = _prepare_root(tmp_path, version, dirty=True)
     release = tmp_path / 'staging' / 'PyInstaller' / 'release'

@@ -11,6 +11,7 @@ import hashlib
 import json
 import shutil
 import sys
+import zlib
 from pathlib import Path
 
 _ROOT = Path(__file__).resolve().parents[1]
@@ -22,6 +23,7 @@ from modules.webgui.build_identity import identity_from_json
 from modules.webgui.build_identity import read_identity_resource
 from modules.webgui.build_identity import release_names
 from tools.build_webgui import BuildError
+from tools.build_webgui import frontend_dist_digest
 from tools.build_webgui import load_record
 from tools.build_webgui import parse_version
 from tools.build_webgui import resolve_head
@@ -94,6 +96,7 @@ def manifest_for(record, files):
         'dirty': record['dirty'],
         'releasable': not record['dirty'],
         'source_digest': record['source_digest'],
+        'frontend_digest': record['frontend_digest'],
         'files': list(files),
     }
 
@@ -115,6 +118,44 @@ def verify_pair(sources, identity, *, resource_reader=None):
             raise StageError(f'缺少构建产物：{path.name}')
         if reader(path) != identity:
             raise StageError(f'构建产物身份不一致：{path.name}')
+
+
+def verify_embedded_frontend(executable, root):
+    """逐文件比对 GUI 单文件包中的前端资源与构建输入。
+
+    Args:
+        executable: 待归档的冻结 GUI 文件。
+        root: 仓库根目录。
+
+    Raises:
+        StageError: 缺少依赖、归档不可读或资源内容不一致。
+    """
+    try:
+        from PyInstaller.archive.readers import CArchiveReader
+        from PyInstaller.loader.pyimod01_archive import ArchiveReadError
+    except ImportError:
+        raise StageError('缺少 PyInstaller 构建依赖') from None
+
+    directory = Path(root) / 'frontend' / 'dist'
+    try:
+        archive = CArchiveReader(str(executable))
+        for source in directory.rglob('*'):
+            if not source.is_file():
+                continue
+            name = 'frontend\\dist\\' + str(source.relative_to(directory))
+            if archive.extract(name) != source.read_bytes():
+                raise StageError('GUI 内嵌前端资源与构建输入不一致')
+        expected = {
+            'frontend\\dist\\' + str(source.relative_to(directory))
+            for source in directory.rglob('*') if source.is_file()
+        }
+        actual = {name for name in archive.toc
+                  if name.startswith('frontend\\dist\\')}
+        if actual != expected:
+            raise StageError('GUI 内嵌前端资源与构建输入不一致')
+    except (ArchiveReadError, KeyError, OSError, ValueError, EOFError, zlib.error,
+            TypeError):
+        raise StageError('无法核验 GUI 内嵌前端资源') from None
 
 
 def _load_identity(root):
@@ -252,6 +293,13 @@ def stage(root, version, *, resource_reader=None):
         raise StageError('版本参数不合法') from None
     if requested != record['version']:
         raise StageError('版本参数与构建记录不一致')
+    try:
+        resources_match = (
+            frontend_dist_digest(root) == record['frontend_digest'])
+    except (BuildError, OSError):
+        resources_match = False
+    if not resources_match:
+        raise StageError('构建身份生成后前端资源已变化')
     if not record['dirty']:
         try:
             unchanged = (
@@ -265,6 +313,7 @@ def stage(root, version, *, resource_reader=None):
 
     sources = (root / 'dist' / GUI_NAME, root / 'dist' / CLI_NAME)
     verify_pair(sources, identity, resource_reader=resource_reader)
+    verify_embedded_frontend(sources[0], root)
 
     base = root.joinpath(*STAGING_PARTS)
     release = base / 'release'

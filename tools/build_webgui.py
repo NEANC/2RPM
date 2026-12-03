@@ -28,6 +28,7 @@ IDENTITY_TABLE = '040904B0'
 OUTPUT_PARTS = ('build', 'webgui')
 RECORD_FIELDS = frozenset({
     'version', 'tool', 'architecture', 'commit', 'dirty', 'source_digest',
+    'frontend_digest',
 })
 
 _VERSION_PATTERN = re.compile(
@@ -171,6 +172,37 @@ def source_tree_digest(root):
     return 'sha256:' + digest.hexdigest()
 
 
+def frontend_dist_digest(root):
+    """计算实际嵌入 GUI 的前端构建资源摘要。
+
+    Args:
+        root: 仓库根目录。
+
+    Returns:
+        str: 带 sha256 前缀的目录内容摘要。
+
+    Raises:
+        BuildError: 前端资源不存在或无法读取。
+    """
+    directory = Path(root).resolve() / 'frontend' / 'dist'
+    if not (directory / 'index.html').is_file():
+        raise BuildError('前端构建资源缺失')
+    files = sorted(path for path in directory.rglob('*') if path.is_file())
+    if not files:
+        raise BuildError('前端构建资源缺失')
+    digest = hashlib.sha256()
+    try:
+        for path in files:
+            digest.update(path.relative_to(directory).as_posix().encode('utf-8'))
+            digest.update(b'\0')
+            content = path.read_bytes()
+            digest.update(len(content).to_bytes(8, 'big'))
+            digest.update(content)
+    except OSError:
+        raise BuildError('无法读取前端构建资源') from None
+    return 'sha256:' + digest.hexdigest()
+
+
 def _file_version(version):
     """从完整版本解析 Windows 文件版本四段数字。
 
@@ -279,6 +311,7 @@ def write_inputs(root, version, commit, *, allow_dirty=False,
         'commit': clean_commit,
         'dirty': dirty,
         'source_digest': digest_resolver(root),
+        'frontend_digest': frontend_dist_digest(root),
     }
     output = root.joinpath(*OUTPUT_PARTS)
     identity_json = identity_to_json(identity)
@@ -303,7 +336,7 @@ def load_record(root):
         root: 仓库根目录。
 
     Returns:
-        dict: 六字段构建记录。
+        dict: 构建记录。
 
     Raises:
         BuildError: 记录缺失或字段不合法。
