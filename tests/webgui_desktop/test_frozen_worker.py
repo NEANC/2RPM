@@ -380,8 +380,12 @@ def test_frozen_nonreading_large_request_cancel(
         assert transport.active is True
         assert not done.is_set()
         assert not write_finished.is_set(), '请求写入尚未证实被管道阻塞'
+        cancellation_started = time.monotonic()
         transport.cancel(REQUEST_ID)
-        assert _wait_reaped(done, results, timeout=5.0).status == 'cancelled'
+        remaining = 5.0 - (time.monotonic() - cancellation_started)
+        assert remaining > 0, '取消调用超过五秒'
+        assert _wait_reaped(done, results, timeout=remaining).status == 'cancelled'
+        assert time.monotonic() - cancellation_started < 5.0
         assert transport.active is False
     finally:
         transport.close()
