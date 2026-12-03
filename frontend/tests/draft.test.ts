@@ -179,6 +179,30 @@ describe('草稿与输入确认', () => {
     expect(dispatch).toHaveBeenCalledTimes(1)
   })
 
+  it('旧身份的桥接异常不会显示在新文档', async () => {
+    let rejectEdit: ((reason: unknown) => void) | null = null
+    let current = state()
+    const dispatch = vi.fn(() => new Promise((_resolve, reject) => {
+      rejectEdit = reject
+    }))
+    const wrapper = await mountApp({
+      dispatch,
+      poll: async () => ({ state_version: current.state_version, state: current }),
+    })
+    await numberInput(wrapper).setValue('99')
+    await flushPromises()
+    current = state({
+      document: { document_id: 'doc-2', generation: 1 },
+      state_version: 3,
+      raw: { 'log.max_log_files': '42' },
+    })
+    await new Promise((resolve) => setTimeout(resolve, 260))
+    await flushPromises()
+    rejectEdit!(new Error('old bridge failed'))
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('输入未能提交，请稍后重试。')
+  })
+
   it('切换页面保留草稿与选区', async () => {
     const dispatch = vi.fn(async (command: BridgeCommand) =>
       replyFor(command, state({
