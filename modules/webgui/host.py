@@ -551,7 +551,7 @@ class Host:
             window = webview.create_window(
                 TITLE,
                 url=self._resources.index_url(),
-                js_api=bridge,
+                js_api=None,
                 width=width,
                 height=height,
                 min_size=(min(MIN_WIDTH, width), min(MIN_HEIGHT, height)),
@@ -566,6 +566,7 @@ class Host:
             return False
         self._window = window
         window.events.closing += self._on_closing
+        window.events.before_load += self._on_before_load
         window.events.loaded += self._on_loaded
         self._watcher_stop = threading.Event()
         watcher = threading.Thread(
@@ -616,6 +617,26 @@ class Host:
         if self._force_closing:
             return True
         return self.request_close()
+
+    def _on_before_load(self, window=None):
+        """在 pywebview 注入桥接之前校验原生当前地址与导航守卫。"""
+        target = window if window is not None else self._window
+        if target is None:
+            return
+        try:
+            if not self._renderer_is_edgechromium():
+                self._abort_startup(target, _RENDERER_TEXT)
+                return
+            core = target.native.webview.CoreWebView2
+            if not self._is_internal_url(str(core.Source)):
+                self._abort_startup(target, _NAVIGATION_TEXT)
+                return
+            if not self._guard_navigation(target):
+                self._abort_startup(target, _NAVIGATION_TEXT)
+                return
+            target._js_api = self._bridge
+        except Exception:
+            self._abort_startup(target, _NAVIGATION_TEXT)
 
     def _on_loaded(self, window=None):
         """把渲染器与导航校验调度到 UI 线程执行。

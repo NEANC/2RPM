@@ -59,7 +59,8 @@ class FakeNative:
 
     def __init__(self, failure=None, invoke_failure=None):
         core = types.SimpleNamespace(
-            NavigationStarting=FakeNavigationStarting(failure))
+            NavigationStarting=FakeNavigationStarting(failure),
+            Source='http://127.0.0.1:1234/')
         self.webview = types.SimpleNamespace(CoreWebView2=core)
         self.Handle = types.SimpleNamespace(ToInt32=lambda: 0)
         self.invoked = 0
@@ -80,9 +81,10 @@ class FakeWindow:
 
     def __init__(self, native=_DEFAULT_NATIVE):
         self.events = types.SimpleNamespace(
-            closing=FakeEvent(), loaded=FakeEvent())
+            closing=FakeEvent(), loaded=FakeEvent(), before_load=FakeEvent())
         self.native = FakeNative() if native is _DEFAULT_NATIVE else native
         self.destroyed = 0
+        self._js_api = None
 
     def destroy(self):
         self.destroyed += 1
@@ -101,6 +103,7 @@ class FakeWebview:
 
     def create_window(self, *args, **kwargs):
         self.create_calls.append((args, kwargs))
+        self.window._js_api = kwargs.get('js_api')
         return self.window
 
     def start(self, **kwargs):
@@ -448,6 +451,32 @@ def test_edgechromium_renderer_attaches_navigation_guard():
     assert len(core.NavigationStarting.handlers) == 1
 
 
+def test_bridge_is_not_exposed_before_navigation_guard():
+    """桥接只能在完成原生导航校验后对本地页开放。"""
+    fake = FakeWebview()
+    host = _host(fake)
+    bridge = FakeBridge()
+
+    host.run(bridge)
+    assert fake.create_calls[0][1]['js_api'] is None
+    assert fake.window._js_api is None
+    fake.window.events.before_load.handlers[0](fake.window)
+    assert fake.window._js_api is bridge
+
+
+def test_remote_initial_navigation_never_exposes_bridge():
+    """首次重定向到非本地来源时即使触发注入也不开放桥接。"""
+    fake = FakeWebview()
+    host = _host(fake, message_box=lambda *args: None)
+    host.run(FakeBridge())
+    fake.window.native.webview.CoreWebView2.Source = 'https://example.com/'
+
+    fake.window.events.before_load.handlers[0](fake.window)
+
+    assert fake.window._js_api is None
+    assert fake.window.destroyed == 1
+
+
 def test_navigation_guard_fails_closed_without_native():
     fake = FakeWebview(native=None)
     messages = []
@@ -555,7 +584,7 @@ def test_native_window_decorations():
     assert kwargs['frameless'] is False
     assert kwargs['resizable'] is True
     assert kwargs['confirm_close'] is False
-    assert kwargs['js_api'] is bridge
+    assert kwargs['js_api'] is None
     assert kwargs['url'].startswith('http://127.0.0.1:')
 
     public = {
