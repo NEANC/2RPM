@@ -42,13 +42,15 @@ class _ClockAdvance:
 class _Job:
     """队列任务：命令、内部事件或快照请求。"""
 
-    __slots__ = ('command', 'event', 'result', 'done')
+    __slots__ = ('command', 'event', 'result', 'done', 'started', 'cancelled')
 
     def __init__(self, command=None, event=None):
         self.command = command
         self.event = event
         self.result = None
         self.done = threading.Event()
+        self.started = False
+        self.cancelled = False
 
 
 class Dispatcher:
@@ -113,6 +115,10 @@ class Dispatcher:
                 continue
             if job is _STOP:
                 return
+            with self._lock:
+                if job.cancelled:
+                    continue
+                job.started = True
             try:
                 self._apply(job)
                 if isinstance(job.result, Reply):
@@ -216,7 +222,11 @@ class Dispatcher:
         if not self._enqueue(job):
             return self._closed_reply(parsed.request_id)
         if not self._wait(job):
-            return self._closed_reply(parsed.request_id, 'timeout')
+            with self._lock:
+                if not job.started and not job.done.is_set():
+                    job.cancelled = True
+                    return self._closed_reply(parsed.request_id, 'timeout')
+            job.done.wait()
         return job.result
 
     def _locked_reply(self, request_id):

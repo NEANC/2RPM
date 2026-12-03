@@ -321,6 +321,71 @@ def test_close_drains_pending_commands(h, monkeypatch):
     assert not first_thread.is_alive()
 
 
+def test_timed_out_pending_edit_does_not_apply_later(h, monkeypatch):
+    """等待超时的排队编辑在消费者恢复后仍不得写入草稿。"""
+    from modules.webgui import dispatcher
+
+    monkeypatch.setattr(dispatcher, '_WAIT_SECONDS', 0.2)
+    started = threading.Event()
+    release = threading.Event()
+    original_edit = h.session.apply_edit
+
+    def slow_edit(command):
+        if command.edit_seq == 1:
+            started.set()
+            release.wait(timeout=3)
+        return original_edit(command)
+
+    monkeypatch.setattr(h.session, 'apply_edit', slow_edit)
+    first_result = []
+    first = threading.Thread(
+        target=lambda: first_result.append(
+            h.dispatcher.submit(_edit_command(h, 1))), daemon=True)
+    first.start()
+    assert started.wait(2)
+
+    try:
+        second = h.dispatcher.submit(_edit_command(h, 2, raw='99'))
+        assert second.code == 'timeout'
+    finally:
+        release.set()
+        first.join(timeout=3)
+
+    assert not first.is_alive()
+    assert h.dispatcher.snapshot().revision == 1
+    assert h.dispatcher.snapshot().raw['log.max_log_files'] != '99'
+
+
+def test_running_edit_waits_for_actual_result_after_deadline(h, monkeypatch):
+    """开始执行的命令超过等待时限仍返回其真实结果。"""
+    from modules.webgui import dispatcher
+
+    monkeypatch.setattr(dispatcher, '_WAIT_SECONDS', 0.05)
+    started = threading.Event()
+    release = threading.Event()
+    original_edit = h.session.apply_edit
+
+    def slow_edit(command):
+        started.set()
+        release.wait(timeout=3)
+        return original_edit(command)
+
+    monkeypatch.setattr(h.session, 'apply_edit', slow_edit)
+    replies = []
+    worker = threading.Thread(
+        target=lambda: replies.append(
+            h.dispatcher.submit(_edit_command(h, 1))), daemon=True)
+    worker.start()
+    assert started.wait(2)
+    worker.join(timeout=0.2)
+    assert worker.is_alive()
+    release.set()
+    worker.join(timeout=3)
+    assert not worker.is_alive()
+    assert replies[0].code == 'applied'
+    assert h.dispatcher.snapshot().revision == 1
+
+
 def test_poll_does_not_wait_for_running_command(h, monkeypatch):
     started = threading.Event()
     release = threading.Event()
