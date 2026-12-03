@@ -369,13 +369,13 @@ def _run_gui(config_path):
             dispatcher, resources,
             image_registrar=session.register_test_image)
         try:
-            Host(session, resources).run(bridge)
+            started = Host(session, resources).run(bridge)
         finally:
             transport.close()
             dispatcher.close()
     finally:
         shutil.rmtree(resources.preview_root, ignore_errors=True)
-    return 0
+    return 0 if started is not False else _EXIT_FAILED
 
 
 def main(argv=None, *, environ=None, worker_runner=None, fatal_reporter=None):

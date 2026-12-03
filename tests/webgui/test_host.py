@@ -356,7 +356,7 @@ def test_missing_webview2_native_message():
             (text, caption, style)) or 2,
         open_url=opened.append)
 
-    host.run(FakeBridge())
+    assert host.run(FakeBridge()) is False
 
     assert len(messages) == 1
     assert 'WebView2' in messages[0][0]

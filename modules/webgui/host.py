@@ -537,14 +537,14 @@ class Host:
                 or importlib.import_module('webview'))
         except Exception:
             self._report_failure(None)
-            return
+            return False
         self._webview_module = webview
         if _installed_webview_version() != EXPECTED_WEBVIEW_VERSION:
             self._show_version_mismatch()
-            return
+            return False
         if not self._webview2_available():
             self._show_webview2_guide()
-            return
+            return False
         try:
             self._resources.start()
             width, height = self._window_size()
@@ -563,7 +563,7 @@ class Host:
         except Exception as error:
             self._resources.stop()
             self._report_failure(error)
-            return
+            return False
         self._window = window
         window.events.closing += self._on_closing
         window.events.loaded += self._on_loaded
@@ -576,11 +576,13 @@ class Host:
                 gui=GUI, debug=False, http_server=False, private_mode=True)
         except Exception as error:
             self._report_failure(error)
+            return False
         finally:
             self._watcher_stop.set()
             watcher.join(timeout=1.0)
             self._window = None
             self._resources.stop()
+        return not self._force_closing
 
     def request_close(self):
         """让系统关闭入口进入同一 close 事务。
