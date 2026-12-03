@@ -244,6 +244,52 @@ describe('外部程序页', () => {
 })
 
 describe('监视页', () => {
+  it('切换目标输入类型时标明当前配置未变且失败后回滚', async () => {
+    const { wrapper } = await mountApp({
+      state: makeState(),
+      onAction: (command) => command.type === 'action'
+        && command.name === 'monitor_target_kind'
+        ? { status: 'error', code: 'invalid_monitor_target' }
+        : null,
+    })
+    await wrapper.find('button[data-page="monitor"]').trigger('click')
+    const page = wrapper.find('[data-page-root="monitor"]')
+
+    await page.find('button[data-kind="task"]').trigger('click')
+    await settle()
+
+    expect(page.find('button[data-kind="file"]').classes()).toContain('active')
+    expect(page.text()).toContain('操作未完成')
+  })
+
+  it('目标类型动作未完成时不排队切回以免清除启动参数', async () => {
+    let release: (() => void) | undefined
+    const pending = new Promise<void>((resolve) => { release = resolve })
+    const { wrapper, fake, calls } = await mountApp({ state: makeState() })
+    const original = fake.api.dispatch
+    fake.api.dispatch = async (command) => {
+      if (command.type === 'action' && command.name === 'monitor_target_kind'
+          && (command.payload as { kind: string }).kind === 'task') {
+        await pending
+        return {
+          request_id: command.request_id, status: 'error',
+          code: 'invalid_monitor_target', state: fake.current(),
+        }
+      }
+      return original(command)
+    }
+    await wrapper.find('button[data-page="monitor"]').trigger('click')
+    const page = wrapper.find('[data-page-root="monitor"]')
+    await page.find('button[data-kind="task"]').trigger('click')
+    await page.find('button[data-kind="file"]').trigger('click')
+    expect(page.find('button[data-kind="task"]').classes()).toContain('active')
+    release?.()
+    await settle()
+
+    expect(page.find('button[data-kind="file"]').classes()).toContain('active')
+    expect(namedActions(calls, 'monitor_target_kind')).toHaveLength(0)
+  })
+
   it('分段控件写入运行方式，目标类型切换本地生效且不重建输入', async () => {
     const { wrapper, calls } = await mountApp({ state: makeState() })
     await wrapper.find('button[data-page="monitor"]').trigger('click')
@@ -270,6 +316,7 @@ describe('监视页', () => {
     const kindCall = namedActions(calls, 'monitor_target_kind').at(-1)
     expect(kindCall?.payload).toEqual({ kind: 'task' })
     expect(page.text()).toContain('计划任务完整路径')
+    expect(page.text()).toContain('当前配置仍为程序文件')
     expect(page.find('button[data-action="select_path"]').exists()).toBe(false)
     expect(page.find('input[data-field="monitor.target"]').element).toBe(element)
 

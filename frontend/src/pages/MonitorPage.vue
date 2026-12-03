@@ -90,6 +90,8 @@ function toLocalKind(value: string): LocalKind {
 
 const targetKind = ref<LocalKind>(toLocalKind(summaryKind.value))
 const userChosen = ref(false)
+let kindSelection = 0
+let kindPending = false
 
 const documentIdentity = computed(() => {
   const document = props.client.state.value?.document
@@ -122,6 +124,9 @@ watch(summaryKind, (kind) => {
 }, { immediate: true })
 
 watch(documentIdentity, () => {
+  kindSelection += 1
+  kindPending = false
+  notice.value = ''
   userChosen.value = false
   targetKind.value = toLocalKind(summaryKind.value)
 })
@@ -144,13 +149,37 @@ async function run(
   }
 }
 
-function setTargetKind(kind: 'file' | 'task'): void {
-  if (targetKind.value === kind) {
+async function setTargetKind(kind: 'file' | 'task'): Promise<void> {
+  if (kindPending || targetKind.value === kind) {
     return
   }
+  kindPending = true
+  const previous = targetKind.value
+  const selection = ++kindSelection
   targetKind.value = kind
   userChosen.value = true
-  void run('monitor_target_kind', { kind })
+  notice.value = ''
+  try {
+    const reply = await props.client.commitAndRun(
+      'monitor_target_kind', { kind }, drafts)
+    if (reply.status !== 'ok' && selection === kindSelection) {
+      targetKind.value = previous
+      userChosen.value = false
+      notice.value = '操作未完成，请按状态栏提示处理。'
+    }
+  } catch (cause) {
+    if (selection !== kindSelection) {
+      return
+    }
+    targetKind.value = previous
+    userChosen.value = false
+    notice.value = cause instanceof BridgeError
+      ? cause.message : '操作未完成，请稍后重试。'
+  } finally {
+    if (selection === kindSelection) {
+      kindPending = false
+    }
+  }
 }
 
 function selectTargetFile(): void {
@@ -231,6 +260,9 @@ useFieldFocus({ page: 'monitor', root, prepare: prepareFocus })
           计划任务
         </button>
       </div>
+      <p v-if="targetKind !== toLocalKind(summaryKind)" class="hint">
+        当前配置仍为{{ summaryKind === 'file' ? '程序文件' : '原目标类型' }}，请填写新目标。
+      </p>
 
       <PathInput
         :label="targetLabel"
