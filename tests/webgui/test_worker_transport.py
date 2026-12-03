@@ -459,6 +459,7 @@ def test_close_before_supervisor_start_aborts_pending_start(make_transport, monk
     starter.join(5)
     assert not starter.is_alive()
     assert errors
+    assert done.is_set()
     assert transport.active is False
     assert transport.pid is None
 
