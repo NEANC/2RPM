@@ -174,7 +174,14 @@ def child_names(pid):
         children = psutil.Process(pid).children(recursive=True)
     except psutil.Error:
         return []
-    return [child.name() for child in children]
+    names = []
+    for child in children:
+        try:
+            name = child.name()
+        except psutil.NoSuchProcess:
+            continue
+        names.append(name)
+    return names
 
 
 def webview_children(pid):

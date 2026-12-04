@@ -12,9 +12,9 @@ import time
 from ctypes import wintypes
 from pathlib import Path
 
-import psutil
 import pytest
 
+from desktop_support import webview_children
 from modules.webgui import worker_protocol
 from modules.webgui.contracts import PROTOCOL_VERSION
 from modules.webgui.contracts import DocumentKey
@@ -110,13 +110,7 @@ def _webview_children(pid):
     Returns:
         list[str]: 名称含 msedgewebview2 的子进程名。
     """
-    try:
-        children = psutil.Process(pid).children(recursive=True)
-    except psutil.Error:
-        return []
-    return [
-        child.name() for child in children
-        if 'msedgewebview2' in child.name().lower()]
+    return webview_children(pid)
 
 
 def _wait_reaped(done, results, timeout=20.0):
