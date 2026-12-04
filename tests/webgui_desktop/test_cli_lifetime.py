@@ -29,6 +29,7 @@ from System.Windows.Automation import PropertyCondition
 from System.Windows.Automation import TreeScope
 
 from desktop_support import CREATE_NEW_CONSOLE
+from desktop_support import CREATE_NO_WINDOW
 from desktop_support import GUI_TITLE
 from desktop_support import IMAGE_SUBSYSTEM_CONSOLE
 from desktop_support import has_attached_console
@@ -46,6 +47,90 @@ from modules.config import get_default_config
 _CLI_ALIVE_SECONDS = 1.5
 _GUI_EXIT_SECONDS = 15.0
 _SAMPLE_INTERVAL = 0.02
+_CONSOLE_SCREEN_PROBE = '''
+import ctypes
+import json
+import sys
+from ctypes import wintypes
+
+class COORD(ctypes.Structure):
+    _fields_ = [('X', ctypes.c_short), ('Y', ctypes.c_short)]
+
+class SMALL_RECT(ctypes.Structure):
+    _fields_ = [('Left', ctypes.c_short), ('Top', ctypes.c_short),
+                ('Right', ctypes.c_short), ('Bottom', ctypes.c_short)]
+
+class SCREEN_INFO(ctypes.Structure):
+    _fields_ = [('dwSize', COORD), ('dwCursorPosition', COORD),
+                ('wAttributes', wintypes.WORD), ('srWindow', SMALL_RECT),
+                ('dwMaximumWindowSize', COORD)]
+
+kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+kernel.AttachConsole.argtypes = [wintypes.DWORD]
+kernel.AttachConsole.restype = wintypes.BOOL
+kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD,
+    wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD,
+    wintypes.HANDLE]
+kernel.CreateFileW.restype = wintypes.HANDLE
+kernel.GetConsoleScreenBufferInfo.argtypes = [wintypes.HANDLE,
+    ctypes.POINTER(SCREEN_INFO)]
+kernel.GetConsoleScreenBufferInfo.restype = wintypes.BOOL
+kernel.ReadConsoleOutputCharacterW.argtypes = [wintypes.HANDLE,
+    wintypes.LPWSTR, wintypes.DWORD, COORD, ctypes.POINTER(wintypes.DWORD)]
+kernel.ReadConsoleOutputCharacterW.restype = wintypes.BOOL
+kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+kernel.CloseHandle.restype = wintypes.BOOL
+kernel.FreeConsole.argtypes = []
+kernel.FreeConsole.restype = wintypes.BOOL
+
+kernel.FreeConsole()
+if not kernel.AttachConsole(int(sys.argv[1])):
+    raise ctypes.WinError(ctypes.get_last_error())
+handle = kernel.CreateFileW('CONOUT$', 0x80000000, 3, None, 3, 0, None)
+if handle == wintypes.HANDLE(-1).value:
+    raise ctypes.WinError(ctypes.get_last_error())
+try:
+    info = SCREEN_INFO()
+    if not kernel.GetConsoleScreenBufferInfo(handle, ctypes.byref(info)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    width = info.srWindow.Right - info.srWindow.Left + 1
+    lines = []
+    for y in range(info.srWindow.Top, info.srWindow.Bottom + 1):
+        buffer = ctypes.create_unicode_buffer(width + 1)
+        count = wintypes.DWORD()
+        if not kernel.ReadConsoleOutputCharacterW(
+                handle, buffer, width, COORD(info.srWindow.Left, y),
+                ctypes.byref(count)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        lines.append(buffer[:count.value].rstrip())
+    print(json.dumps('\\n'.join(lines), ensure_ascii=True))
+finally:
+    kernel.CloseHandle(handle)
+    kernel.FreeConsole()
+'''
+
+
+def _read_console_screen(pid, expected, timeout=12.0):
+    """独立进程只读附加已确认 CLI 的控制台，等待可见提示出现。"""
+    deadline = time.monotonic() + timeout
+    last_screen = ''
+    last_error = ''
+    while time.monotonic() < deadline:
+        completed = subprocess.run(
+            [sys.executable, '-c', _CONSOLE_SCREEN_PROBE, str(pid)],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            timeout=10, creationflags=CREATE_NO_WINDOW)
+        if completed.returncode != 0:
+            last_error = completed.stderr
+            time.sleep(0.1)
+            continue
+        last_error = ''
+        last_screen = json.loads(completed.stdout)
+        if expected in last_screen:
+            return last_screen
+        time.sleep(0.1)
+    assert not last_error, f'控制台读屏失败：{last_error}'
+    return last_screen
 
 
 def _write_watch_config(path):
@@ -407,6 +492,43 @@ def test_frozen_cli_is_console_and_survives_gui_close(paired_package):
         time.sleep(0.5)
         assert cli.is_running(), 'GUI 正常退出后冻结 CLI 被终止'
         record_metric('cli_survived_gui_close', True)
+    finally:
+        if sampler is not None:
+            _stop_and_clean(sampler)
+        if gui is not None:
+            terminate(gui)
+
+
+def test_gui_launched_cli_console_text_survives_gui_close(paired_package):
+    """只读检查 GUI 按钮创建的 CLI 在 GUI 退出前后的可见屏幕文本。"""
+    cli_path = paired_package['cli']
+    gui_path = paired_package['gui']
+    cwd = paired_package['cwd']
+    config = cwd / '监视 配置.yaml'
+    _write_watch_config(config)
+
+    gui = None
+    sampler = None
+    try:
+        gui, hwnd = _start_gui(gui_path, config, cwd)
+        sampler = _GuiCliSampler(cli_path, _gui_owners(gui, hwnd))
+        sampler.start()
+        assert not sampler.confirmed, 'GUI 点击启动前已有同目录 CLI'
+        _invoke_launch_cli(hwnd, sampler)
+        cli = _wait_launched_cli(cli_path, sampler)
+        assert cli.exe() == str(cli_path)
+        assert cli.cmdline() == [str(cli_path), '-c', str(config)]
+        expected = '等待目标进程启动...'
+        before = _read_console_screen(cli.pid, expected)
+        assert expected in before, 'GUI 启动的 CLI 控制台未显示 watch 等待提示'
+        print(f'GUI 退出前控制台可见提示：{expected!r}，CLI PID={cli.pid}')
+
+        assert post_close(hwnd), 'WM_CLOSE 投递失败'
+        assert wait_exit(gui, _GUI_EXIT_SECONDS), 'GUI 未在 15s 内正常退出'
+        assert cli.is_running(), 'GUI 退出后 CLI 未保持存活'
+        after = _read_console_screen(cli.pid, expected)
+        assert expected in after, 'GUI 退出后 CLI 控制台不再可读 watch 等待提示'
+        print(f'GUI 退出后控制台可见提示：{expected!r}，CLI PID={cli.pid}')
     finally:
         if sampler is not None:
             _stop_and_clean(sampler)
