@@ -4,11 +4,14 @@
 
 import io
 import json
+import os
 import re
 import subprocess
 import time
+from pathlib import Path
 from urllib.request import urlopen
 
+import clr
 import psutil
 
 from desktop_support import GUI_TITLE
@@ -32,6 +35,40 @@ from desktop_support import window_owner
 from modules.config import _make_write_yaml
 from modules.config import get_default_config
 from modules.webgui.build_identity import read_identity_resource
+
+_WPF = (Path(os.environ['SystemRoot']) / 'Microsoft.NET' / 'Framework64'
+        / 'v4.0.30319' / 'WPF')
+clr.AddReference(str(_WPF / 'UIAutomationClient.dll'))
+clr.AddReference(str(_WPF / 'UIAutomationTypes.dll'))
+
+from System import IntPtr
+from System.Windows.Automation import AutomationElement
+from System.Windows.Automation import Condition
+from System.Windows.Automation import ControlType
+from System.Windows.Automation import PropertyCondition
+from System.Windows.Automation import TreeScope
+
+
+def _assert_webview_rendered(hwnd, timeout=10.0):
+    """从目标窗口的 Web 文档确认 Vue 已执行并渲染主页，而非仅有进程。"""
+    root = AutomationElement.FromHandle(IntPtr(hwnd))
+    document_condition = PropertyCondition(
+        AutomationElement.ControlTypeProperty, ControlType.Document)
+    expected = {('Button', '新建配置'), ('Text', '配置摘要'),
+                ('Button', '启动 CLI')}
+    deadline = time.monotonic() + timeout
+    observed = set()
+    while time.monotonic() < deadline:
+        for document in root.FindAll(TreeScope.Descendants, document_condition):
+            observed = {
+                (element.Current.ControlType.ProgrammaticName.split('.')[-1],
+                 element.Current.Name)
+                for element in document.FindAll(
+                    TreeScope.Descendants, Condition.TrueCondition)}
+            if expected <= observed:
+                return
+        time.sleep(0.05)
+    raise AssertionError(f'WebView2 未渲染冻结主页：缺少 {expected - observed}')
 
 
 def _write_clean_config(path):
@@ -156,27 +193,7 @@ def test_frozen_gui_serves_bundled_entry_and_assets(paired_package):
             if not ports:
                 time.sleep(0.05)
         assert len(ports) == 1, f'冻结 GUI loopback 端口异常：{ports}'
-        deadline = time.monotonic() + 10.0
-        renderer_connected = False
-        while time.monotonic() < deadline and not renderer_connected:
-            try:
-                for child in psutil.Process(process.pid).children(
-                        recursive=True):
-                    if 'msedgewebview2' not in child.name().lower():
-                        continue
-                    renderer_connected = any(
-                        connection.status == 'ESTABLISHED'
-                        and connection.raddr
-                        and connection.raddr.ip == '127.0.0.1'
-                        and connection.raddr.port == ports[0]
-                        for connection in child.net_connections(kind='tcp'))
-                    if renderer_connected:
-                        break
-            except psutil.Error:
-                renderer_connected = False
-            if not renderer_connected:
-                time.sleep(0.05)
-        assert renderer_connected, 'WebView2 未连接冻结 GUI 的资源服务'
+        _assert_webview_rendered(hwnd)
         base = f'http://127.0.0.1:{ports[0]}'
         with urlopen(base + '/', timeout=5) as response:
             html = response.read().decode('utf-8')
