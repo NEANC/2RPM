@@ -366,6 +366,15 @@ function Invoke-Recover {
             Set-RecoveryRequiredBestEffort
             exit 16
         }
+        # 目标为符号链接或 junction 时拒绝写穿，保留证据。
+        if (Test-Path -LiteralPath $targetPath) {
+            $targetItem = Get-Item -LiteralPath $targetPath -Force
+            if (($targetItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                Write-Log 'ERROR' ("recover target is reparse point: {0}" -f $component)
+                Set-RecoveryRequiredBestEffort
+                exit 16
+            }
+        }
         try {
             [System.IO.File]::Copy($backupPath, $targetPath, $true)
             $restoredDigest = Get-SHA256File $targetPath

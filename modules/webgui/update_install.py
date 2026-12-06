@@ -807,6 +807,10 @@ def _members_recoverable(payload, values):
     for member in payload['members']:
         component = member['component']
         old_digest = member['old_sha256'].lower()
+        if _is_reparse_point(Path(member['target'])):
+            return False
+        if _is_reparse_point(Path(member['backup'])):
+            return False
         current = _digest_or_none(member['target'])
         if current == old_digest:
             continue
@@ -889,14 +893,19 @@ def inspect_installation(root):
         dict: status 为 clear、active、recoverable 或 blocked，
         以及被判定的 transaction_id 与中文安全文案。
     """
+    install_root = Path(os.path.abspath(str(root)))
     try:
-        install_root = Path(os.path.abspath(str(root)))
-        transaction_root = install_root / TRANSACTION_DIR_NAME
-        if not transaction_root.exists():
-            return _report('clear', None)
-        if not transaction_root.is_dir():
+        _assert_install_root(install_root)
+    except UpdateInstallError:
+        return _report('blocked', None)
+    transaction_root = install_root / TRANSACTION_DIR_NAME
+    try:
+        info = os.stat(transaction_root)
+        if not stat.S_ISDIR(info.st_mode):
             return _report('blocked', None)
         entries = list(transaction_root.iterdir())
+    except FileNotFoundError:
+        return _report('clear', None)
     except OSError:
         return _report('blocked', None)
     lock_held = _probe_lock(transaction_root)
@@ -933,6 +942,9 @@ def inspect_installation(root):
     if lock_held:
         if nonterminal:
             return _report('active', nonterminal[0])
+        names = sorted(name for name, _status in results)
+        if names:
+            return _report('active', names[0])
         return _report('blocked', None)
     if active:
         return _report('active', active[0])
@@ -957,6 +969,7 @@ def request_recovery(root, transaction_id):
     if not _valid_plan_id(transaction_id):
         raise UpdateInstallError('安装计划标识非法')
     install_root = Path(os.path.abspath(str(root)))
+    _assert_install_root(install_root)
     report = inspect_installation(install_root)
     if (report.get('status') != 'recoverable'
             or report.get('transaction_id') != transaction_id):

@@ -1326,3 +1326,39 @@ def test_entry_recover_transaction_blocked_refuses_helper(
     assert code != 0
     assert called == []
     assert reports == [('请保留 .2rpm-update 并人工处理。', True)]
+
+
+def test_entry_recover_transaction_reports_start_failure(
+        monkeypatch, tmp_path):
+    """恢复 Helper 启动失败时给出原生失败提示且不创建会话。"""
+    reports = _collect_native_reports(monkeypatch)
+    transaction_id = 'a' * 32
+    monkeypatch.setattr(entry, '_install_root', lambda: tmp_path)
+    monkeypatch.setattr(
+        entry.update_install, 'inspect_installation',
+        lambda root: {
+            'status': 'recoverable',
+            'transaction_id': transaction_id,
+            'message': '',
+        })
+
+    def explode(root, requested):
+        raise entry.update_install.UpdateInstallError('无法启动恢复 Helper')
+
+    monkeypatch.setattr(entry.update_install, 'request_recovery', explode)
+    gui_calls = []
+    monkeypatch.setattr(
+        entry, '_run_gui', lambda config: gui_calls.append(config) or 0)
+    sessions = []
+    monkeypatch.setattr(
+        entry, '_create_session',
+        lambda *args, **kwargs: sessions.append((args, kwargs)))
+
+    code = entry.main(
+        ['--recover-transaction', transaction_id], environ={})
+
+    assert code == 1
+    assert gui_calls == []
+    assert sessions == []
+    assert reports == [
+        ('无法启动安装恢复，请保留 .2rpm-update 并人工处理。', True)]

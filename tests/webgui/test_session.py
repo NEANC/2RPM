@@ -24,6 +24,7 @@ from modules.webgui.update_flow import UpdateChecked
 from modules.webgui.update_flow import UpdateDownloadFinished
 from modules.webgui.update_flow import UpdateInstallFinished
 from modules.webgui.update_flow import UpdateProgress
+from modules.webgui.update_flow import UpdateRecoveryFinished
 
 
 def test_edit_order(h):
@@ -1336,6 +1337,25 @@ def test_retry_recovery_accepts_recoverable_and_reports_terminal(
         if recovery is not None and recovery['status'] == 'rolled_back':
             break
         time.sleep(0.01)
+    assert updater.update()['recovery'] == {
+        'transaction_id': transaction_id, 'status': 'rolled_back'}
+
+
+def test_recovery_terminal_applies_after_generation_change(updater):
+    """恢复终态按事务归属，不受更新代次递增影响；异事务仍丢弃。"""
+    transaction_id = 'c' * 32
+    flow = updater.session.update_flow
+    flow.begin_recovery(transaction_id)
+    generation = flow.state()['generation']
+    flow.invalidate('preferences')
+
+    updater.dispatcher.post(
+        UpdateRecoveryFinished(generation, 'd' * 32, 'rolled_back'))
+    assert updater.update()['recovery'] == {
+        'transaction_id': transaction_id, 'status': 'started'}
+
+    updater.dispatcher.post(
+        UpdateRecoveryFinished(generation, transaction_id, 'rolled_back'))
     assert updater.update()['recovery'] == {
         'transaction_id': transaction_id, 'status': 'rolled_back'}
 

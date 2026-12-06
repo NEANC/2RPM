@@ -517,7 +517,7 @@ def test_restore_failure_requires_recovery(fake_exe, tmp_path, monkeypatch):
         'cli').old_sha256
 
 
-def test_unknown_mode_writes_nothing(fake_exe, tmp_path, monkeypatch):
+def test_recover_without_state_is_refused(fake_exe, tmp_path, monkeypatch):
     sandbox = _make_sandbox(fake_exe, tmp_path, monkeypatch, ('cli',))
     old = _sha256(sandbox.targets['cli'])
 
@@ -1102,6 +1102,74 @@ def test_inspect_installation_blocks_corrupt_plan(
 
     assert report['status'] == 'blocked'
     assert report['transaction_id'] == sandbox.plan.plan_id
+
+
+def test_inspect_installation_clear_keeps_empty_transaction_root(tmp_path):
+    """空事务根视为 clear，且只读探测不留下锁文件。"""
+    transaction_root = tmp_path / update_install.TRANSACTION_DIR_NAME
+    transaction_root.mkdir()
+
+    report = update_install.inspect_installation(tmp_path)
+
+    assert report['status'] == 'clear'
+    assert list(transaction_root.iterdir()) == []
+
+
+def test_inspect_installation_blocks_transaction_root_file(tmp_path):
+    """事务根不是目录时不得当作 clear。"""
+    (tmp_path / update_install.TRANSACTION_DIR_NAME).write_text(
+        'x', encoding='utf-8')
+
+    assert update_install.inspect_installation(tmp_path)['status'] == 'blocked'
+
+
+def test_inspect_installation_blocks_transaction_without_state(
+        fake_exe, tmp_path, monkeypatch):
+    """缺少 state.ini 的事务无法解析，归为 blocked。"""
+    sandbox = _make_sandbox(fake_exe, tmp_path, monkeypatch, ('cli',))
+
+    report = update_install.inspect_installation(sandbox.plan.install_root)
+
+    assert report['status'] == 'blocked'
+    assert report['transaction_id'] == sandbox.plan.plan_id
+
+
+def test_inspect_installation_blocks_reparse_target(
+        fake_exe, tmp_path, monkeypatch):
+    """目标为重解析点时即使摘要匹配也不可恢复。"""
+    sandbox = _make_sandbox(fake_exe, tmp_path, monkeypatch, ('cli',))
+    old = sandbox.targets['cli'].read_bytes()
+    sandbox.member('cli').backup.write_bytes(old)
+    _write_recovery_state(sandbox, 'prepared', {
+        'cli': {'backup_verified': True},
+    })
+    target = sandbox.targets['cli']
+    target.unlink()
+    try:
+        os.symlink(str(sandbox.member('cli').backup), str(target))
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f'无法创建符号链接：{exc}')
+
+    report = update_install.inspect_installation(sandbox.plan.install_root)
+
+    assert report['status'] == 'blocked'
+
+
+def test_inspect_installation_active_when_lock_held_for_terminal_transaction(
+        fake_exe, tmp_path, monkeypatch):
+    """锁仍被占用时，即使只剩终态事务也报告 active。"""
+    sandbox = _make_sandbox(fake_exe, tmp_path, monkeypatch, ('cli',))
+    _seed_recovery_boundary(sandbox, 'committed')
+    root = sandbox.plan.install_root
+    handle = _hold_install_lock(root)
+    try:
+        report = update_install.inspect_installation(root)
+        assert report['status'] == 'active'
+        assert report['transaction_id'] == sandbox.plan.plan_id
+    finally:
+        _release_install_lock(handle)
+
+    assert update_install.inspect_installation(root)['status'] == 'clear'
 
 
 @pytest.mark.parametrize(

@@ -530,12 +530,16 @@ class UpdateFlow:
     def apply_event(self, event):
         """应用后台事件；代次或计划不匹配时丢弃。
 
+        恢复终态按事务标识归属，不参与更新代次门禁。
+
         Args:
             event: 检查或下载线程投递的事件。
 
         Returns:
             bool: 事件已应用时为 True。
         """
+        if isinstance(event, UpdateRecoveryFinished):
+            return self._apply_recovery_finished(event)
         if getattr(event, 'generation', None) != self._generation:
             return False
         if isinstance(event, UpdateChecked):
@@ -556,8 +560,6 @@ class UpdateFlow:
             return self._apply_download_cancelled(event)
         if isinstance(event, UpdateInstallFinished):
             return self._apply_install_finished(event)
-        if isinstance(event, UpdateRecoveryFinished):
-            return self._apply_recovery_finished(event)
         return False
 
     def _check_worker(self, generation, local_versions, allow_prerelease):
@@ -819,7 +821,9 @@ class UpdateFlow:
         return True
 
     def _apply_recovery_finished(self, event):
-        """应用恢复事务终态；旧代次、旧事务或已收敛事件一律丢弃。
+        """应用恢复事务终态；旧事务或已收敛事件一律丢弃。
+
+        恢复事件只按事务标识与实际状态判定，不受更新代次影响。
 
         Args:
             event: 恢复等待线程投递的终态事件。
