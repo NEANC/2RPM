@@ -779,6 +779,11 @@ def test_verify_artifact_read_failure_returns_one(tmp_path):
         [_VERIFY, _SHA, _HEX_A, _VERSION, ''], id='empty-version'),
     pytest.param(
         [_VERIFY, _SHA, _HEX_A, _VERSION, '   '], id='blank-version'),
+    pytest.param(
+        [_VERIFY, _SHA, _HEX_A, _VERSION, '--unknown'],
+        id='flag-as-version'),
+    pytest.param(
+        [_VERIFY, _SHA, _HEX_A, _VERSION, '-c'], id='short-flag-as-version'),
 ])
 def test_parse_verify_args_rejects_invalid_arguments(argv):
     """缺失、重复、未知参数与非法摘要或版本一律抛 ValueError。"""
@@ -799,6 +804,11 @@ def test_parse_verify_args_rejects_invalid_arguments(argv):
         [_VERIFY, _SHA, 'xyz', _VERSION, 'v4.0.0'], id='bad-digest'),
     pytest.param(
         [_VERIFY, _SHA, _HEX_A, _VERSION, ''], id='empty-version'),
+    pytest.param(
+        [_VERIFY, _SHA, _HEX_A, _VERSION, '--unknown'],
+        id='flag-as-version'),
+    pytest.param(
+        [_VERIFY, _SHA, _HEX_A, _VERSION, '-c'], id='short-flag-as-version'),
 ])
 def test_handle_early_maps_invalid_arguments_to_one(argv):
     """含验证标记但参数不合法时立即返回 1，不进入业务。"""

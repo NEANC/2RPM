@@ -99,7 +99,10 @@ def parse_verify_args(argv):
                 raise ValueError('重复参数：' + token)
             if index + 1 >= len(tokens):
                 raise ValueError('缺少取值：' + token)
-            values[token] = tokens[index + 1]
+            value = tokens[index + 1]
+            if value.startswith('-'):
+                raise ValueError('取值不能以 - 开头：' + token)
+            values[token] = value
             index += 2
             continue
         raise ValueError('未知参数：' + token)
