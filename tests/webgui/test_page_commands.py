@@ -127,7 +127,8 @@ def test_page_data_structure_and_catalogs(h):
     page_data = h.state.page_data
 
     assert set(page_data) == PAGE_DATA_KEYS
-    assert page_data['preferences'] == {'theme': 'dark', 'auto_save': True}
+    assert page_data['preferences'] == {
+        'theme': 'dark', 'auto_save': True, 'allow_prerelease': False}
     assert page_data['summary']['monitor']['kind'] == 'process'
     providers = [item['provider'] for item in page_data['channel_catalog']]
     assert providers == list(page_commands.CHANNEL_PROVIDERS)

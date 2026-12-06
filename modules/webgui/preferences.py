@@ -15,14 +15,17 @@ THEME_DARK = 'dark'
 THEMES = (THEME_SYSTEM, THEME_LIGHT, THEME_DARK)
 
 DEFAULT_AUTO_SAVE = True
+DEFAULT_ALLOW_PRERELEASE = False
 
 AUTO_SAVE_ENABLED_NOTICE = '开启后将自动保存当前及后续修改'
 NOT_PERSISTED_NOTICE = '未持久化'
 
 _SECTION_APPEARANCE = 'appearance'
 _SECTION_EDITING = 'editing'
+_SECTION_UPDATES = 'updates'
 _KEY_THEME = 'theme'
 _KEY_AUTO_SAVE = 'auto_save'
+_KEY_ALLOW_PRERELEASE = 'allow_prerelease'
 
 
 @dataclass(frozen=True)
@@ -31,6 +34,7 @@ class Preferences:
 
     theme: str = THEME_SYSTEM
     auto_save: bool = DEFAULT_AUTO_SAVE
+    allow_prerelease: bool = DEFAULT_ALLOW_PRERELEASE
 
 
 def default_preferences_path():
@@ -73,7 +77,15 @@ def load_preferences(path):
             _SECTION_EDITING, _KEY_AUTO_SAVE, fallback=DEFAULT_AUTO_SAVE)
     except ValueError:
         auto_save = DEFAULT_AUTO_SAVE
-    return Preferences(theme=theme, auto_save=auto_save)
+    try:
+        allow_prerelease = parser.getboolean(
+            _SECTION_UPDATES, _KEY_ALLOW_PRERELEASE,
+            fallback=DEFAULT_ALLOW_PRERELEASE)
+    except ValueError:
+        allow_prerelease = DEFAULT_ALLOW_PRERELEASE
+    return Preferences(
+        theme=theme, auto_save=auto_save,
+        allow_prerelease=allow_prerelease)
 
 
 def save_preferences(path, preferences):
@@ -124,6 +136,9 @@ def _render(preferences):
     parser[_SECTION_APPEARANCE] = {_KEY_THEME: preferences.theme}
     parser[_SECTION_EDITING] = {
         _KEY_AUTO_SAVE: 'true' if preferences.auto_save else 'false'}
+    parser[_SECTION_UPDATES] = {
+        _KEY_ALLOW_PRERELEASE:
+            'true' if preferences.allow_prerelease else 'false'}
     buffer = []
     for section in parser.sections():
         buffer.append(f'[{section}]')

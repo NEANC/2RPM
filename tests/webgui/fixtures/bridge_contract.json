@@ -3,8 +3,11 @@
   "actions": [
     "cancel_test",
     "cancel_transaction",
+    "cancel_update",
+    "check_updates",
     "close",
     "confirm",
+    "confirm_update",
     "hide_result",
     "launch_cli",
     "list_add",
@@ -17,6 +20,7 @@
     "open_external",
     "open_log_dir",
     "prepare_test",
+    "prepare_update",
     "preview",
     "retry_test",
     "save",
@@ -106,7 +110,8 @@
       "test": "object|null",
       "path": "string|null",
       "page_data": "object",
-      "launch": "object|null"
+      "launch": "object|null",
+      "update": "object|null"
     }
   },
   "reply": {

@@ -104,6 +104,8 @@ function isStateView(value: unknown): value is StateView {
     && (value.path === null || typeof value.path === 'string')
     && isRecord(value.page_data)
     && (value.launch === null || isRecord(value.launch))
+    && (value.update === null || value.update === undefined
+      || isRecord(value.update))
 }
 
 function parseReply(value: unknown): Reply {

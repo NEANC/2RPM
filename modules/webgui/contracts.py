@@ -34,6 +34,10 @@ ActionName = Literal[
     'launch_cli',
     'open_log_dir',
     'open_external',
+    'check_updates',
+    'prepare_update',
+    'confirm_update',
+    'cancel_update',
 ]
 
 ACTION_NAMES = frozenset(get_args(ActionName))
@@ -89,6 +93,7 @@ class StateView:
     path: str | None
     page_data: dict[str, object]
     launch: dict[str, object] | None
+    update: dict[str, object] | None = None
 
 
 @dataclass(frozen=True)
@@ -176,6 +181,7 @@ def state_to_dict(state):
         'path': state.path,
         'page_data': copy.deepcopy(state.page_data),
         'launch': copy.deepcopy(state.launch),
+        'update': copy.deepcopy(state.update),
     }
 
 

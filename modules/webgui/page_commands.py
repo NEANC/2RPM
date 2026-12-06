@@ -215,19 +215,21 @@ def screenshot_variable_catalog(config):
     return entries
 
 
-def preference_view(theme, auto_save):
+def preference_view(theme, auto_save, allow_prerelease=False):
     """把会话偏好转换为只含深色或浅色的页面数据。
 
     Args:
         theme: 会话偏好中的主题。
         auto_save: 自动保存开关。
+        allow_prerelease: 是否允许预发布更新候选。
 
     Returns:
-        dict: theme 仅为 dark/light，auto_save 为布尔值。
+        dict: theme 仅为 dark/light，auto_save 与 allow_prerelease 为布尔值。
     """
     return {
         'theme': 'light' if theme == 'light' else 'dark',
         'auto_save': auto_save is True,
+        'allow_prerelease': allow_prerelease is True,
     }
 
 

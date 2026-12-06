@@ -26,12 +26,19 @@ export type ActionName =
   | 'launch_cli'
   | 'open_log_dir'
   | 'open_external'
+  | 'check_updates'
+  | 'prepare_update'
+  | 'confirm_update'
+  | 'cancel_update'
 
 export const ACTION_NAMES: readonly ActionName[] = [
   'cancel_test',
   'cancel_transaction',
+  'cancel_update',
+  'check_updates',
   'close',
   'confirm',
+  'confirm_update',
   'hide_result',
   'launch_cli',
   'list_add',
@@ -44,6 +51,7 @@ export const ACTION_NAMES: readonly ActionName[] = [
   'open_external',
   'open_log_dir',
   'prepare_test',
+  'prepare_update',
   'preview',
   'retry_test',
   'save',
@@ -176,6 +184,7 @@ export interface StateView {
   path: string | null
   page_data: Record<string, unknown>
   launch: Record<string, unknown> | null
+  update?: Record<string, unknown> | null
 }
 
 export interface Reply {
