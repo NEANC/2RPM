@@ -28,6 +28,7 @@ CLI_SPEC = ROOT / '2RPM.spec'
 WORKFLOW = ROOT / '.github' / 'workflows' / 'build-webgui.yml'
 FRONTEND_DIST = ROOT / 'frontend' / 'dist'
 IDENTITY_VERSION_FILE = ROOT / 'build' / 'webgui' / 'identity_version.txt'
+CLI_IDENTITY_VERSION_FILE = ROOT / 'build' / 'cli' / 'identity_version.txt'
 
 _COMMIT = 'a' * 40
 _VERSION = 'v4.0.0-build.abc'
@@ -43,17 +44,19 @@ def stage_git_snapshot(monkeypatch):
                         lambda _root: 'sha256:' + '0' * 64)
 
 
-def _identity(version, commit=_COMMIT):
-    """构造测试用的 PyInstaller 构建身份。
+def _identity(version, commit=_COMMIT, *, component='gui'):
+    """构造测试用的 PyInstaller 组件构建身份。
 
     Args:
         version: 完整版本。
         commit: 40 位提交。
+        component: 组件名，gui 或 cli。
 
     Returns:
-        BuildIdentity: 固定工具与架构的身份。
+        BuildIdentity: 固定工具与架构的组件身份。
     """
-    return BuildIdentity(version, 'PyInstaller', 'AMD64', commit)
+    return BuildIdentity(
+        version, 'PyInstaller', 'AMD64', commit, '2RPM', component)
 
 
 class _Call:
@@ -119,7 +122,8 @@ def test_parse_commit_rejects_invalid(commit):
         build_webgui.parse_commit(commit)
 
 
-def _write_inputs(root, *, head=_COMMIT, dirty=False, allow_dirty=False):
+def _write_inputs(root, *, head=_COMMIT, dirty=False, allow_dirty=False,
+                  component=None):
     """以注入的 Git 状态调用 write_inputs。
 
     Args:
@@ -127,6 +131,7 @@ def _write_inputs(root, *, head=_COMMIT, dirty=False, allow_dirty=False):
         head: 注入的 HEAD 提交。
         dirty: 注入的工作树脏状态。
         allow_dirty: 是否显式允许试包。
+        component: 只写入的组件；None 表示同时写入 GUI 与 CLI。
 
     Returns:
         dict: 生成的构建记录。
@@ -135,7 +140,8 @@ def _write_inputs(root, *, head=_COMMIT, dirty=False, allow_dirty=False):
     assets.mkdir(parents=True, exist_ok=True)
     (assets / 'index.html').write_bytes(b'index')
     return build_webgui.write_inputs(
-        root, _VERSION, _COMMIT, allow_dirty=allow_dirty,
+        root, _VERSION, _COMMIT, component=component,
+        allow_dirty=allow_dirty,
         head_resolver=lambda _root: head,
         dirty_checker=lambda _root: dirty,
         digest_resolver=lambda _root: 'sha256:' + '1' * 64)
@@ -151,6 +157,11 @@ def test_write_inputs_rejects_dirty_without_flag(tmp_path):
         _write_inputs(tmp_path, dirty=True)
 
 
+def test_write_inputs_rejects_unknown_component(tmp_path):
+    with pytest.raises(build_webgui.BuildError):
+        _write_inputs(tmp_path, component='worker')
+
+
 def test_write_inputs_records_identity_and_record(tmp_path):
     record = _write_inputs(tmp_path, dirty=True, allow_dirty=True)
 
@@ -161,11 +172,35 @@ def test_write_inputs_records_identity_and_record(tmp_path):
         'tool': 'PyInstaller',
         'architecture': platform.machine(),
         'commit': _COMMIT,
+        'product': '2RPM',
+        'component': 'gui',
     }
     assert (build / 'identity_version.txt').is_file()
     assert record['dirty'] is True
+    assert record['product'] == '2RPM'
+    assert record['component'] == 'gui'
     assert record['source_digest'] == 'sha256:' + '1' * 64
     assert build_webgui.load_record(tmp_path) == record
+
+
+def test_write_inputs_defaults_to_both_components(tmp_path):
+    record = _write_inputs(tmp_path)
+
+    assert record['component'] == 'gui'
+    for name in ('webgui', 'cli'):
+        component_build = tmp_path / 'build' / name
+        assert (component_build / 'identity.json').is_file()
+        assert (component_build / 'identity_version.txt').is_file()
+    assert build_webgui.load_record(tmp_path)['component'] == 'gui'
+    assert build_webgui.load_record(tmp_path, 'cli')['component'] == 'cli'
+
+
+def test_write_inputs_single_component_only_writes_cli(tmp_path):
+    record = _write_inputs(tmp_path, component='cli')
+
+    assert record['component'] == 'cli'
+    assert (tmp_path / 'build' / 'cli' / 'build-record.json').is_file()
+    assert not (tmp_path / 'build' / 'webgui').exists()
 
 
 def test_version_resource_text_keeps_identity():
@@ -186,6 +221,19 @@ def test_version_resource_text_keeps_identity():
     file_info = next(call for name, call in calls if name == 'FixedFileInfo')
     assert file_info.kwargs['filevers'] == (4, 0, 0, 0)
     assert file_info.kwargs['prodvers'] == (4, 0, 0, 0)
+
+
+def test_identity_json_round_trip_and_legacy_four_fields():
+    identity = _identity(_VERSION, component='cli')
+
+    assert identity_from_json(identity_to_json(identity)) == identity
+
+    legacy = identity_from_json(
+        '{"version": "v4.0.0", "tool": "PyInstaller",'
+        ' "architecture": "AMD64", "commit": "' + _COMMIT + '"}')
+    assert legacy == BuildIdentity('v4.0.0', 'PyInstaller', 'AMD64', _COMMIT)
+    assert legacy.product == ''
+    assert legacy.component == ''
 
 
 def test_build_lock_installs_adbutils_from_source():
@@ -233,23 +281,21 @@ def test_read_identity_resource_reads_version_string(monkeypatch, tmp_path):
         tmp_path / '2RPM.exe') == identity
 
 
-def _prepare_root(root, version, *, dirty=False):
-    """在临时根目录伪造构建记录、身份与两份 EXE。
+def _write_component_inputs(root, component, version, *, dirty):
+    """写入单个组件的身份与构建记录。
 
     Args:
         root: 临时仓库根。
+        component: 组件名，gui 或 cli。
         version: 完整版本。
         dirty: 构建记录是否标记为 dirty。
 
     Returns:
         BuildIdentity: 与构建记录一致的身份。
     """
-    build = root / 'build' / 'webgui'
+    build = root / 'build' / ('webgui' if component == 'gui' else 'cli')
     build.mkdir(parents=True, exist_ok=True)
-    assets = root / 'frontend' / 'dist'
-    assets.mkdir(parents=True, exist_ok=True)
-    (assets / 'index.html').write_bytes(b'index')
-    identity = _identity(version)
+    identity = _identity(version, component=component)
     (build / 'identity.json').write_text(
         identity_to_json(identity), encoding='utf-8')
     record = {
@@ -257,17 +303,55 @@ def _prepare_root(root, version, *, dirty=False):
         'tool': 'PyInstaller',
         'architecture': 'AMD64',
         'commit': _COMMIT,
+        'product': '2RPM',
+        'component': component,
         'dirty': dirty,
         'source_digest': 'sha256:' + '0' * 64,
         'frontend_digest': build_webgui.frontend_dist_digest(root),
     }
     (build / 'build-record.json').write_text(
         json.dumps(record), encoding='utf-8')
+    return identity
+
+
+def _prepare_root(root, version, *, dirty=False, cli_version=None):
+    """在临时根目录伪造两个组件的构建记录、身份与两份 EXE。
+
+    Args:
+        root: 临时仓库根。
+        version: GUI 组件的完整版本，也是 CLI 的默认版本。
+        dirty: 构建记录是否标记为 dirty。
+        cli_version: CLI 组件的独立版本；None 时与 GUI 相同。
+
+    Returns:
+        dict: gui 与 cli 对应的构建身份。
+    """
+    assets = root / 'frontend' / 'dist'
+    assets.mkdir(parents=True, exist_ok=True)
+    (assets / 'index.html').write_bytes(b'index')
+    identities = {
+        'gui': _write_component_inputs(root, 'gui', version, dirty=dirty),
+        'cli': _write_component_inputs(
+            root, 'cli', cli_version or version, dirty=dirty),
+    }
     dist = root / 'dist'
     dist.mkdir(exist_ok=True)
     (dist / '2RPM-GUI.exe').write_bytes(b'gui-binary')
     (dist / '2RPM.exe').write_bytes(b'cli-binary')
-    return identity
+    return identities
+
+
+def _identity_reader(identities):
+    """按产物文件名返回对应组件的构建身份。
+
+    Args:
+        identities: gui 与 cli 对应的构建身份。
+
+    Returns:
+        callable: 供 ``stage`` 注入的身份读取函数。
+    """
+    return lambda path: (
+        identities['gui'] if path.name == '2RPM-GUI.exe' else identities['cli'])
 
 
 @pytest.fixture
@@ -278,10 +362,10 @@ def staged_archive(monkeypatch):
 
 
 def test_pair_has_full_tag_arch_commit(tmp_path, staged_archive):
-    identity = _prepare_root(tmp_path, _VERSION)
+    identities = _prepare_root(tmp_path, _VERSION)
 
     manifest = stage_webgui.stage(
-        tmp_path, _VERSION, resource_reader=lambda _path: identity)
+        tmp_path, _VERSION, resource_reader=_identity_reader(identities))
 
     base = tmp_path / 'staging' / 'PyInstaller'
     release = base / 'release'
@@ -297,12 +381,29 @@ def test_pair_has_full_tag_arch_commit(tmp_path, staged_archive):
     assert manifest['commit'] == _COMMIT
     assert manifest['tool'] == 'PyInstaller'
     assert manifest['releasable'] is True
+    assert manifest['components'] == {
+        'gui': {
+            'product': '2RPM',
+            'version': _VERSION,
+            'tool': 'PyInstaller',
+            'architecture': 'AMD64',
+            'commit': _COMMIT,
+        },
+        'cli': {
+            'product': '2RPM',
+            'version': _VERSION,
+            'tool': 'PyInstaller',
+            'architecture': 'AMD64',
+            'commit': _COMMIT,
+        },
+    }
 
     release_manifest = json.loads(
         (release / 'manifest.json').read_text(encoding='utf-8'))
     for key in ('version', 'tool', 'architecture', 'commit', 'dirty',
                 'releasable', 'source_digest', 'frontend_digest'):
         assert release_manifest[key] == manifest[key]
+    assert release_manifest['components'] == manifest['components']
     assert [
         item['name'] for item in release_manifest['files']
     ] == [gui.name, cli.name]
@@ -313,12 +414,81 @@ def test_pair_has_full_tag_arch_commit(tmp_path, staged_archive):
         assert f'{digest}  {name}' in lines
 
 
-def test_dirty_pair_only_stages_local(tmp_path, staged_archive):
-    version = 'v4.0.0-pywebview.local'
-    identity = _prepare_root(tmp_path, version, dirty=True)
+def test_gui_only_stage_does_not_require_cli(tmp_path, staged_archive):
+    identities = _prepare_root(tmp_path, _VERSION)
+    (tmp_path / 'dist' / '2RPM.exe').unlink()
 
     manifest = stage_webgui.stage(
-        tmp_path, version, resource_reader=lambda _path: identity)
+        tmp_path, _VERSION, components=('gui',),
+        resource_reader=_identity_reader(identities))
+
+    base = tmp_path / 'staging' / 'PyInstaller'
+    assert (base / 'local' / '2RPM-GUI.exe').is_file()
+    assert not (base / 'local' / '2RPM.exe').exists()
+    assert sorted(path.name for path in (base / 'release').glob('*.exe')) == [
+        f'2RPM-GUI-PyInstaller-{_VERSION}.exe',
+    ]
+    assert set(manifest['components']) == {'gui'}
+    assert [item['name'] for item in manifest['files']] == ['2RPM-GUI.exe']
+
+
+def test_cli_only_stage_does_not_require_gui(tmp_path, staged_archive):
+    identities = _prepare_root(tmp_path, 'v4.0.0', cli_version='v4.0.1')
+    (tmp_path / 'dist' / '2RPM-GUI.exe').unlink()
+
+    manifest = stage_webgui.stage(
+        tmp_path, 'v4.0.1', components=('cli',),
+        resource_reader=_identity_reader(identities))
+
+    base = tmp_path / 'staging' / 'PyInstaller'
+    assert (base / 'local' / '2RPM.exe').is_file()
+    assert not (base / 'local' / '2RPM-GUI.exe').exists()
+    assert sorted(path.name for path in (base / 'release').glob('*.exe')) == [
+        '2RPM-PyInstaller-v4.0.1.exe',
+    ]
+    assert manifest['version'] == 'v4.0.1'
+    assert set(manifest['components']) == {'cli'}
+    assert manifest['components']['cli']['version'] == 'v4.0.1'
+
+
+def test_gui_and_cli_versions_named_independently(tmp_path, staged_archive):
+    identities = _prepare_root(tmp_path, 'v4.0.1', cli_version='v4.0.2')
+
+    manifest = stage_webgui.stage(
+        tmp_path, 'v4.0.1', components=('cli', 'gui'),
+        resource_reader=_identity_reader(identities))
+
+    release = tmp_path / 'staging' / 'PyInstaller' / 'release'
+    assert sorted(path.name for path in release.glob('*.exe')) == [
+        '2RPM-GUI-PyInstaller-v4.0.1.exe',
+        '2RPM-PyInstaller-v4.0.2.exe',
+    ]
+    assert manifest['version'] == 'v4.0.1'
+    assert manifest['components'] == {
+        'gui': {
+            'product': '2RPM', 'version': 'v4.0.1', 'tool': 'PyInstaller',
+            'architecture': 'AMD64', 'commit': _COMMIT},
+        'cli': {
+            'product': '2RPM', 'version': 'v4.0.2', 'tool': 'PyInstaller',
+            'architecture': 'AMD64', 'commit': _COMMIT},
+    }
+
+
+def test_stage_rejects_empty_components(tmp_path, staged_archive):
+    identities = _prepare_root(tmp_path, _VERSION)
+
+    with pytest.raises(stage_webgui.StageError):
+        stage_webgui.stage(
+            tmp_path, _VERSION, components=(),
+            resource_reader=_identity_reader(identities))
+
+
+def test_dirty_pair_only_stages_local(tmp_path, staged_archive):
+    version = 'v4.0.0-pywebview.local'
+    identities = _prepare_root(tmp_path, version, dirty=True)
+
+    manifest = stage_webgui.stage(
+        tmp_path, version, resource_reader=_identity_reader(identities))
 
     base = tmp_path / 'staging' / 'PyInstaller'
     assert manifest['releasable'] is False
@@ -328,14 +498,13 @@ def test_dirty_pair_only_stages_local(tmp_path, staged_archive):
 
 
 def test_clean_stage_replaces_previous_release(tmp_path, staged_archive):
-    _prepare_root(tmp_path, 'v4.0.0')
+    first = _prepare_root(tmp_path, 'v4.0.0')
     stage_webgui.stage(
-        tmp_path, 'v4.0.0',
-        resource_reader=lambda _path: _identity('v4.0.0'))
-    identity = _prepare_root(tmp_path, 'v4.0.1')
+        tmp_path, 'v4.0.0', resource_reader=_identity_reader(first))
+    second = _prepare_root(tmp_path, 'v4.0.1')
 
     stage_webgui.stage(
-        tmp_path, 'v4.0.1', resource_reader=lambda _path: identity)
+        tmp_path, 'v4.0.1', resource_reader=_identity_reader(second))
 
     release = tmp_path / 'staging' / 'PyInstaller' / 'release'
     assert sorted(path.name for path in release.glob('*.exe')) == [
@@ -346,7 +515,7 @@ def test_clean_stage_replaces_previous_release(tmp_path, staged_archive):
 
 def test_clean_stage_rejects_source_changed_after_identity(tmp_path, monkeypatch):
     """身份生成后源码变化不能进入正式 release。"""
-    identity = _prepare_root(tmp_path, _VERSION)
+    identities = _prepare_root(tmp_path, _VERSION)
     monkeypatch.setattr(
         stage_webgui, 'resolve_head', lambda _root: _COMMIT, raising=False)
     monkeypatch.setattr(
@@ -358,7 +527,7 @@ def test_clean_stage_rejects_source_changed_after_identity(tmp_path, monkeypatch
 
     with pytest.raises(stage_webgui.StageError):
         stage_webgui.stage(
-            tmp_path, _VERSION, resource_reader=lambda _path: identity)
+            tmp_path, _VERSION, resource_reader=_identity_reader(identities))
 
     assert not (tmp_path / 'staging' / 'PyInstaller' / 'release').exists()
 
@@ -366,7 +535,7 @@ def test_clean_stage_rejects_source_changed_after_identity(tmp_path, monkeypatch
 def test_clean_stage_rejects_frontend_dist_changed_after_identity(
         tmp_path, monkeypatch):
     """身份生成后替换实际打包的前端资源不能进入 release。"""
-    identity = _prepare_root(tmp_path, _VERSION)
+    identities = _prepare_root(tmp_path, _VERSION)
     assets = tmp_path / 'frontend' / 'dist'
     expected = build_webgui.frontend_dist_digest(tmp_path)
     (assets / 'index.html').write_bytes(b'replaced')
@@ -374,7 +543,7 @@ def test_clean_stage_rejects_frontend_dist_changed_after_identity(
 
     with pytest.raises(stage_webgui.StageError):
         stage_webgui.stage(
-            tmp_path, _VERSION, resource_reader=lambda _path: identity)
+            tmp_path, _VERSION, resource_reader=_identity_reader(identities))
 
     assert not (tmp_path / 'staging' / 'PyInstaller' / 'release').exists()
 
@@ -468,7 +637,7 @@ def test_stage_rejects_damaged_identity_file(tmp_path):
 
 def test_stage_reports_release_write_failure(tmp_path, monkeypatch,
                                              staged_archive):
-    identity = _prepare_root(tmp_path, _VERSION)
+    identities = _prepare_root(tmp_path, _VERSION)
 
     def fail(_directory):
         raise OSError('locked')
@@ -477,15 +646,15 @@ def test_stage_reports_release_write_failure(tmp_path, monkeypatch,
 
     with pytest.raises(stage_webgui.StageError):
         stage_webgui.stage(
-            tmp_path, _VERSION, resource_reader=lambda _path: identity)
+            tmp_path, _VERSION, resource_reader=_identity_reader(identities))
 
 
 def test_stage_rejects_version_mismatch(tmp_path):
-    identity = _prepare_root(tmp_path, _VERSION)
+    identities = _prepare_root(tmp_path, _VERSION)
 
     with pytest.raises(stage_webgui.StageError):
         stage_webgui.stage(
-            tmp_path, 'v4.0.0', resource_reader=lambda _path: identity)
+            tmp_path, 'v4.0.0', resource_reader=_identity_reader(identities))
 
 
 def test_stage_rejects_identity_mismatch(tmp_path):
@@ -499,24 +668,24 @@ def test_stage_rejects_identity_mismatch(tmp_path):
 
 @pytest.mark.parametrize('missing', ('2RPM-GUI.exe', '2RPM.exe'))
 def test_stage_rejects_missing_executable(tmp_path, missing):
-    identity = _prepare_root(tmp_path, _VERSION)
+    identities = _prepare_root(tmp_path, _VERSION)
     (tmp_path / 'dist' / missing).unlink()
 
     with pytest.raises(stage_webgui.StageError):
         stage_webgui.stage(
-            tmp_path, _VERSION, resource_reader=lambda _path: identity)
+            tmp_path, _VERSION, resource_reader=_identity_reader(identities))
 
 
 def test_dirty_stage_refuses_existing_release(tmp_path, staged_archive):
     version = 'v4.0.0-pywebview.local'
-    identity = _prepare_root(tmp_path, version, dirty=True)
+    identities = _prepare_root(tmp_path, version, dirty=True)
     release = tmp_path / 'staging' / 'PyInstaller' / 'release'
     release.mkdir(parents=True)
     (release / 'old.exe').touch()
 
     with pytest.raises(stage_webgui.StageError):
         stage_webgui.stage(
-            tmp_path, version, resource_reader=lambda _path: identity)
+            tmp_path, version, resource_reader=_identity_reader(identities))
 
 
 def _parse(path):
@@ -701,6 +870,16 @@ def test_manual_workflow_read_only_artifact():
     assert text.index('tools/build_webgui.py') < positions[3]
 
 
+def test_specs_read_component_identity_paths():
+    gui_strings = _strings(_parse(GUI_SPEC))
+    cli_strings = _strings(_parse(CLI_SPEC))
+
+    assert 'webgui' in gui_strings
+    assert 'cli' in cli_strings
+    assert 'identity_version.txt' in gui_strings
+    assert 'identity_version.txt' in cli_strings
+
+
 def test_cli_console_and_no_gui_dependency():
     tree = _parse(CLI_SPEC)
     calls = _execute_spec(CLI_SPEC)
@@ -716,7 +895,8 @@ def test_cli_console_and_no_gui_dependency():
     assert exe_kwargs['console'] is True
     assert 'COLLECT' not in _called_names(tree)
     version = exe_kwargs['version']
-    assert version is None or Path(str(version)).resolve() == IDENTITY_VERSION_FILE
+    assert (version is None
+            or Path(str(version)).resolve() == CLI_IDENTITY_VERSION_FILE)
 
     for text in _strings(tree):
         for token in ('webview', '2rpm_gui', 'frontend'):

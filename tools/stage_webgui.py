@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # -_- coding: utf-8 -_-
-"""核对两份 EXE 的构建身份并建立 staging 目录与 SHA256 清单。
+"""核对单个或两个组件 EXE 的构建身份并建立 staging 目录与 SHA256 清单。
 
 dirty 试包只写入 ``staging/PyInstaller/local``；清洁构建额外写入
-``staging/PyInstaller/release``，release 文件名带完整版本。
+``staging/PyInstaller/release``，release 文件名带各组件的完整版本。
 """
 
 import argparse
@@ -23,6 +23,7 @@ from modules.webgui.build_identity import identity_from_json
 from modules.webgui.build_identity import read_identity_resource
 from modules.webgui.build_identity import release_names
 from tools.build_webgui import BuildError
+from tools.build_webgui import COMPONENT_PARTS
 from tools.build_webgui import frontend_dist_digest
 from tools.build_webgui import load_record
 from tools.build_webgui import parse_version
@@ -31,10 +32,9 @@ from tools.build_webgui import is_working_tree_dirty
 from tools.build_webgui import source_tree_digest
 
 TOOL = 'PyInstaller'
-GUI_NAME = '2RPM-GUI.exe'
-CLI_NAME = '2RPM.exe'
+COMPONENT_NAMES = ('gui', 'cli')
+STABLE_NAMES = {'gui': '2RPM-GUI.exe', 'cli': '2RPM.exe'}
 STAGING_PARTS = ('staging', 'PyInstaller')
-BUILD_PARTS = ('build', 'webgui')
 
 
 class StageError(Exception):
@@ -78,15 +78,16 @@ def _sha256(path):
     return digest.hexdigest()
 
 
-def manifest_for(record, files):
+def manifest_for(record, files, components=None):
     """按构建记录生成 staging 清单。
 
     Args:
-        record: 六字段构建记录。
+        record: 顶层构建记录；GUI 选中时取 GUI，否则取 CLI。
         files: 已复制产物的清单条目。
+        components: 组件名到身份摘要的映射。
 
     Returns:
-        dict: 含发布判定与文件摘要的清单。
+        dict: 含发布判定、组件映射与文件摘要的清单。
     """
     return {
         'version': record['version'],
@@ -97,27 +98,27 @@ def manifest_for(record, files):
         'releasable': not record['dirty'],
         'source_digest': record['source_digest'],
         'frontend_digest': record['frontend_digest'],
+        'components': dict(components or {}),
         'files': list(files),
     }
 
 
-def verify_pair(sources, identity, *, resource_reader=None):
-    """核对两份 EXE 存在且内嵌身份与记录一致。
+def verify_component(source, identity, *, resource_reader=None):
+    """核对单个 EXE 存在且内嵌身份与记录一致。
 
     Args:
-        sources: 依次为 GUI 与 CLI 的候选路径。
+        source: 待归档的 EXE。
         identity: 构建记录对应的身份。
         resource_reader: 读取 EXE 身份的注入点。
 
     Raises:
-        StageError: 文件缺失或任一身份不一致。
+        StageError: 文件缺失或身份不一致。
     """
+    if not source.is_file():
+        raise StageError(f'缺少构建产物：{source.name}')
     reader = read_identity_resource if resource_reader is None else resource_reader
-    for path in sources:
-        if not path.is_file():
-            raise StageError(f'缺少构建产物：{path.name}')
-        if reader(path) != identity:
-            raise StageError(f'构建产物身份不一致：{path.name}')
+    if reader(source) != identity:
+        raise StageError(f'构建产物身份不一致：{source.name}')
 
 
 def verify_embedded_frontend(executable, root):
@@ -158,11 +159,12 @@ def verify_embedded_frontend(executable, root):
         raise StageError('无法核验 GUI 内嵌前端资源') from None
 
 
-def _load_identity(root):
-    """读取 ``build/webgui/identity.json`` 并严格解析。
+def _load_identity(root, component):
+    """读取指定组件目录下的 ``identity.json`` 并严格解析。
 
     Args:
         root: 仓库根目录。
+        component: 组件名，gui 或 cli。
 
     Returns:
         BuildIdentity: 已解析的身份。
@@ -170,7 +172,8 @@ def _load_identity(root):
     Raises:
         StageError: 身份文件缺失或不合法。
     """
-    path = Path(root).joinpath(*BUILD_PARTS) / 'identity.json'
+    path = (
+        Path(root).joinpath(*COMPONENT_PARTS[component]) / 'identity.json')
     try:
         text = path.read_text(encoding='utf-8')
     except (OSError, UnicodeDecodeError):
@@ -179,6 +182,54 @@ def _load_identity(root):
     if identity is None:
         raise StageError('身份文件缺失或不可读')
     return identity
+
+
+def _validate_component(root, component, record, resource_reader):
+    """校验单个组件的记录、身份、清洁度与产物。
+
+    Args:
+        root: 仓库根目录。
+        component: 组件名，gui 或 cli。
+        record: 该组件的构建记录。
+        resource_reader: 读取 EXE 身份的注入点。
+
+    Returns:
+        tuple[Path, BuildIdentity]: 产物路径与其身份。
+
+    Raises:
+        StageError: 工具、身份、前端资源、源码或产物不符合要求。
+    """
+    if record['tool'] != TOOL:
+        raise StageError('构建工具不受支持')
+    identity = _load_identity(root, component)
+    expected = BuildIdentity(
+        record['version'], record['tool'], record['architecture'],
+        record['commit'], record['product'], record['component'])
+    if identity != expected:
+        raise StageError('身份文件与构建记录不一致')
+    if component == 'gui':
+        try:
+            resources_match = (
+                frontend_dist_digest(root) == record['frontend_digest'])
+        except (BuildError, OSError):
+            resources_match = False
+        if not resources_match:
+            raise StageError('构建身份生成后前端资源已变化')
+    if not record['dirty']:
+        try:
+            unchanged = (
+                resolve_head(root) == record['commit']
+                and not is_working_tree_dirty(root)
+                and source_tree_digest(root) == record['source_digest'])
+        except (BuildError, OSError):
+            unchanged = False
+        if not unchanged:
+            raise StageError('构建身份生成后源码已变化')
+    source = root / 'dist' / STABLE_NAMES[component]
+    verify_component(source, identity, resource_reader=resource_reader)
+    if component == 'gui':
+        verify_embedded_frontend(source, root)
+    return source, identity
 
 
 def _copy(source, target):
@@ -229,15 +280,16 @@ def _clear_release(directory):
                 path.unlink(missing_ok=True)
 
 
-def _stage_directory(directory, sources, targets, record, *,
+def _stage_directory(directory, sources, targets, record, components, *,
                      clear=False):
-    """把一对产物复制到目录并写入清单与摘要表。
+    """把所选组件产物复制到目录并写入清单与摘要表。
 
     Args:
         directory: staging 目标目录。
-        sources: 依次为 GUI 与 CLI 的源文件。
-        targets: 依次为 GUI 与 CLI 的目标文件名。
-        record: 六字段构建记录。
+        sources: 与 ``targets`` 对应的源文件。
+        targets: 与 ``sources`` 对应的目标文件名。
+        record: 顶层构建记录。
+        components: 组件名到身份摘要的映射。
         clear: 写入前是否清理旧版本产物。
 
     Returns:
@@ -250,7 +302,7 @@ def _stage_directory(directory, sources, targets, record, *,
             _copy(source, directory / name)
             for source, name in zip(sources, targets)
         ]
-        manifest = manifest_for(record, files)
+        manifest = manifest_for(record, files, components)
         _write_json(directory / 'manifest.json', manifest)
         _write_text(
             directory / 'SHA256SUMS.txt',
@@ -260,12 +312,52 @@ def _stage_directory(directory, sources, targets, record, *,
     return manifest
 
 
-def stage(root, version, *, resource_reader=None):
-    """核对身份与版本，按清洁度写入 local 与可选的 release。
+def _select_components(components):
+    """按 gui→cli 归一化组件集合并拒绝非法集合。
+
+    Args:
+        components: 请求的组件名序列。
+
+    Returns:
+        tuple[str, ...]: 归一化后的组件名。
+
+    Raises:
+        StageError: 集合为空或含未知组件。
+    """
+    requested = tuple(components)
+    if not requested or any(name not in COMPONENT_NAMES for name in requested):
+        raise StageError('组件集合不合法')
+    return tuple(name for name in COMPONENT_NAMES if name in requested)
+
+
+def _component_summaries(records):
+    """把构建记录裁剪为清单中的组件身份摘要。
+
+    Args:
+        records: 组件名到构建记录的映射。
+
+    Returns:
+        dict: 组件名到身份字段的映射。
+    """
+    return {
+        name: {
+            'product': record['product'],
+            'version': record['version'],
+            'tool': record['tool'],
+            'architecture': record['architecture'],
+            'commit': record['commit'],
+        }
+        for name, record in records.items()
+    }
+
+
+def stage(root, version, *, components=('gui', 'cli'), resource_reader=None):
+    """核对所选组件的身份与版本，按清洁度写入 local 与可选的 release。
 
     Args:
         root: 仓库根目录。
-        version: 与构建记录完全一致的完整版本。
+        version: 包含 GUI 时必须等于 GUI 记录版本；仅 CLI 时等于 CLI 记录版本。
+        components: 参与 staging 的组件集合，默认同时处理 gui 与 cli。
         resource_reader: 读取 EXE 身份的注入点。
 
     Returns:
@@ -275,59 +367,50 @@ def stage(root, version, *, resource_reader=None):
         StageError: 记录、版本、身份、产物或 release 清洁度不符合要求。
     """
     root = Path(root).resolve()
-    try:
-        record = load_record(root)
-    except BuildError:
-        raise StageError('构建记录缺失或不可读') from None
-    identity = _load_identity(root)
-    expected = BuildIdentity(
-        record['version'], record['tool'],
-        record['architecture'], record['commit'])
-    if identity != expected:
-        raise StageError('身份文件与构建记录不一致')
-    if record['tool'] != TOOL:
-        raise StageError('构建工具不受支持')
+    selected = _select_components(components)
+    records = {}
+    for name in selected:
+        try:
+            records[name] = load_record(root, name)
+        except BuildError:
+            raise StageError('构建记录缺失或不可读') from None
     try:
         requested = parse_version(version)
     except ValueError:
         raise StageError('版本参数不合法') from None
-    if requested != record['version']:
+    reference = records['gui'] if 'gui' in records else records['cli']
+    if requested != reference['version']:
         raise StageError('版本参数与构建记录不一致')
-    try:
-        resources_match = (
-            frontend_dist_digest(root) == record['frontend_digest'])
-    except (BuildError, OSError):
-        resources_match = False
-    if not resources_match:
-        raise StageError('构建身份生成后前端资源已变化')
-    if not record['dirty']:
-        try:
-            unchanged = (
-                resolve_head(root) == record['commit']
-                and not is_working_tree_dirty(root)
-                and source_tree_digest(root) == record['source_digest'])
-        except (BuildError, OSError):
-            unchanged = False
-        if not unchanged:
-            raise StageError('构建身份生成后源码已变化')
 
-    sources = (root / 'dist' / GUI_NAME, root / 'dist' / CLI_NAME)
-    verify_pair(sources, identity, resource_reader=resource_reader)
-    verify_embedded_frontend(sources[0], root)
+    sources = {}
+    for name in selected:
+        sources[name], _identity = _validate_component(
+            root, name, records[name], resource_reader)
 
     base = root.joinpath(*STAGING_PARTS)
     release = base / 'release'
-    if record['dirty'] and release.exists() and any(release.iterdir()):
+    dirty = any(record['dirty'] for record in records.values())
+    if dirty and release.exists() and any(release.iterdir()):
         raise StageError('release 目录已有内容，请先清理后再试包')
 
+    top_record = records['gui'] if 'gui' in records else records['cli']
+    summaries = _component_summaries(records)
     local = base / 'local'
     manifest = _stage_directory(
-        local, sources, (GUI_NAME, CLI_NAME), record)
-    if record['dirty']:
+        local,
+        [sources[name] for name in selected],
+        [STABLE_NAMES[name] for name in selected],
+        top_record, summaries)
+    if dirty:
         return manifest
     _stage_directory(
-        release, sources, release_names(TOOL, record['version']), record,
-        clear=True)
+        release,
+        [sources[name] for name in selected],
+        [release_names(
+            records[name]['tool'], records[name]['version'])[
+                0 if name == 'gui' else 1]
+         for name in selected],
+        top_record, summaries, clear=True)
     return manifest
 
 
@@ -343,11 +426,17 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         description='核对 2RPM GUI 与 CLI 身份并建立 PyInstaller staging')
     parser.add_argument('--version', required=True, help='完整版本')
+    parser.add_argument(
+        '--components', default='gui,cli',
+        help='参与 staging 的组件，逗号分隔，默认 gui,cli')
     parser.add_argument('--root', default=None, help='仓库根目录')
     args = parser.parse_args(argv)
     root = Path(args.root).resolve() if args.root else _ROOT
+    components = tuple(
+        name.strip() for name in args.components.split(',') if name.strip())
     try:
-        manifest = stage(root, args.version)
+        manifest = stage(
+            root, args.version, components=components)
     except StageError as error:
         print(f'staging 失败：{error}', file=sys.stderr)
         return 2

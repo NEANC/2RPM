@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # -_- coding: utf-8 -_-
-"""生成 GUI 构建身份与 PyInstaller 版本资源输入。
+"""生成组件构建身份与 PyInstaller 版本资源输入。
 
-脚本只校验完整版本、提交与工作树清洁度，并把四字段身份写入
-``build/webgui``；它不执行任何打包命令。
+脚本只校验完整版本、提交与工作树清洁度，并把组件身份写入
+``build/webgui`` 与 ``build/cli``；它不执行任何打包命令。
 """
 
 import argparse
@@ -23,12 +23,16 @@ from modules.webgui.build_identity import BuildIdentity
 from modules.webgui.build_identity import identity_to_json
 
 TOOL = 'PyInstaller'
+PRODUCT = '2RPM'
 IDENTITY_KEY = '2RPM_IDENTITY'
 IDENTITY_TABLE = '040904B0'
-OUTPUT_PARTS = ('build', 'webgui')
+COMPONENT_PARTS = {
+    'gui': ('build', 'webgui'),
+    'cli': ('build', 'cli'),
+}
 RECORD_FIELDS = frozenset({
-    'version', 'tool', 'architecture', 'commit', 'dirty', 'source_digest',
-    'frontend_digest',
+    'version', 'tool', 'architecture', 'commit', 'product', 'component',
+    'dirty', 'source_digest', 'frontend_digest',
 })
 
 _VERSION_PATTERN = re.compile(
@@ -270,26 +274,72 @@ def _write_text(path, text):
     path.write_text(text, encoding='utf-8', newline='\n')
 
 
-def write_inputs(root, version, commit, *, allow_dirty=False,
+def _write_component(root, component, version, commit, *, dirty,
+                     source_digest, frontend_digest):
+    """写入单个组件的身份、版本资源与构建记录。
+
+    Args:
+        root: 仓库根目录。
+        component: 组件名，gui 或 cli。
+        version: 完整版本。
+        commit: 40 位提交。
+        dirty: 工作树是否带未提交变更。
+        source_digest: 产品源码树摘要。
+        frontend_digest: 前端构建资源摘要。
+
+    Returns:
+        dict: 写入的构建记录。
+
+    Raises:
+        OSError: 目录或文件无法写入。
+    """
+    identity = BuildIdentity(
+        version, TOOL, platform.machine(), commit, PRODUCT, component)
+    record = {
+        'version': version,
+        'tool': TOOL,
+        'architecture': identity.architecture,
+        'commit': commit,
+        'product': PRODUCT,
+        'component': component,
+        'dirty': dirty,
+        'source_digest': source_digest,
+        'frontend_digest': frontend_digest,
+    }
+    output = root.joinpath(*COMPONENT_PARTS[component])
+    identity_json = identity_to_json(identity)
+    output.mkdir(parents=True, exist_ok=True)
+    _write_text(output / 'identity.json', identity_json)
+    _write_text(
+        output / 'identity_version.txt',
+        version_resource_text(version, identity_json))
+    _write_text(
+        output / 'build-record.json',
+        json.dumps(record, ensure_ascii=False, indent=2, sort_keys=True))
+    return record
+
+
+def write_inputs(root, version, commit, *, component=None, allow_dirty=False,
                  head_resolver=resolve_head,
                  dirty_checker=is_working_tree_dirty,
                  digest_resolver=source_tree_digest):
-    """校验构建输入并写入身份、版本资源与构建记录。
+    """校验构建输入并写入所选组件的身份、版本资源与构建记录。
 
     Args:
         root: 仓库根目录。
         version: 完整版本。
         commit: 期望的 40 位提交。
+        component: None 表示同时写入 GUI 与 CLI；gui 或 cli 只写该组件。
         allow_dirty: 是否允许带未提交变更生成试包身份。
         head_resolver: 读取当前提交的注入点。
         dirty_checker: 读取工作树脏状态的注入点。
         digest_resolver: 计算源码树摘要的注入点。
 
     Returns:
-        dict: 写入的构建记录。
+        dict: component 为 None 时返回 GUI 记录，否则返回该组件记录。
 
     Raises:
-        BuildError: 版本、提交、清洁度不符合要求。
+        BuildError: 版本、提交、组件或清洁度不符合要求。
     """
     root = Path(root).resolve()
     try:
@@ -297,51 +347,46 @@ def write_inputs(root, version, commit, *, allow_dirty=False,
         clean_commit = parse_commit(commit)
     except ValueError as error:
         raise BuildError(str(error)) from None
+    if component is not None and component not in COMPONENT_PARTS:
+        raise BuildError('组件名必须是 gui 或 cli')
     if head_resolver(root) != clean_commit:
         raise BuildError('参数提交与当前 Git HEAD 不一致')
     dirty = bool(dirty_checker(root))
     if dirty and not allow_dirty:
         raise BuildError('工作树存在未提交变更，请先提交或为试包显式允许')
-    identity = BuildIdentity(
-        clean_version, TOOL, platform.machine(), clean_commit)
-    record = {
-        'version': clean_version,
-        'tool': TOOL,
-        'architecture': identity.architecture,
-        'commit': clean_commit,
-        'dirty': dirty,
-        'source_digest': digest_resolver(root),
-        'frontend_digest': frontend_dist_digest(root),
-    }
-    output = root.joinpath(*OUTPUT_PARTS)
-    identity_json = identity_to_json(identity)
+    source_digest = digest_resolver(root)
+    frontend_digest = frontend_dist_digest(root)
+    names = tuple(COMPONENT_PARTS) if component is None else (component,)
     try:
-        output.mkdir(parents=True, exist_ok=True)
-        _write_text(output / 'identity.json', identity_json)
-        _write_text(
-            output / 'identity_version.txt',
-            version_resource_text(clean_version, identity_json))
-        _write_text(
-            output / 'build-record.json',
-            json.dumps(record, ensure_ascii=False, indent=2, sort_keys=True))
+        records = {
+            name: _write_component(
+                root, name, clean_version, clean_commit, dirty=dirty,
+                source_digest=source_digest,
+                frontend_digest=frontend_digest)
+            for name in names
+        }
     except OSError:
         raise BuildError('无法写入构建身份输入') from None
-    return record
+    return records['gui'] if component is None else records[component]
 
 
-def load_record(root):
-    """读取并校验已生成的构建记录。
+def load_record(root, component='gui'):
+    """读取并校验指定组件已生成的构建记录。
 
     Args:
         root: 仓库根目录。
+        component: 组件名，gui 或 cli。
 
     Returns:
         dict: 构建记录。
 
     Raises:
-        BuildError: 记录缺失或字段不合法。
+        BuildError: 组件名、记录缺失或字段不合法。
     """
-    path = Path(root).resolve().joinpath(*OUTPUT_PARTS) / 'build-record.json'
+    parts = COMPONENT_PARTS.get(component)
+    if parts is None:
+        raise BuildError('缺少可用的构建记录')
+    path = Path(root).resolve().joinpath(*parts) / 'build-record.json'
     try:
         data = json.loads(path.read_text(encoding='utf-8'))
     except (OSError, ValueError):
@@ -370,18 +415,26 @@ def main(argv=None):
     parser.add_argument('--version', required=True, help='完整版本')
     parser.add_argument('--commit', required=True, help='40 位提交')
     parser.add_argument(
+        '--component', choices=('gui', 'cli'), default=None,
+        help='只写入指定组件；默认同时写入 GUI 与 CLI')
+    parser.add_argument(
         '--allow-dirty', action='store_true', help='允许带未提交变更的试包')
     parser.add_argument('--root', default=None, help='仓库根目录')
     args = parser.parse_args(argv)
     root = Path(args.root).resolve() if args.root else _ROOT
     try:
         record = write_inputs(
-            root, args.version, args.commit, allow_dirty=args.allow_dirty)
+            root, args.version, args.commit, component=args.component,
+            allow_dirty=args.allow_dirty)
     except BuildError as error:
         print(f'构建身份生成失败：{error}', file=sys.stderr)
         return 2
+    if args.component is None:
+        location = 'build/webgui 与 build/cli'
+    else:
+        location = '/'.join(COMPONENT_PARTS[args.component])
     print(
-        f'构建身份已写入 build/webgui：{record["version"]}'
+        f'构建身份已写入 {location}：{record["version"]}'
         f'（dirty={str(record["dirty"]).lower()}）')
     return 0
 

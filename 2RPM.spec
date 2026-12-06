@@ -34,7 +34,7 @@ def _filter_binaries(toc, patterns):
 current_dir = os.path.dirname(os.path.abspath(SPEC))
 
 # 身份版本资源由 tools/build_webgui.py 生成；缺失时保持原有打包行为
-version_file = os.path.join(current_dir, 'build', 'webgui', 'identity_version.txt')
+version_file = os.path.join(current_dir, 'build', 'cli', 'identity_version.txt')
 version_info = version_file if os.path.isfile(version_file) else None
 
 block_cipher = None
