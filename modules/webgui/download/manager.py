@@ -19,6 +19,7 @@ READ_TIMEOUT = 60
 DOWNLOAD_TIMEOUT = (CONNECT_TIMEOUT, READ_TIMEOUT)
 DOWNLOAD_RETRIES = 3
 CHUNK_SIZE = 128 * 1024
+PROGRESS_MIN_INTERVAL = 0.2
 USER_AGENT = 'M9A-Update-Assistant'
 
 
@@ -67,6 +68,110 @@ class NetworkSpeedMeter:
             return window_bytes / window_seconds
         elapsed = max(now - self.started_at, 0.001)
         return self.total_bytes / elapsed
+
+
+class _ProgressAdapter:
+    """下载进度适配器：透传 tqdm 并限频回调，未知总长传 None。"""
+
+    def __init__(self, bar, on_progress=None, *, total=None):
+        """初始化进度适配器。
+
+        Args:
+            bar: 真实 tqdm 进度条；None 表示不创建终端进度条。
+            on_progress: 可选回调 ``(completed_bytes, total_bytes|None)``。
+            total: 已知总字节数；None 表示未知。
+        """
+        self._bar = bar
+        self._on_progress = on_progress
+        self._total = total
+        self._n = 0
+        self._last_report_at = None
+        self._force_report = True
+        self._closed = False
+
+    @property
+    def n(self):
+        """返回已完成字节数。"""
+        return self._n
+
+    @n.setter
+    def n(self, value):
+        """设置已完成字节数；回退时强制下一次回报。"""
+        if value < self._n:
+            self._force_report = True
+        self._n = value
+        if self._bar is not None:
+            self._bar.n = value
+
+    @property
+    def total(self):
+        """返回已知总字节数；未知时为 None。"""
+        return self._total
+
+    @total.setter
+    def total(self, value):
+        """设置已知总字节数并同步到进度条。"""
+        self._total = value
+        if self._bar is not None:
+            self._bar.total = value
+
+    @property
+    def download_rate_fmt(self):
+        """返回下载速度展示文本。"""
+        return '' if self._bar is None else self._bar.download_rate_fmt
+
+    @download_rate_fmt.setter
+    def download_rate_fmt(self, value):
+        """把下载速度展示文本同步到进度条。"""
+        if self._bar is not None:
+            self._bar.download_rate_fmt = value
+
+    def update(self, delta):
+        """累加已完成字节数。
+
+        Args:
+            delta: 本次新增字节数。
+        """
+        self._n += delta
+        if self._bar is not None:
+            self._bar.update(delta)
+
+    def refresh(self):
+        """刷新进度条并按限频规则回报进度。"""
+        if self._bar is not None:
+            self._bar.refresh()
+        self._emit()
+
+    def close(self):
+        """关闭进度条并强制回报最终进度。"""
+        if self._closed:
+            return
+        self._closed = True
+        if self._bar is not None:
+            self._bar.close()
+            self._bar = None
+        self._emit(force=True)
+
+    def _emit(self, *, force=False):
+        """回报当前进度；回调异常只记 debug 日志。
+
+        Args:
+            force: 是否绕过 200ms 限频强制回报。
+        """
+        callback = self._on_progress
+        if callback is None:
+            return
+        now = time.monotonic()
+        if (not force and not self._force_report
+                and self._last_report_at is not None
+                and now - self._last_report_at < PROGRESS_MIN_INTERVAL):
+            return
+        self._last_report_at = now
+        self._force_report = False
+        try:
+            callback(self._n, self._total)
+        except Exception:
+            logging.getLogger(__name__).debug('进度回调异常', exc_info=True)
 
 
 class DownloadManager:
@@ -537,12 +642,17 @@ class DownloadManager:
             return 0
         return current_size
 
-    def download_file_with_progress(self, url: str, save_path: str) -> bool:
-        """下载文件并显示进度条。
+    def download_file_with_progress(self, url: str, save_path: str, *,
+                                    on_progress=None,
+                                    console_progress: bool = True) -> bool:
+        """下载文件，并按需显示进度条或回调进度。
 
         Args:
             url: 下载 URL。
             save_path: 保存路径。
+            on_progress: 可选进度回调
+                ``(completed_bytes, total_bytes|None)``。
+            console_progress: 是否创建终端进度条并打印结果。
 
         Returns:
             bool: 操作是否成功。
@@ -585,13 +695,20 @@ class DownloadManager:
                 existing_bytes = self._get_existing_bytes(target, metadata.total_size)
 
             pbar_total = metadata.total_size if metadata.total_size > 0 else max(existing_bytes, 1)
-            pbar = create_download_progress_bar(
-                total=pbar_total,
-                desc=f"下载 {file_name}",
+            bar = None
+            if console_progress:
+                bar = create_download_progress_bar(
+                    total=pbar_total,
+                    desc=f"下载 {file_name}",
+                )
+            pbar = _ProgressAdapter(
+                bar,
+                on_progress,
+                total=metadata.total_size if metadata.total_size > 0 else None,
             )
             if existing_bytes > 0:
                 pbar.n = existing_bytes
-                pbar.refresh()
+            pbar.refresh()
 
             speed_meter = NetworkSpeedMeter()
             progress_lock = Lock()
@@ -626,18 +743,21 @@ class DownloadManager:
                 if pbar is not None:
                     pbar.close()
                     pbar = None
-                print(format_ok("下载", file_name, save_path, downloaded_size))
+                if console_progress:
+                    print(format_ok("下载", file_name, save_path, downloaded_size))
                 self.logger.debug(
                     f"下载完成，文件大小: {downloaded_size / (1024 * 1024):.2f} MB，"
                     f"保存路径: {save_path}"
                 )
                 return True
             else:
-                print(format_error(f"下载 {file_name}", "下载失败"))
+                if console_progress:
+                    print(format_error(f"下载 {file_name}", "下载失败"))
                 return False
         except Exception as e:
             self.logger.error(f"下载文件时发生错误: {e}")
-            print(format_error(f"下载 {file_name}", str(e)))
+            if console_progress:
+                print(format_error(f"下载 {file_name}", str(e)))
             return False
         finally:
             if pbar is not None:
