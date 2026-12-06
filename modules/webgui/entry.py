@@ -14,6 +14,10 @@ import webbrowser
 from ctypes import wintypes
 from pathlib import Path
 
+from modules.cli_update_verify import EXIT_OK
+from modules.cli_update_verify import VERIFY_FLAG
+from modules.cli_update_verify import parse_verify_args
+from modules.cli_update_verify import verify_artifact
 from modules.config_document import ConfigReadError
 from modules.config_document import new_document
 from modules.config_document import normalize_config_path
@@ -36,6 +40,7 @@ _FATAL_TEXT = '界面启动失败，请检查系统环境后重试。'
 _EXIT_USAGE = 2
 _EXIT_FAILED = 1
 _EXIT_WORKER_PENDING = 3
+_EXIT_RESOURCE_UNREADABLE = 4
 
 # EnumWindows 回调原型：接收窗口句柄与用户数据，返回是否继续枚举。
 _ENUM_PROC_TYPE = ctypes.WINFUNCTYPE(
@@ -123,6 +128,49 @@ def _write_stream_probe(target):
     except OSError:
         return _EXIT_FAILED
     return 0
+
+
+def _frontend_entry_readable():
+    """检查打包前端入口在冻结与源码布局下均可读。
+
+    Returns:
+        bool: 入口文件存在且可读取时为 True。
+    """
+    if getattr(sys, 'frozen', False):
+        base = Path(sys._MEIPASS)
+    else:
+        base = Path(__file__).resolve().parents[2]
+    entry_path = base / 'frontend' / 'dist' / 'index.html'
+    try:
+        if not entry_path.is_file():
+            return False
+        with entry_path.open('rb'):
+            return True
+    except OSError:
+        return False
+
+
+def _verify_update(arguments):
+    """处理 GUI 内部自更新只读验证；未请求时返回 None。
+
+    Args:
+        arguments: 不含程序名的参数列表。
+
+    Returns:
+        int | None: 验证退出码；未请求验证时为 None。
+    """
+    if VERIFY_FLAG not in arguments:
+        return None
+    try:
+        expected_sha256, expected_version = parse_verify_args(arguments)
+    except ValueError:
+        return _EXIT_FAILED
+    code = verify_artifact(sys.executable, expected_sha256, expected_version)
+    if code != EXIT_OK:
+        return code
+    if not _frontend_entry_readable():
+        return _EXIT_RESOURCE_UNREADABLE
+    return EXIT_OK
 
 
 def _worker_mode(argv, environ):
@@ -385,7 +433,7 @@ def _run_gui(config_path):
 
 
 def main(argv=None, *, environ=None, worker_runner=None, fatal_reporter=None):
-    """GUI 主入口：先分流 worker，再启动窗口。
+    """GUI 主入口：先处理自更新只读验证，再分流 worker，最后启动窗口。
 
     Args:
         argv: 不含程序名的参数列表；None 时读取 sys.argv。
@@ -414,6 +462,9 @@ def _main(argv, *, environ, worker_runner):
     """执行启动分流；未处理异常由 main 统一转为原生提示。"""
     arguments = list(sys.argv[1:] if argv is None else argv)
     environment = os.environ if environ is None else environ
+    verify_code = _verify_update(arguments)
+    if verify_code is not None:
+        return verify_code
     probe_target = _stream_probe_target(arguments)
     if probe_target is not None:
         return _write_stream_probe(probe_target)

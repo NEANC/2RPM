@@ -1123,3 +1123,65 @@ def test_entry_open_log_dir_failure_maps_to_open_failed(tmp_path, monkeypatch):
     assert reply.code == 'open_failed'
     assert any(item['code'] == 'open_failed'
                for item in reply.state.diagnostics)
+
+
+_VERIFY_ARGUMENTS = [
+    '--self-update-verify',
+    '--expected-sha256', 'a' * 64,
+    '--expected-version', 'v4.0.0',
+]
+
+
+def _install_verify_stubs(monkeypatch, *, artifact_code=0, frontend_ok=True):
+    """替换验证边界并记录 GUI 启动，供零副作用断言。
+
+    Args:
+        monkeypatch: pytest 的猴子补丁对象。
+        artifact_code: 摘要与版本校验返回码。
+        frontend_ok: 打包前端入口是否可读。
+
+    Returns:
+        list: 记录 ``_run_gui`` 配置路径的列表。
+    """
+    monkeypatch.setattr(
+        entry, 'verify_artifact', lambda *args, **kwargs: artifact_code)
+    monkeypatch.setattr(
+        entry, '_frontend_entry_readable', lambda: frontend_ok)
+    gui_calls = []
+    monkeypatch.setattr(
+        entry, '_run_gui', lambda config: gui_calls.append(config) or 0)
+    return gui_calls
+
+
+def test_update_verify_success_skips_gui(monkeypatch):
+    """验证通过返回 0，且不启动图形宿主。"""
+    gui_calls = _install_verify_stubs(monkeypatch)
+
+    assert entry.main(_VERIFY_ARGUMENTS, environ={}) == 0
+    assert gui_calls == []
+
+
+@pytest.mark.parametrize('artifact_code', [2, 3])
+def test_update_verify_mismatch_codes(monkeypatch, artifact_code):
+    """摘要不符与版本不符原样返回 2/3，且不启动图形宿主。"""
+    gui_calls = _install_verify_stubs(
+        monkeypatch, artifact_code=artifact_code)
+
+    assert entry.main(_VERIFY_ARGUMENTS, environ={}) == artifact_code
+    assert gui_calls == []
+
+
+def test_update_verify_missing_frontend_returns_four(monkeypatch):
+    """摘要与版本通过但前端入口不可读时返回 4。"""
+    gui_calls = _install_verify_stubs(monkeypatch, frontend_ok=False)
+
+    assert entry.main(_VERIFY_ARGUMENTS, environ={}) == 4
+    assert gui_calls == []
+
+
+def test_update_verify_invalid_arguments_return_one(monkeypatch):
+    """验证参数不合法返回 1，且不启动图形宿主。"""
+    gui_calls = _install_verify_stubs(monkeypatch)
+
+    assert entry.main(['--self-update-verify'], environ={}) == 1
+    assert gui_calls == []
