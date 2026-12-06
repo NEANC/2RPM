@@ -22,7 +22,7 @@ KNOWN_TOOLS = frozenset({'PyInstaller', 'Nuitka'})
 KNOWN_ARCHITECTURES = frozenset({'AMD64'})
 
 VERSION_PATTERN = re.compile(
-    r'^v\d+\.\d+\.\d+(?:-(?:alpha|beta|rc)[.-]\d+)?$', re.IGNORECASE)
+    r'^v\d+\.\d+\.\d+(?:-(?:alpha|beta|rc)(?:[.-]?\d+)?)?$', re.IGNORECASE)
 DIGEST_PATTERN = re.compile(r'^sha256:([0-9a-fA-F]{64})$')
 
 

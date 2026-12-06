@@ -187,6 +187,30 @@ _CASES = [
         id='stable-beats-same-numbered-prerelease',
     ),
     pytest.param(
+        [_release('gui', 'v4.0.1-alpha1', release_id=26, asset_id=38)],
+        False,
+        {},
+        id='alpha-without-separator-disabled',
+    ),
+    pytest.param(
+        [_release('gui', 'v4.0.1-alpha1', release_id=26, asset_id=38)],
+        True,
+        {'gui': 'v4.0.1-alpha1'},
+        id='alpha-without-separator-enabled',
+    ),
+    pytest.param(
+        [_release('gui', 'v4.0.1-alpha', release_id=27, asset_id=39)],
+        False,
+        {},
+        id='bare-alpha-disabled',
+    ),
+    pytest.param(
+        [_release('gui', 'v4.0.1-alpha', release_id=27, asset_id=39)],
+        True,
+        {'gui': 'v4.0.1-alpha'},
+        id='bare-alpha-enabled',
+    ),
+    pytest.param(
         [_release('gui', 'v4.0.1', release_id=17, asset_id=27, digest=None)],
         False,
         {},
@@ -362,8 +386,8 @@ def _install_stub_manager(monkeypatch, manager):
 
 
 def test_download_candidate_raises_on_download_failure(tmp_path, monkeypatch):
-    """下载器返回 False 时抛错且不返回路径。"""
-    manager = _StubManager(result=False)
+    """下载器返回 False 时抛错，保留文件以支持续传。"""
+    manager = _StubManager(result=False, payload=b'partial')
     _install_stub_manager(monkeypatch, manager)
     destination = tmp_path / 'gui.exe'
 
@@ -372,12 +396,12 @@ def test_download_candidate_raises_on_download_failure(tmp_path, monkeypatch):
             _candidate(), destination,
             on_progress=lambda completed, total: None)
 
-    assert not destination.exists()
+    assert destination.read_bytes() == b'partial'
     assert manager.calls[0]['console_progress'] is False
 
 
 def test_download_candidate_rejects_digest_mismatch(tmp_path, monkeypatch):
-    """文件大小正确但摘要不符时抛错。"""
+    """文件大小正确但摘要不符时抛错并删除坏文件。"""
     manager = _StubManager(payload=b'\x00' * 8)
     _install_stub_manager(monkeypatch, manager)
     destination = tmp_path / 'gui.exe'
@@ -385,16 +409,19 @@ def test_download_candidate_rejects_digest_mismatch(tmp_path, monkeypatch):
     with pytest.raises(UpdateDownloadError):
         download_candidate(_candidate(size=8, sha256='1' * 64), destination)
 
-    assert destination.exists()
+    assert not destination.exists()
 
 
 def test_download_candidate_rejects_size_mismatch(tmp_path, monkeypatch):
-    """写出字节数与候选大小不符时抛错。"""
+    """写出字节数与候选大小不符时抛错并删除坏文件。"""
     manager = _StubManager(payload=b'\x00' * 3)
     _install_stub_manager(monkeypatch, manager)
+    destination = tmp_path / 'gui.exe'
 
     with pytest.raises(UpdateDownloadError):
-        download_candidate(_candidate(size=8), tmp_path / 'gui.exe')
+        download_candidate(_candidate(size=8), destination)
+
+    assert not destination.exists()
 
 
 _PAYLOAD = b'2RPM'
@@ -415,14 +442,17 @@ def _matching_candidate():
 ], ids=['missing-identity', 'version-mismatch', 'tool-mismatch',
         'architecture-mismatch'])
 def test_download_candidate_rejects_identity(tmp_path, monkeypatch, identity):
-    """身份缺失或 version/tool/architecture 不符时抛错。"""
+    """身份缺失或 version/tool/architecture 不符时抛错并删除文件。"""
     manager = _StubManager(payload=_PAYLOAD)
     _install_stub_manager(monkeypatch, manager)
     monkeypatch.setattr(
         update_service, 'read_identity_resource', lambda path: identity)
+    destination = tmp_path / 'gui.exe'
 
     with pytest.raises(UpdateDownloadError):
-        download_candidate(_matching_candidate(), tmp_path / 'gui.exe')
+        download_candidate(_matching_candidate(), destination)
+
+    assert not destination.exists()
 
 
 def test_download_candidate_returns_verified_path(tmp_path, monkeypatch):

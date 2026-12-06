@@ -56,20 +56,25 @@ def download_candidate(candidate, destination, *, on_progress=None):
         console_progress=False,
     )
     if not success:
+        # 下载失败保留文件，允许下次按 Range 续传
         raise UpdateDownloadError(f'下载失败: {candidate.asset_name}')
     if not target.is_file():
         raise UpdateDownloadError(f'下载文件缺失: {candidate.asset_name}')
     actual_size = target.stat().st_size
     if actual_size != candidate.size:
+        target.unlink(missing_ok=True)
         raise UpdateDownloadError(
             f'文件大小不符: 期望 {candidate.size}，实际 {actual_size}')
     if calculate_sha256(target).lower() != candidate.sha256.lower():
+        target.unlink(missing_ok=True)
         raise UpdateDownloadError('文件摘要不符')
     identity = read_identity_resource(target)
     if identity is None:
+        target.unlink(missing_ok=True)
         raise UpdateDownloadError('无法读取内嵌构建身份')
     if (identity.version != candidate.version
             or identity.tool != candidate.tool
             or identity.architecture != candidate.architecture):
+        target.unlink(missing_ok=True)
         raise UpdateDownloadError('内嵌构建身份与候选不符')
     return target
