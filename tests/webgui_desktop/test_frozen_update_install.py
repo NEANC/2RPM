@@ -454,6 +454,11 @@ def test_frozen_joint_verify_failure_rolls_back_both(
 
         assert code == 3, f'Helper 退出码={code}'
         assert _phase(plan) == 'rolled_back'
+        log_path = (
+            plan.install_root / update_install.TRANSACTION_DIR_NAME /
+            plan.plan_id / 'helper.log')
+        assert 'verify failed: cli' in log_path.read_text(
+            encoding='utf-8', errors='replace'), '未证明回滚来自真实自验证失败'
         assert _sha256(old_gui) == old_gui_sha
         assert _sha256(old_cli) == old_cli_sha
         assert read_identity_resource(old_gui) == read_identity_resource(
