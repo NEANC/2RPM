@@ -254,6 +254,22 @@ def _frontend_entry_readable():
         return False
 
 
+def _update_helper_readable():
+    """检查打包的安装 Helper 资源在冻结与源码布局下均可读。
+
+    Returns:
+        bool: Helper 脚本存在且可读取时为 True。
+    """
+    path = update_install.helper_source_path()
+    try:
+        if not path.is_file():
+            return False
+        with path.open('rb'):
+            return True
+    except OSError:
+        return False
+
+
 def _verify_update(arguments):
     """处理 GUI 内部自更新只读验证；未请求时返回 None。
 
@@ -273,6 +289,8 @@ def _verify_update(arguments):
     if code != EXIT_OK:
         return code
     if not _frontend_entry_readable():
+        return _EXIT_RESOURCE_UNREADABLE
+    if not _update_helper_readable():
         return _EXIT_RESOURCE_UNREADABLE
     return EXIT_OK
 

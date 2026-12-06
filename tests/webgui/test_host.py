@@ -1132,13 +1132,15 @@ _VERIFY_ARGUMENTS = [
 ]
 
 
-def _install_verify_stubs(monkeypatch, *, artifact_code=0, frontend_ok=True):
+def _install_verify_stubs(monkeypatch, *, artifact_code=0, frontend_ok=True,
+                          helper_ok=True):
     """替换验证边界并记录 GUI 启动，供零副作用断言。
 
     Args:
         monkeypatch: pytest 的猴子补丁对象。
         artifact_code: 摘要与版本校验返回码。
         frontend_ok: 打包前端入口是否可读。
+        helper_ok: 打包安装 Helper 是否可读。
 
     Returns:
         list: 记录 ``_run_gui`` 配置路径的列表。
@@ -1147,6 +1149,8 @@ def _install_verify_stubs(monkeypatch, *, artifact_code=0, frontend_ok=True):
         entry, 'verify_artifact', lambda *args, **kwargs: artifact_code)
     monkeypatch.setattr(
         entry, '_frontend_entry_readable', lambda: frontend_ok)
+    monkeypatch.setattr(
+        entry, '_update_helper_readable', lambda: helper_ok)
     gui_calls = []
     monkeypatch.setattr(
         entry, '_run_gui', lambda config: gui_calls.append(config) or 0)
@@ -1177,6 +1181,25 @@ def test_update_verify_missing_frontend_returns_four(monkeypatch):
 
     assert entry.main(_VERIFY_ARGUMENTS, environ={}) == 4
     assert gui_calls == []
+
+
+def test_update_verify_missing_helper_returns_four(monkeypatch):
+    """摘要与版本通过但打包 Helper 不可读时返回 4。"""
+    gui_calls = _install_verify_stubs(monkeypatch, helper_ok=False)
+
+    assert entry.main(_VERIFY_ARGUMENTS, environ={}) == 4
+    assert gui_calls == []
+
+
+def test_update_helper_readable_checks_resource(tmp_path, monkeypatch):
+    """Helper 资源存在时可读，缺失时判定不可读。"""
+    missing = tmp_path / 'update_helper.ps1'
+    monkeypatch.setattr(
+        entry.update_install, 'helper_source_path', lambda: missing)
+
+    assert entry._update_helper_readable() is False
+    missing.write_text('function Test { }', encoding='utf-8')
+    assert entry._update_helper_readable() is True
 
 
 def test_update_verify_invalid_arguments_return_one(monkeypatch):
