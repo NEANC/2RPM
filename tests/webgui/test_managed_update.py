@@ -853,6 +853,16 @@ def test_cli_rejects_update_command(tmp_path):
     assert result.returncode != 0
 
 
+def test_cli_rejects_recover_transaction(tmp_path):
+    """CLI 不接受 GUI 内部恢复参数且无副作用。"""
+    result = _run_cli(tmp_path, '--recover-transaction', 'a' * 32)
+
+    assert result.returncode != 0
+    assert not (tmp_path / 'config.yaml').exists()
+    assert not (tmp_path / 'logs').exists()
+    assert list(tmp_path.glob('*.log')) == []
+
+
 def test_cli_verify_mode_returns_version_mismatch_without_side_effects(
         tmp_path):
     """摘要匹配但身份缺失时返回 3，且不打印、不创建配置或日志。"""

@@ -1185,3 +1185,144 @@ def test_update_verify_invalid_arguments_return_one(monkeypatch):
 
     assert entry.main(['--self-update-verify'], environ={}) == 1
     assert gui_calls == []
+
+
+def _collect_native_reports(monkeypatch):
+    """替换原生提示并返回 (消息, 是否错误) 记录列表。"""
+    reports = []
+    monkeypatch.setattr(
+        entry, '_native_report',
+        lambda message, error=False: reports.append((message, error)),
+        raising=False)
+    return reports
+
+
+@pytest.mark.parametrize('status', ('active', 'recoverable', 'blocked'))
+def test_entry_blocks_startup_for_pending_install(monkeypatch, status):
+    """非 clear 的遗留事务阻止创建会话并返回稳定退出码 5。"""
+    reports = _collect_native_reports(monkeypatch)
+    monkeypatch.setattr(
+        entry.update_install, 'inspect_installation',
+        lambda root: {
+            'status': status,
+            'transaction_id': 'a' * 32,
+            'message': f'提示-{status}',
+        })
+    gui_calls = []
+    monkeypatch.setattr(
+        entry, '_run_gui', lambda config: gui_calls.append(config) or 0)
+
+    code = entry.main([], environ={})
+
+    assert code == 5
+    assert gui_calls == []
+    assert reports == [(f'提示-{status}', status == 'blocked')]
+
+
+def test_entry_runs_gui_when_install_clear(monkeypatch):
+    """安装目录无遗留事务时正常进入图形宿主。"""
+    monkeypatch.setattr(
+        entry.update_install, 'inspect_installation',
+        lambda root: {
+            'status': 'clear', 'transaction_id': None, 'message': ''})
+    gui_calls = []
+    monkeypatch.setattr(
+        entry, '_run_gui', lambda config: gui_calls.append(config) or 0)
+
+    assert entry.main([], environ={}) == 0
+    assert gui_calls == [None]
+
+
+def test_entry_recover_transaction_runs_without_session(
+        monkeypatch, tmp_path):
+    """恢复入口只调用独立 Helper，不创建普通会话。"""
+    reports = _collect_native_reports(monkeypatch)
+    transaction_id = 'a' * 32
+    monkeypatch.setattr(entry, '_install_root', lambda: tmp_path)
+    monkeypatch.setattr(
+        entry.update_install, 'inspect_installation',
+        lambda root: {
+            'status': 'recoverable',
+            'transaction_id': transaction_id,
+            'message': '',
+        })
+    started = []
+    process = object()
+
+    def request_recovery(root, requested):
+        started.append((root, requested))
+        return process
+
+    monkeypatch.setattr(
+        entry.update_install, 'request_recovery', request_recovery)
+    waited = []
+    monkeypatch.setattr(
+        entry.update_install, 'wait_for_terminal',
+        lambda root, requested, **kwargs: waited.append(
+            (root, requested, kwargs)) or 'rolled_back')
+    gui_calls = []
+    monkeypatch.setattr(
+        entry, '_run_gui', lambda config: gui_calls.append(config) or 0)
+    sessions = []
+    monkeypatch.setattr(
+        entry, '_create_session',
+        lambda *args, **kwargs: sessions.append((args, kwargs)))
+
+    code = entry.main(
+        ['--recover-transaction', transaction_id], environ={})
+
+    assert code == 0
+    assert started == [(tmp_path, transaction_id)]
+    assert waited and waited[0][0] == tmp_path
+    assert waited[0][1] == transaction_id
+    assert waited[0][2]['process'] is process
+    assert sessions == []
+    assert gui_calls == []
+    assert reports == [('安装恢复已完成。', False)]
+
+
+@pytest.mark.parametrize('argv', [
+    ['--recover-transaction'],
+    ['--recover-transaction', 'xyz'],
+    ['--recover-transaction', 'a' * 31],
+    ['--recover-transaction', 'g' * 32],
+    ['--recover-transaction', 'a' * 32, 'extra'],
+    ['-c', 'config.yaml', '--recover-transaction', 'a' * 32],
+], ids=['missing-value', 'short', 'too-short', 'non-hex', 'extra',
+        'mixed-with-config'])
+def test_entry_recover_transaction_rejects_invalid_arguments(
+        monkeypatch, argv):
+    """恢复参数只接受恰好一个合法 32 位十六进制标识。"""
+    called = []
+    monkeypatch.setattr(
+        entry.update_install, 'request_recovery',
+        lambda *args: called.append(args))
+
+    assert entry.main(argv, environ={}) == 2
+    assert called == []
+
+
+def test_entry_recover_transaction_blocked_refuses_helper(
+        monkeypatch, tmp_path):
+    """blocked 事务拒绝启动恢复 Helper 并提示人工处理。"""
+    reports = _collect_native_reports(monkeypatch)
+    transaction_id = 'b' * 32
+    monkeypatch.setattr(entry, '_install_root', lambda: tmp_path)
+    monkeypatch.setattr(
+        entry.update_install, 'inspect_installation',
+        lambda root: {
+            'status': 'blocked',
+            'transaction_id': transaction_id,
+            'message': '请保留 .2rpm-update 并人工处理。',
+        })
+    called = []
+    monkeypatch.setattr(
+        entry.update_install, 'request_recovery',
+        lambda *args: called.append(args))
+
+    code = entry.main(
+        ['--recover-transaction', transaction_id], environ={})
+
+    assert code != 0
+    assert called == []
+    assert reports == [('请保留 .2rpm-update 并人工处理。', True)]

@@ -1,4 +1,4 @@
-﻿# 2RPM 最小安装 Helper：只处理 Install 模式，按冻结计划备份、替换并验证成员。
+﻿# 2RPM 最小安装 Helper：处理 Install 与 Recover 模式，按冻结计划备份、替换、验证或恢复成员。
 param(
     [string]$Mode = '',
     [string]$TransactionId = ''
@@ -241,8 +241,171 @@ function Invoke-Rollback {
     exit 3
 }
 
-# 只接受 Install 模式与合法事务标识；未知模式不写任何文件。
-if ($Mode -ne 'Install') { exit 10 }
+function Read-StateFile {
+    # 只读解析 state.ini 的键值；缺失或不可读时返回 $null。
+    if (-not (Test-Path -LiteralPath $script:StatePath -PathType Leaf)) { return $null }
+    try {
+        $lines = [System.IO.File]::ReadAllLines($script:StatePath, [System.Text.Encoding]::UTF8)
+    } catch {
+        return $null
+    }
+    $values = @{}
+    foreach ($line in $lines) {
+        $index = $line.IndexOf('=')
+        if ($index -lt 0) { continue }
+        $name = $line.Substring(0, $index).Trim()
+        if ($name.Length -eq 0) { continue }
+        if (-not $values.ContainsKey($name)) {
+            $values[$name] = $line.Substring($index + 1).Trim()
+        }
+    }
+    return $values
+}
+
+function Set-RecoveryRequiredBestEffort {
+    # 尽力写入 recovery_required；写入失败也不改变调用方既定的退出码。
+    $script:State['phase'] = 'recovery_required'
+    try {
+        Write-State
+    } catch {
+        Write-Log 'ERROR' ("write recovery_required failed: {0}" -f $_.Exception.Message)
+    }
+}
+
+function Invoke-Recover {
+    # Recover 模式：锁内重读状态，按实际目标摘要恢复；不重启 GUI、不删除证据。
+    param($Members, [string]$PlanDigest)
+    $state = Read-StateFile
+    if ($null -eq $state) {
+        Write-Log 'ERROR' 'recover: state missing or unreadable'
+        exit 16
+    }
+    if ([string]$state['schema'] -ne '1') { exit 16 }
+    if ([string]$state['transaction_id'] -ne $script:TransactionId) { exit 16 }
+    if (([string]$state['plan_digest']).ToLowerInvariant() -ne $PlanDigest) { exit 16 }
+    $phase = [string]$state['phase']
+    $knownPhases = @('prepared', 'ready', 'replacing', 'validating',
+        'rolling_back', 'recovery_required', 'committed', 'rolled_back',
+        'cancelled')
+    if ($knownPhases -notcontains $phase) { exit 16 }
+
+    $oldPid = 0
+    try { $oldPid = [int]$state['helper_pid'] } catch { $oldPid = 0 }
+    $oldCreated = 0
+    try { $oldCreated = [long]$state['helper_created_at'] } catch { $oldCreated = 0 }
+    if ($oldPid -gt 0 -and $oldCreated -gt 0) {
+        $epoch = Get-ProcessStartEpoch -ProcessId $oldPid
+        if ($epoch -gt 0 -and [math]::Abs($epoch - $oldCreated) -le 2) { exit 17 }
+    }
+
+    if ($phase -eq 'committed' -or $phase -eq 'rolled_back' -or $phase -eq 'cancelled') {
+        exit 0
+    }
+
+    # 以当前 Helper 身份重建可写状态，保留发起者字段与成员标志。
+    $script:State = @{
+        'transaction_id' = $script:TransactionId
+        'plan_digest' = $PlanDigest
+        'helper_pid' = [string]$PID
+        'helper_created_at' = [string](Get-ProcessStartEpoch -ProcessId $PID)
+        'initiator_pid' = [string]$state['initiator_pid']
+        'initiator_created_at' = [string]$state['initiator_created_at']
+        'phase' = $phase
+    }
+    $script:MemberOrder = @()
+    $script:MemberState = @{}
+    foreach ($member in $Members) {
+        $component = [string]$member.component
+        $script:MemberOrder += $component
+        $backupKey = $component + '.backup_verified'
+        $intentKey = $component + '.replace_intent'
+        $replaceKey = $component + '.replace_done'
+        $restoreKey = $component + '.restore_done'
+        $script:MemberState[$component] = @{
+            'backup_verified' = ([string]$state[$backupKey] -eq 'true')
+            'replace_intent' = ([string]$state[$intentKey] -eq 'true')
+            'replace_done' = ([string]$state[$replaceKey] -eq 'true')
+            'restore_done' = ([string]$state[$restoreKey] -eq 'true')
+        }
+    }
+
+    foreach ($member in $Members) {
+        $component = [string]$member.component
+        $targetPath = [string]$member.target
+        $backupPath = [string]$member.backup
+        $oldDigest = ([string]$member.old_sha256).ToLowerInvariant()
+        $currentDigest = ''
+        try {
+            $currentDigest = Get-SHA256File $targetPath
+        } catch {
+            $currentDigest = ''
+        }
+        if ($currentDigest -eq $oldDigest) {
+            $script:MemberState[$component]['restore_done'] = $true
+            Save-State
+            continue
+        }
+        if (-not $script:MemberState[$component]['replace_intent']) {
+            Write-Log 'ERROR' ("recover unknown state: {0}" -f $component)
+            Set-RecoveryRequiredBestEffort
+            exit 16
+        }
+        if (-not (Test-Path -LiteralPath $backupPath -PathType Leaf)) {
+            Write-Log 'ERROR' ("recover backup missing: {0}" -f $component)
+            Set-RecoveryRequiredBestEffort
+            exit 16
+        }
+        $backupDigest = ''
+        try {
+            $backupDigest = Get-SHA256File $backupPath
+        } catch {
+            $backupDigest = ''
+        }
+        if ($backupDigest -ne $oldDigest) {
+            Write-Log 'ERROR' ("recover backup digest mismatch: {0}" -f $component)
+            Set-RecoveryRequiredBestEffort
+            exit 16
+        }
+        try {
+            [System.IO.File]::Copy($backupPath, $targetPath, $true)
+            $restoredDigest = Get-SHA256File $targetPath
+        } catch {
+            Write-Log 'ERROR' ("recover copy failed: {0}: {1}" -f $component, $_.Exception.Message)
+            Set-RecoveryRequiredBestEffort
+            exit 4
+        }
+        if ($restoredDigest -ne $oldDigest) {
+            Write-Log 'ERROR' ("recover restored digest mismatch: {0}" -f $component)
+            Set-RecoveryRequiredBestEffort
+            exit 4
+        }
+        $script:MemberState[$component]['restore_done'] = $true
+        Save-State
+    }
+
+    # 全部成员按实际目标摘要复验通过后才记录已回滚。
+    foreach ($member in $Members) {
+        $component = [string]$member.component
+        $targetPath = [string]$member.target
+        $oldDigest = ([string]$member.old_sha256).ToLowerInvariant()
+        $finalDigest = ''
+        try {
+            $finalDigest = Get-SHA256File $targetPath
+        } catch {
+            $finalDigest = ''
+        }
+        if ($finalDigest -ne $oldDigest) {
+            Write-Log 'ERROR' ("recover final digest mismatch: {0}" -f $component)
+            Set-RecoveryRequiredBestEffort
+            exit 4
+        }
+    }
+    Set-Phase 'rolled_back'
+    exit 0
+}
+
+# 只接受 Install 或 Recover 模式与合法事务标识；未知模式不写任何文件。
+if ($Mode -ne 'Install' -and $Mode -ne 'Recover') { exit 10 }
 if ($TransactionId -notmatch '^[0-9a-f]{32}$') { exit 10 }
 if ((Split-Path -Leaf $script:TransactionDir) -ne $TransactionId) { exit 10 }
 if (-not (Test-Path -LiteralPath $script:PlanPath -PathType Leaf)) { exit 10 }
@@ -291,6 +454,10 @@ try {
     $script:LockStream = [System.IO.File]::Open($lockPath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
 } catch {
     exit 11
+}
+
+if ($Mode -eq 'Recover') {
+    Invoke-Recover -Members $members -PlanDigest $planDigest
 }
 
 # 首改目标前复核暂存文件与目标旧摘要。

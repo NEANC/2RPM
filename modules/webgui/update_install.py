@@ -35,9 +35,27 @@ _READY_PHASES = frozenset({'ready', 'replacing', 'validating', 'committed'})
 _FAILED_PHASES = frozenset({'cancelled', 'rolled_back', 'recovery_required'})
 _TERMINAL_PHASES = frozenset({
     'committed', 'rolled_back', 'recovery_required', 'cancelled'})
+_RECOVERY_PHASES = frozenset({
+    'prepared', 'ready', 'replacing', 'validating', 'rolling_back',
+    'recovery_required'})
+_CLEAR_PHASES = frozenset({'committed', 'rolled_back', 'cancelled'})
 _PLAN_ID_LENGTH = 32
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _FILETIME_EPOCH_OFFSET = 116444736000000000
+_LOCK_NAME = 'install.lock'
+_HELPER_ALIVE_TOLERANCE = 2
+_GENERIC_READ = 0x80000000
+_OPEN_EXISTING = 3
+_ERROR_FILE_NOT_FOUND = 2
+_ERROR_SHARING_VIOLATION = 32
+_ERROR_LOCK_VIOLATION = 33
+_INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+_STATUS_MESSAGES = {
+    'clear': '没有待处理的安装。',
+    'active': '安装仍在进行，请稍后重试。',
+    'blocked': '检测到未完成的安装证据，已保留 .2rpm-update，请人工处理。',
+}
 
 
 class UpdateInstallError(RuntimeError):
@@ -370,6 +388,21 @@ def prepare_install(inputs, *, restart_gui, config_path):
     )
 
 
+def _valid_plan_id(plan_id):
+    """判断取值是否为 32 位小写十六进制事务标识。
+
+    Args:
+        plan_id: 待检查取值。
+
+    Returns:
+        bool: 格式合法时为 True。
+    """
+    return (isinstance(plan_id, str)
+            and len(plan_id) == _PLAN_ID_LENGTH
+            and all(character in '0123456789abcdef'
+                    for character in plan_id))
+
+
 def _transaction_dir(install_root, plan_id):
     """按安装根与计划标识构造事务目录。
 
@@ -383,10 +416,7 @@ def _transaction_dir(install_root, plan_id):
     Raises:
         UpdateInstallError: 计划标识格式非法。
     """
-    if (not isinstance(plan_id, str)
-            or len(plan_id) != _PLAN_ID_LENGTH
-            or any(character not in '0123456789abcdef'
-                   for character in plan_id)):
+    if not _valid_plan_id(plan_id):
         raise UpdateInstallError('安装计划标识非法')
     return Path(install_root) / TRANSACTION_DIR_NAME / plan_id
 
@@ -403,7 +433,23 @@ def _verify_transaction(plan):
     Raises:
         UpdateInstallError: 计划缺失、摘要不符或 Helper 被替换。
     """
-    transaction = _transaction_dir(plan.install_root, plan.plan_id)
+    return _verify_transaction_dir(plan.install_root, plan.plan_id)
+
+
+def _verify_transaction_dir(install_root, plan_id):
+    """按安装根与计划标识重读事务并校验计划与 Helper 摘要。
+
+    Args:
+        install_root: 安装根目录。
+        plan_id: 计划标识。
+
+    Returns:
+        Path: 已校验的事务目录。
+
+    Raises:
+        UpdateInstallError: 计划缺失、摘要不符或 Helper 被替换。
+    """
+    transaction = _transaction_dir(install_root, plan_id)
     plan_path = transaction / PLAN_NAME
     digest_path = transaction / PLAN_DIGEST_NAME
     try:
@@ -417,7 +463,7 @@ def _verify_transaction(plan):
         payload = json.loads(plan_bytes.decode('utf-8'))
     except (UnicodeDecodeError, ValueError) as error:
         raise UpdateInstallError('安装计划无法解析') from error
-    if not isinstance(payload, dict) or payload.get('plan_id') != plan.plan_id:
+    if not isinstance(payload, dict) or payload.get('plan_id') != plan_id:
         raise UpdateInstallError('安装计划标识不符')
     helper_digest = payload.get('helper_sha256')
     if not isinstance(helper_digest, str):
@@ -603,3 +649,343 @@ def discard_transaction(install_root, plan_id):
         plan_id: 计划标识。
     """
     shutil.rmtree(_transaction_dir(install_root, plan_id), ignore_errors=True)
+
+
+def _path_key(path):
+    """把路径规范化为可比较键；None 返回空串。
+
+    Args:
+        path: 路径或 None。
+
+    Returns:
+        str: 规范化后的绝对路径键。
+    """
+    if path is None:
+        return ''
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+def _digest_or_none(path):
+    """只读计算文件摘要，缺失或不可读时返回 None。
+
+    Args:
+        path: 文件路径。
+
+    Returns:
+        str | None: 小写十六进制摘要。
+    """
+    try:
+        return calculate_sha256(Path(path))
+    except OSError:
+        return None
+
+
+def _probe_lock(transaction_root):
+    """只读探测安装锁是否被占用，不创建锁文件。
+
+    Args:
+        transaction_root: 事务根目录。
+
+    Returns:
+        bool: 锁文件存在且无法独占打开时为 True。
+    """
+    lock_path = Path(transaction_root) / _LOCK_NAME
+    try:
+        if not lock_path.is_file():
+            return False
+    except OSError:
+        return True
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel32.CreateFileW.argtypes = (
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    handle = kernel32.CreateFileW(
+        str(lock_path), _GENERIC_READ, 0, None, _OPEN_EXISTING, 0, None)
+    if handle == _INVALID_HANDLE_VALUE:
+        error = ctypes.get_last_error()
+        if error == _ERROR_FILE_NOT_FOUND:
+            return False
+        if error in (_ERROR_SHARING_VIOLATION, _ERROR_LOCK_VIOLATION):
+            return True
+        return True
+    kernel32.CloseHandle(handle)
+    return False
+
+
+def _helper_alive(values):
+    """判断状态记录的 Helper PID 与创建时间是否仍对应存活进程。
+
+    Args:
+        values: state.ini 键值映射。
+
+    Returns:
+        bool: 记录身份与现状一致时为 True。
+    """
+    pid_text = values.get('helper_pid')
+    created_text = values.get('helper_created_at')
+    if not pid_text or not created_text:
+        return False
+    try:
+        pid = int(pid_text)
+        expected = int(str(created_text).strip())
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        actual = _process_creation_epoch(pid)
+    except (UpdateInstallError, OSError):
+        return False
+    return abs(actual - expected) <= _HELPER_ALIVE_TOLERANCE
+
+
+def _load_transaction_plan(install_root, plan_id):
+    """重读并校验事务计划，返回计划字典。
+
+    Args:
+        install_root: 安装根目录。
+        plan_id: 计划标识。
+
+    Returns:
+        tuple[Path, dict]: 事务目录与计划字典。
+
+    Raises:
+        UpdateInstallError: 计划摘要、结构或成员路径不符合规则。
+    """
+    transaction = _verify_transaction_dir(install_root, plan_id)
+    try:
+        payload = json.loads(
+            (transaction / PLAN_NAME).read_bytes().decode('utf-8'))
+    except (OSError, UnicodeDecodeError, ValueError) as error:
+        raise UpdateInstallError('安装计划无法解析') from error
+    if not isinstance(payload, dict) or payload.get('schema') != SCHEMA:
+        raise UpdateInstallError('安装计划结构不符')
+    if _path_key(payload.get('install_root')) != _path_key(install_root):
+        raise UpdateInstallError('安装计划根目录不符')
+    members = payload.get('members')
+    if not isinstance(members, list) or not members:
+        raise UpdateInstallError('安装计划缺少成员')
+    seen = set()
+    for member in members:
+        if not isinstance(member, dict):
+            raise UpdateInstallError('安装计划成员不合法')
+        component = member.get('component')
+        if component not in STABLE_NAMES or component in seen:
+            raise UpdateInstallError('安装计划成员不合法')
+        seen.add(component)
+        try:
+            target = Path(member['target'])
+            staged = Path(member['staged'])
+            backup = Path(member['backup'])
+            old_digest = member['old_sha256']
+        except (KeyError, TypeError) as error:
+            raise UpdateInstallError('安装计划成员不合法') from error
+        if (target.name != STABLE_NAMES[component]
+                or _path_key(target.parent) != _path_key(install_root)):
+            raise UpdateInstallError('安装计划目标路径不符')
+        if (_path_key(staged.parent) != _path_key(transaction)
+                or _path_key(backup.parent) != _path_key(transaction)):
+            raise UpdateInstallError('安装计划事务路径不符')
+        if not isinstance(old_digest, str) or not old_digest:
+            raise UpdateInstallError('安装计划缺少旧摘要')
+    return transaction, payload
+
+
+def _members_recoverable(payload, values):
+    """按实际目标摘要判断全部成员是否具备恢复路径。
+
+    Args:
+        payload: 已校验的计划字典。
+        values: state.ini 键值映射。
+
+    Returns:
+        bool: 所有成员都无需写目标或可用完好备份恢复时为 True。
+    """
+    for member in payload['members']:
+        component = member['component']
+        old_digest = member['old_sha256'].lower()
+        current = _digest_or_none(member['target'])
+        if current == old_digest:
+            continue
+        if values.get(f'{component}.replace_intent') != 'true':
+            return False
+        if _digest_or_none(member['backup']) != old_digest:
+            return False
+    return True
+
+
+def _inspect_transaction(install_root, plan_id):
+    """评估单个事务的状态；无法解析时抛异常由上层归为 blocked。
+
+    Args:
+        install_root: 安装根目录。
+        plan_id: 计划标识。
+
+    Returns:
+        str: terminal、active、recoverable 或 blocked。
+
+    Raises:
+        UpdateInstallError: 计划、状态或结构不合法。
+    """
+    transaction, payload = _load_transaction_plan(install_root, plan_id)
+    values = _read_state(transaction / STATE_NAME, plan_id)
+    if values is None:
+        return 'blocked'
+    if values.get('schema') != str(SCHEMA):
+        return 'blocked'
+    try:
+        plan_digest = (
+            transaction / PLAN_DIGEST_NAME).read_text(
+                encoding='utf-8').strip().lower()
+    except OSError:
+        return 'blocked'
+    if values.get('plan_digest', '').strip().lower() != plan_digest:
+        return 'blocked'
+    phase = values.get('phase')
+    if phase in _CLEAR_PHASES:
+        return 'terminal'
+    if phase not in _RECOVERY_PHASES:
+        return 'blocked'
+    if _helper_alive(values):
+        return 'active'
+    if not _members_recoverable(payload, values):
+        return 'blocked'
+    return 'recoverable'
+
+
+def _report(status, transaction_id):
+    """构造只读探测结果与中文安全文案。
+
+    Args:
+        status: 状态名。
+        transaction_id: 被判定的计划标识或 None。
+
+    Returns:
+        dict: status、transaction_id 与 message。
+    """
+    if status == 'recoverable':
+        message = (
+            '检测到未完成的安装事务，请使用 --recover-transaction '
+            f'{transaction_id} 恢复。')
+    else:
+        message = _STATUS_MESSAGES[status]
+    return {
+        'status': status,
+        'transaction_id': transaction_id,
+        'message': message,
+    }
+
+
+def inspect_installation(root):
+    """只读扫描安装目录下的遗留事务，不创建、修改或删除任何文件。
+
+    Args:
+        root: 安装根目录。
+
+    Returns:
+        dict: status 为 clear、active、recoverable 或 blocked，
+        以及被判定的 transaction_id 与中文安全文案。
+    """
+    try:
+        install_root = Path(os.path.abspath(str(root)))
+        transaction_root = install_root / TRANSACTION_DIR_NAME
+        if not transaction_root.exists():
+            return _report('clear', None)
+        if not transaction_root.is_dir():
+            return _report('blocked', None)
+        entries = list(transaction_root.iterdir())
+    except OSError:
+        return _report('blocked', None)
+    lock_held = _probe_lock(transaction_root)
+    results = []
+    for entry in entries:
+        name = entry.name
+        try:
+            if name == _LOCK_NAME:
+                if not entry.is_file():
+                    return _report('blocked', None)
+                continue
+            if not entry.is_dir() or not _valid_plan_id(name):
+                return _report('blocked', None)
+            try:
+                status = _inspect_transaction(install_root, name)
+            except (UpdateInstallError, OSError, ValueError):
+                status = 'blocked'
+            results.append((name, status))
+        except OSError:
+            return _report('blocked', None)
+    if not results:
+        if lock_held:
+            return _report('blocked', None)
+        return _report('clear', None)
+    blocked = sorted(name for name, status in results if status == 'blocked')
+    nonterminal = sorted(
+        name for name, status in results
+        if status in ('active', 'recoverable'))
+    active = sorted(name for name, status in results if status == 'active')
+    recoverable = sorted(
+        name for name, status in results if status == 'recoverable')
+    if blocked:
+        return _report('blocked', blocked[0])
+    if lock_held:
+        if nonterminal:
+            return _report('active', nonterminal[0])
+        return _report('blocked', None)
+    if active:
+        return _report('active', active[0])
+    if recoverable:
+        return _report('recoverable', recoverable[0])
+    return _report('clear', None)
+
+
+def request_recovery(root, transaction_id):
+    """确认事务可恢复后，以 PowerShell 5.1 启动独立 Recover Helper。
+
+    Args:
+        root: 安装根目录。
+        transaction_id: 需要恢复的事务标识。
+
+    Returns:
+        subprocess.Popen: 未等待的 Helper 进程。
+
+    Raises:
+        UpdateInstallError: 标识非法、事务当前不可恢复或进程无法创建。
+    """
+    if not _valid_plan_id(transaction_id):
+        raise UpdateInstallError('安装计划标识非法')
+    install_root = Path(os.path.abspath(str(root)))
+    report = inspect_installation(install_root)
+    if (report.get('status') != 'recoverable'
+            or report.get('transaction_id') != transaction_id):
+        raise UpdateInstallError('安装事务当前不可恢复')
+    transaction = _verify_transaction_dir(install_root, transaction_id)
+    helper = transaction / HELPER_NAME
+    arguments = [
+        str(_powershell_path()),
+        '-NoProfile',
+        '-NonInteractive',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-File',
+        str(helper),
+        '-Mode',
+        'Recover',
+        '-TransactionId',
+        transaction_id,
+    ]
+    try:
+        return subprocess.Popen(
+            arguments,
+            cwd=str(transaction),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=(
+                getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+                | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)),
+        )
+    except OSError as error:
+        raise UpdateInstallError('无法启动恢复 Helper') from error

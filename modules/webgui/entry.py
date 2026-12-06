@@ -6,6 +6,7 @@ import ctypes
 import importlib
 import json
 import os
+import re
 import secrets
 import shutil
 import sys
@@ -23,6 +24,7 @@ from modules.config_document import new_document
 from modules.config_document import normalize_config_path
 from modules.config_document import read_document
 from modules.utils import get_program_directory
+from modules.webgui import update_install
 from modules.webgui.bridge import Bridge
 from modules.webgui.dispatcher import Dispatcher
 from modules.webgui.resources import Resources
@@ -31,16 +33,20 @@ from modules.webgui.session import Session
 WORKER_MODE_ARG = '--internal-worker'
 WORKER_MODE_ENV = '2RPM_WEBGUI_WORKER'
 STREAM_PROBE_ARG = '--internal-stream-probe'
+RECOVER_ARG = '--recover-transaction'
+RECOVERY_WAIT_SECONDS = 300.0
 
 CONFIG_FLAGS = frozenset({'-c', '--config'})
 CONFIG_PREFIX = '--config='
 
 _FATAL_TEXT = '界面启动失败，请检查系统环境后重试。'
+_RECOVER_ID_PATTERN = re.compile(r'[0-9a-f]{32}')
 
 _EXIT_USAGE = 2
 _EXIT_FAILED = 1
 _EXIT_WORKER_PENDING = 3
 _EXIT_RESOURCE_UNREADABLE = 4
+_EXIT_UPDATE_PENDING = 5
 
 # EnumWindows 回调原型：接收窗口句柄与用户数据，返回是否继续枚举。
 _ENUM_PROC_TYPE = ctypes.WINFUNCTYPE(
@@ -79,6 +85,104 @@ def _native_fatal(message):
     except Exception:
         pass
     _write_stderr(f'{message}\n')
+
+
+def _native_report(message, error=False):
+    """用原生 MessageBoxW 报告更新门禁或恢复结果。
+
+    Args:
+        message: 不含异常内容的安全提示。
+        error: 是否使用错误图标。
+    """
+    try:
+        from modules.webgui.host import native_message_box
+        native_message_box(message, '2RPM 更新', 0x10 if error else 0x40)
+        return
+    except Exception:
+        pass
+    if error:
+        _write_stderr(f'{message}\n')
+
+
+def _install_root():
+    """返回与图形会话一致的安装根目录。
+
+    Returns:
+        Path: 冻结时取当前 EXE 目录，源码取程序目录。
+    """
+    if getattr(sys, 'frozen', False):
+        return Path(sys.executable).parent
+    return Path(get_program_directory())
+
+
+def _recover_target(arguments):
+    """解析内部恢复参数；未出现时返回 None。
+
+    Args:
+        arguments: 不含程序名的参数列表。
+
+    Returns:
+        str | None: 需要恢复的事务标识；未请求恢复时为 None。
+
+    Raises:
+        _ArgumentError: 出现恢复参数但不是恰好一个合法标识。
+    """
+    if RECOVER_ARG not in arguments:
+        return None
+    if (len(arguments) != 2
+            or arguments[0] != RECOVER_ARG
+            or _RECOVER_ID_PATTERN.fullmatch(arguments[1]) is None):
+        raise _ArgumentError('参数无效：恢复参数格式不正确')
+    return arguments[1]
+
+
+def _recover_installation(transaction_id):
+    """在独立 Helper 中恢复可恢复事务，绝不进入普通图形会话。
+
+    Args:
+        transaction_id: 32 位十六进制事务标识。
+
+    Returns:
+        int: 恢复完成返回 0；不可恢复、启动失败或未达终态返回 1。
+    """
+    root = _install_root()
+    report = update_install.inspect_installation(root)
+    if (report.get('status') != 'recoverable'
+            or report.get('transaction_id') != transaction_id):
+        _native_report(
+            report.get('message') or '安装事务当前不可恢复，请保留证据并人工处理。',
+            error=True)
+        return _EXIT_FAILED
+    try:
+        process = update_install.request_recovery(root, transaction_id)
+    except update_install.UpdateInstallError:
+        _native_report('无法启动安装恢复，请保留 .2rpm-update 并人工处理。',
+                       error=True)
+        return _EXIT_FAILED
+    terminal = update_install.wait_for_terminal(
+        root, transaction_id, process=process,
+        timeout=RECOVERY_WAIT_SECONDS)
+    if terminal in ('rolled_back', 'committed', 'cancelled'):
+        _native_report('安装恢复已完成。', error=False)
+        return 0
+    _native_report('安装恢复未完成，请保留 .2rpm-update 并人工处理。',
+                   error=True)
+    return _EXIT_FAILED
+
+
+def _startup_install_gate():
+    """普通启动前只读扫描遗留安装事务。
+
+    Returns:
+        int | None: 非 clear 时返回稳定退出码 5，否则返回 None。
+    """
+    report = update_install.inspect_installation(_install_root())
+    if report.get('status') == 'clear':
+        return None
+    _native_report(
+        report.get('message') or '检测到未完成的安装，请稍后重试。',
+        error=report.get('status') == 'blocked')
+    return _EXIT_UPDATE_PENDING
 
 
 def _stream_probe_target(argv):
@@ -465,6 +569,13 @@ def _main(argv, *, environ, worker_runner):
     verify_code = _verify_update(arguments)
     if verify_code is not None:
         return verify_code
+    try:
+        recover_id = _recover_target(arguments)
+    except _ArgumentError as error:
+        _write_stderr(f'{error}\n')
+        return _EXIT_USAGE
+    if recover_id is not None:
+        return _recover_installation(recover_id)
     probe_target = _stream_probe_target(arguments)
     if probe_target is not None:
         return _write_stream_probe(probe_target)
@@ -475,4 +586,7 @@ def _main(argv, *, environ, worker_runner):
     except _ArgumentError as error:
         _write_stderr(f'{error}\n')
         return _EXIT_USAGE
+    pending_code = _startup_install_gate()
+    if pending_code is not None:
+        return pending_code
     return _run_gui(config_path)

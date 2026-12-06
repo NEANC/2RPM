@@ -2,6 +2,7 @@
 # -_- coding: utf-8 -_-
 """安装计划、原子持久化与 PowerShell 5.1 Helper 的真实沙盒测试。"""
 
+import ctypes
 import hashlib
 import json
 import os
@@ -10,6 +11,7 @@ import stat
 import subprocess
 import sys
 import time
+from ctypes import wintypes
 from pathlib import Path
 
 import pytest
@@ -922,3 +924,286 @@ def test_restart_gui_after_commit(fake_exe, tmp_path, monkeypatch, name):
     while not marker.exists() and time.monotonic() < deadline:
         time.sleep(0.05)
     assert marker.read_text(encoding='utf-8') == 'lock-free'
+
+
+_GENERIC_READ = 0x80000000
+_GENERIC_WRITE = 0x40000000
+_OPEN_EXISTING = 3
+_INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+_kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+_kernel32.CreateFileW.argtypes = [
+    wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+    wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+_kernel32.CreateFileW.restype = wintypes.HANDLE
+_kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+_kernel32.CloseHandle.restype = wintypes.BOOL
+
+
+def _write_recovery_state(sandbox, phase, flags, *, schema='1',
+                          transaction_id=None, plan_digest=None,
+                          helper_pid=DEAD_PID, helper_created_at='0'):
+    """按恢复场景手工写入 state.ini。
+
+    Args:
+        sandbox: 已生成计划的沙盒。
+        phase: 期望阶段。
+        flags: 组件到成员标志的映射。
+        schema: schema 字段值。
+        transaction_id: 覆盖事务标识；None 时使用计划标识。
+        plan_digest: 覆盖计划摘要；None 时使用 plan.json 实际摘要。
+        helper_pid: 记录的历史 Helper PID。
+        helper_created_at: 记录的历史 Helper 创建时间。
+    """
+    tid = transaction_id or sandbox.plan.plan_id
+    digest = plan_digest or _sha256(sandbox.transaction / 'plan.json')
+    lines = [
+        '[State]',
+        f'schema = {schema}',
+        f'transaction_id = {tid}',
+        f'plan_digest = {digest}',
+        f'helper_pid = {helper_pid}',
+        f'helper_created_at = {helper_created_at}',
+        'initiator_pid = 999999',
+        'initiator_created_at = 0',
+        f'phase = {phase}',
+        '',
+        '[Members]',
+    ]
+    for member in sandbox.plan.members:
+        component = member.candidate.component
+        values = flags.get(component, {})
+        for name in ('backup_verified', 'replace_intent', 'replace_done',
+                     'restore_done'):
+            lines.append(
+                f'{component}.{name} = '
+                + ('true' if values.get(name) else 'false'))
+    (sandbox.transaction / 'state.ini').write_text(
+        '\n'.join(lines) + '\n', encoding='utf-8')
+
+
+def _seed_recovery_boundary(sandbox, boundary):
+    """按持久状态边界布置目标、备份与 state.ini。
+
+    Args:
+        sandbox: 已生成计划的沙盒。
+        boundary: prepared、partial、committed 或 rolling_back。
+
+    Returns:
+        tuple[dict, dict]: 组件到旧字节与新字节的映射。
+    """
+    old = {}
+    new = {}
+    for name, target in sandbox.targets.items():
+        old[name] = target.read_bytes()
+        new[name] = sandbox.member(name).staged.read_bytes()
+        sandbox.member(name).backup.write_bytes(old[name])
+    flags = {
+        name: {'backup_verified': True} for name in sandbox.targets}
+    phase = 'prepared'
+    if boundary == 'partial':
+        sandbox.targets['cli'].write_bytes(new['cli'])
+        flags['cli']['replace_intent'] = True
+        flags['cli']['replace_done'] = True
+        phase = 'replacing'
+    elif boundary == 'rolling_back':
+        sandbox.targets['gui'].write_bytes(new['gui'])
+        flags['gui']['replace_intent'] = True
+        flags['gui']['replace_done'] = True
+        flags['cli']['restore_done'] = True
+        phase = 'rolling_back'
+    elif boundary == 'committed':
+        for name, target in sandbox.targets.items():
+            target.write_bytes(new[name])
+            flags[name]['replace_intent'] = True
+            flags[name]['replace_done'] = True
+        phase = 'committed'
+    _write_recovery_state(sandbox, phase, flags)
+    return old, new
+
+
+def _hold_install_lock(install_root):
+    """以共享模式 0 打开安装锁，模拟仍存活的写者。
+
+    Args:
+        install_root: 安装根目录。
+
+    Returns:
+        int: 需要随后关闭的文件句柄。
+    """
+    lock_path = Path(install_root) / update_install.TRANSACTION_DIR_NAME / (
+        'install.lock')
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path.touch(exist_ok=True)
+    handle = _kernel32.CreateFileW(
+        str(lock_path), _GENERIC_READ | _GENERIC_WRITE, 0, None,
+        _OPEN_EXISTING, 0, None)
+    assert handle != _INVALID_HANDLE_VALUE, ctypes.get_last_error()
+    return handle
+
+
+def _release_install_lock(handle):
+    """关闭测试持有的安装锁句柄。
+
+    Args:
+        handle: ``_hold_install_lock`` 返回的句柄。
+    """
+    _kernel32.CloseHandle(handle)
+
+
+def _install_lock_is_free(install_root):
+    """尝试独占打开安装锁，判断恢复后锁是否已释放。
+
+    Args:
+        install_root: 安装根目录。
+
+    Returns:
+        bool: 可独占打开时为 True；锁被占用或不存在时为 False。
+    """
+    lock_path = Path(install_root) / update_install.TRANSACTION_DIR_NAME / (
+        'install.lock')
+    if not lock_path.is_file():
+        return True
+    handle = _kernel32.CreateFileW(
+        str(lock_path), _GENERIC_READ | _GENERIC_WRITE, 0, None,
+        _OPEN_EXISTING, 0, None)
+    if handle == _INVALID_HANDLE_VALUE:
+        return False
+    _kernel32.CloseHandle(handle)
+    return True
+
+
+def test_inspect_installation_clear_without_transactions(tmp_path):
+    report = update_install.inspect_installation(tmp_path)
+
+    assert report['status'] == 'clear'
+    assert report['transaction_id'] is None
+    assert isinstance(report['message'], str) and report['message']
+
+
+def test_inspect_installation_blocks_illegal_entries(tmp_path):
+    transaction_root = tmp_path / update_install.TRANSACTION_DIR_NAME
+    transaction_root.mkdir()
+    (transaction_root / 'misc.txt').write_text('x', encoding='utf-8')
+    (transaction_root / 'not-a-transaction').mkdir()
+
+    report = update_install.inspect_installation(tmp_path)
+
+    assert report['status'] == 'blocked'
+
+
+def test_inspect_installation_blocks_corrupt_plan(
+        fake_exe, tmp_path, monkeypatch):
+    sandbox = _make_sandbox(fake_exe, tmp_path, monkeypatch, ('cli',))
+    plan_path = sandbox.transaction / 'plan.json'
+    plan_path.write_bytes(plan_path.read_bytes() + b' ')
+
+    report = update_install.inspect_installation(sandbox.plan.install_root)
+
+    assert report['status'] == 'blocked'
+    assert report['transaction_id'] == sandbox.plan.plan_id
+
+
+@pytest.mark.parametrize(
+    'boundary', ('prepared', 'partial', 'committed', 'rolling_back'))
+def test_recovery_persistent_state_boundaries(
+        fake_exe, tmp_path, monkeypatch, boundary):
+    sandbox = _make_sandbox(fake_exe, tmp_path, monkeypatch, ('gui', 'cli'))
+    old, new = _seed_recovery_boundary(sandbox, boundary)
+    root = sandbox.plan.install_root
+
+    report = update_install.inspect_installation(root)
+
+    if boundary == 'committed':
+        assert report['status'] == 'clear'
+        result = _invoke_helper(
+            sandbox, '-Mode', 'Recover', '-TransactionId',
+            sandbox.plan.plan_id)
+        assert result.returncode == 0
+        for name, target in sandbox.targets.items():
+            assert target.read_bytes() == new[name]
+    else:
+        assert report['status'] == 'recoverable'
+        assert report['transaction_id'] == sandbox.plan.plan_id
+        assert '--recover-transaction' in report['message']
+        process = update_install.request_recovery(root, sandbox.plan.plan_id)
+        assert process.wait(timeout=60) == 0
+        assert sandbox.phase() == 'rolled_back'
+        for name, target in sandbox.targets.items():
+            assert target.read_bytes() == old[name]
+
+    for name in sandbox.targets:
+        backup = sandbox.member(name).backup
+        assert backup.read_bytes() == old[name]
+    assert _install_lock_is_free(root)
+    assert not list(sandbox.transaction.glob('*.tmp'))
+
+
+def test_recovery_blocked_by_corrupted_backup(fake_exe, tmp_path, monkeypatch):
+    sandbox = _make_sandbox(fake_exe, tmp_path, monkeypatch, ('cli',))
+    old = sandbox.targets['cli'].read_bytes()
+    new = sandbox.member('cli').staged.read_bytes()
+    sandbox.targets['cli'].write_bytes(new)
+    sandbox.member('cli').backup.write_bytes(b'corrupt-backup')
+    _write_recovery_state(sandbox, 'replacing', {
+        'cli': {'backup_verified': True, 'replace_intent': True,
+                'replace_done': True},
+    })
+    root = sandbox.plan.install_root
+
+    report = update_install.inspect_installation(root)
+    assert report['status'] == 'blocked'
+    with pytest.raises(update_install.UpdateInstallError):
+        update_install.request_recovery(root, sandbox.plan.plan_id)
+
+    result = _invoke_helper(
+        sandbox, '-Mode', 'Recover', '-TransactionId', sandbox.plan.plan_id)
+
+    assert result.returncode == 16
+    assert sandbox.targets['cli'].read_bytes() == new
+    assert sandbox.member('cli').backup.read_bytes() == b'corrupt-backup'
+    assert sandbox.phase() == 'recovery_required'
+    assert old != new
+
+
+def test_recovery_blocked_by_corrupted_state(fake_exe, tmp_path, monkeypatch):
+    sandbox = _make_sandbox(fake_exe, tmp_path, monkeypatch, ('cli',))
+    old = sandbox.targets['cli'].read_bytes()
+    state_path = sandbox.transaction / 'state.ini'
+    state_path.write_bytes(b'\xff\xfe\x00broken')
+
+    report = update_install.inspect_installation(sandbox.plan.install_root)
+    assert report['status'] == 'blocked'
+    assert report['status'] != 'clear'
+
+    result = _invoke_helper(
+        sandbox, '-Mode', 'Recover', '-TransactionId', sandbox.plan.plan_id)
+
+    assert result.returncode == 16
+    assert sandbox.targets['cli'].read_bytes() == old
+    assert state_path.read_bytes() == b'\xff\xfe\x00broken'
+
+
+def test_recovery_refused_while_writer_holds_lock(
+        fake_exe, tmp_path, monkeypatch):
+    sandbox = _make_sandbox(fake_exe, tmp_path, monkeypatch, ('cli',))
+    old = sandbox.targets['cli'].read_bytes()
+    _write_recovery_state(sandbox, 'prepared', {
+        'cli': {'backup_verified': True},
+    })
+    root = sandbox.plan.install_root
+    handle = _hold_install_lock(root)
+    try:
+        report = update_install.inspect_installation(root)
+        assert report['status'] == 'active'
+
+        with pytest.raises(update_install.UpdateInstallError):
+            update_install.request_recovery(root, sandbox.plan.plan_id)
+
+        result = _invoke_helper(
+            sandbox, '-Mode', 'Recover', '-TransactionId',
+            sandbox.plan.plan_id)
+        assert result.returncode == 11
+        assert sandbox.targets['cli'].read_bytes() == old
+    finally:
+        _release_install_lock(handle)

@@ -4,6 +4,7 @@
 
 import copy
 import ntpath
+import re
 import secrets
 import sys
 import threading
@@ -54,6 +55,7 @@ from modules.webgui.update_flow import PHASE_VERIFYING
 from modules.webgui.update_flow import UpdateDownloadFinished
 from modules.webgui.update_flow import UpdateFlow
 from modules.webgui.update_flow import UpdateInstallFinished
+from modules.webgui.update_flow import UpdateRecoveryFinished
 
 
 _FILE_ACTIONS = frozenset({'save_as', 'new', 'open'})
@@ -171,7 +173,7 @@ class Session:
                  window_lister=None, launch_identity=None, cli_resolver=None,
                  cli_launcher=None, identity_reader=None, update_fetch=None,
                  update_find=None, update_download=None, local_versions=None,
-                 update_now=None):
+                 update_now=None, update_inspect=None, update_recover=None):
         self._baseline = document
         self._draft = document
         self._key = DocumentKey(secrets.token_hex(16), 1)
@@ -217,6 +219,13 @@ class Session:
             find_updates=update_find, download=update_download,
             now=update_now)
         self._update_flow.allow_prerelease = self._preferences.allow_prerelease
+        self._update_inspect = (
+            update_install.inspect_installation
+            if update_inspect is None else update_inspect)
+        self._update_recover = (
+            update_install.request_recovery
+            if update_recover is None else update_recover)
+        self._install_transaction_id = None
         self._seed()
 
     @property
@@ -896,7 +905,13 @@ class Session:
             if (self._test_service.preparing or self._launch_service.pending
                     or self._transactions.active is not None):
                 return self._error(command.request_id, 'busy')
+            if command.name == 'check_updates':
+                pending = self._foreign_update_pending()
+                if pending is not None:
+                    return self._error(command.request_id, pending)
             return self._update_action(command)
+        if command.name == 'retry_recovery':
+            return self._retry_recovery(command)
         if command.name in _TEST_ACTIONS:
             if (command.name in ('prepare_test', 'retry_test')
                     and self._launch_service.pending):
@@ -914,6 +929,9 @@ class Session:
                 return self._error(command.request_id, 'test_busy')
             if command.payload:
                 return self._error(command.request_id, 'invalid_command')
+            pending = self._foreign_update_pending()
+            if pending is not None:
+                return self._error(command.request_id, pending)
             return self._launch_service.prepare(command.request_id)
         if command.name == 'save':
             if self.path is None:
@@ -1087,6 +1105,7 @@ class Session:
             self._update_flow.fail_install('install_failed')
             self._state_version += 1
             return False
+        self._install_transaction_id = plan.plan_id
         state = self._update_flow.state()
         generation = state['generation']
         flow_plan_id = state['plan_id']
@@ -1139,6 +1158,86 @@ class Session:
             plan.install_root, plan.plan_id, process=process)
         self._update_flow.post_event(
             UpdateInstallFinished(generation, plan_id, terminal))
+
+    def _foreign_update_pending(self):
+        """只读检查外来未决安装事务并映射为稳定拒绝码。
+
+        Returns:
+            str | None: active 返回 busy，recoverable 或 blocked 返回
+            install_recovery_required；clear 或本会话自身事务返回 None。
+        """
+        report = self._update_inspect(self._install_root())
+        status = report.get('status')
+        if status == 'clear':
+            return None
+        if (report.get('transaction_id') is not None
+                and report.get('transaction_id')
+                == self._install_transaction_id):
+            return None
+        if status == 'active':
+            return 'busy'
+        return 'install_recovery_required'
+
+    def _retry_recovery(self, command):
+        """校验负载与可恢复性后启动独立恢复 Helper。
+
+        Args:
+            command: 恢复动作命令。
+
+        Returns:
+            Reply: 已受理、稳定错误码或无效负载。
+        """
+        payload = command.payload
+        if set(payload) != {'transaction_id'}:
+            return self._error(command.request_id, 'invalid_command')
+        transaction_id = payload.get('transaction_id')
+        if (type(transaction_id) is not str
+                or re.fullmatch(r'[0-9a-f]{32}', transaction_id) is None):
+            return self._error(command.request_id, 'invalid_command')
+        recovery = self._update_flow.state()['recovery']
+        if (recovery is not None
+                and recovery.get('status') == 'started'):
+            return self._error(command.request_id, 'busy')
+        root = self._install_root()
+        report = self._update_inspect(root)
+        status = report.get('status')
+        if status == 'active':
+            return self._error(command.request_id, 'busy')
+        if status == 'clear':
+            return self._error(command.request_id, 'no_plan')
+        if (status != 'recoverable'
+                or report.get('transaction_id') != transaction_id):
+            return self._error(
+                command.request_id, 'install_recovery_required')
+        try:
+            process = self._update_recover(root, transaction_id)
+        except Exception:
+            return self._error(
+                command.request_id, 'install_recovery_required')
+        generation = self._update_flow.state()['generation']
+        self._update_flow.begin_recovery(transaction_id)
+        self._state_version += 1
+        thread = threading.Thread(
+            target=self._await_recovery_terminal,
+            args=(generation, root, transaction_id, process),
+            name='webgui-recovery-wait', daemon=True)
+        thread.start()
+        return self._ok(command.request_id, 'recovery_started')
+
+    def _await_recovery_terminal(self, generation, root, transaction_id,
+                                 process):
+        """后台只读等待恢复终态并投递回调度器。
+
+        Args:
+            generation: 受理恢复时的更新代次。
+            root: 安装根目录。
+            transaction_id: 事务标识。
+            process: 已启动的恢复 Helper 进程。
+        """
+        terminal = update_install.wait_for_terminal(
+            root, transaction_id, process=process)
+        self._update_flow.post_event(
+            UpdateRecoveryFinished(generation, transaction_id, terminal))
 
     def _install_root(self):
         """返回安装目录：冻结时取当前 EXE 目录，源码取程序目录。

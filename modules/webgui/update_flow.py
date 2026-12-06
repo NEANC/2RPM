@@ -201,6 +201,16 @@ class UpdateInstallFinished(UpdateEvent):
         self.terminal_phase = terminal_phase
 
 
+class UpdateRecoveryFinished(UpdateEvent):
+    """独立恢复 Helper 等待线程投递的事务终态事件。"""
+
+    __slots__ = ('terminal_phase',)
+
+    def __init__(self, generation, transaction_id, terminal_phase):
+        super().__init__(generation, transaction_id)
+        self.terminal_phase = terminal_phase
+
+
 class UpdateFlow:
     """自更新流程状态机，只在调度器消费者线程读写状态。
 
@@ -243,6 +253,7 @@ class UpdateFlow:
         self._cancel_event = threading.Event()
         self._temp_dir = None
         self._handed_off = False
+        self._recovery = None
 
     def state(self):
         """返回更新状态的独立副本。
@@ -262,7 +273,7 @@ class UpdateFlow:
             'cancellable': self._cancellable,
             'error': copy.deepcopy(self._error),
             'progress': copy.deepcopy(self._progress),
-            'recovery': None,
+            'recovery': copy.deepcopy(self._recovery),
         }
 
     def check(self, payload):
@@ -466,6 +477,20 @@ class UpdateFlow:
         self._downloaded = {}
         self._cleanup()
 
+    def begin_recovery(self, transaction_id):
+        """记录已受理的独立恢复事务，不等同于恢复完成。
+
+        Args:
+            transaction_id: 已启动恢复的事务标识。
+
+        Returns:
+            None
+        """
+        self._recovery = {
+            'transaction_id': transaction_id,
+            'status': 'started',
+        }
+
     def fail_install(self, code):
         """记录安装失败并清理下载成员与临时目录。
 
@@ -531,6 +556,8 @@ class UpdateFlow:
             return self._apply_download_cancelled(event)
         if isinstance(event, UpdateInstallFinished):
             return self._apply_install_finished(event)
+        if isinstance(event, UpdateRecoveryFinished):
+            return self._apply_recovery_finished(event)
         return False
 
     def _check_worker(self, generation, local_versions, allow_prerelease):
@@ -789,6 +816,29 @@ class UpdateFlow:
         else:
             code = 'install_failed'
         self._set_error(code)
+        return True
+
+    def _apply_recovery_finished(self, event):
+        """应用恢复事务终态；旧代次、旧事务或已收敛事件一律丢弃。
+
+        Args:
+            event: 恢复等待线程投递的终态事件。
+
+        Returns:
+            bool: 事件属于当前已启动恢复时更新状态并返回 True。
+        """
+        recovery = self._recovery
+        if recovery is None:
+            return False
+        if event.plan_id != recovery.get('transaction_id'):
+            return False
+        if recovery.get('status') != 'started':
+            return False
+        terminal = event.terminal_phase
+        if terminal not in ('committed', 'rolled_back', 'cancelled',
+                            'recovery_required'):
+            terminal = 'recovery_required'
+        recovery['status'] = terminal
         return True
 
     def _candidates_match(self, selected, fresh):

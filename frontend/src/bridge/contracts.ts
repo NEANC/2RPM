@@ -23,6 +23,7 @@ export type ActionName =
   | 'show_result'
   | 'hide_result'
   | 'retry_test'
+  | 'retry_recovery'
   | 'launch_cli'
   | 'open_log_dir'
   | 'open_external'
@@ -53,6 +54,7 @@ export const ACTION_NAMES: readonly ActionName[] = [
   'prepare_test',
   'prepare_update',
   'preview',
+  'retry_recovery',
   'retry_test',
   'save',
   'save_as',

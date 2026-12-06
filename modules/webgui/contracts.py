@@ -31,6 +31,7 @@ ActionName = Literal[
     'show_result',
     'hide_result',
     'retry_test',
+    'retry_recovery',
     'launch_cli',
     'open_log_dir',
     'open_external',

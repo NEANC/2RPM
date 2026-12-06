@@ -1242,3 +1242,144 @@ def test_installed_blocks_new_check_and_cancel(
 
     assert check.code == 'busy'
     assert cancel.code == 'not_cancellable'
+
+
+@pytest.mark.parametrize(('status', 'code'), [
+    ('active', 'busy'),
+    ('recoverable', 'install_recovery_required'),
+    ('blocked', 'install_recovery_required'),
+])
+def test_check_updates_rejects_foreign_pending_install(
+        updater, status, code):
+    """外来未决事务阻止检查更新，且不触发网络。"""
+    updater.session._update_inspect = lambda root: {
+        'status': status, 'transaction_id': 'f' * 32, 'message': ''}
+
+    reply = updater.action('check_updates')
+
+    assert reply.status == 'error'
+    assert reply.code == code
+    assert updater.fetch.calls == 0
+    assert updater.find.calls == []
+
+
+def test_check_updates_allows_own_pending_install(updater):
+    """本会话自己的安装事务不阻断检查更新。"""
+    owned = 'f' * 32
+    updater.session._install_transaction_id = owned
+    updater.session._update_inspect = lambda root: {
+        'status': 'recoverable', 'transaction_id': owned, 'message': ''}
+
+    update = updater.check(('gui',))
+
+    assert update['phase'] == 'available'
+    assert updater.fetch.calls == 1
+
+
+@pytest.mark.parametrize(('status', 'code'), [
+    ('active', 'busy'),
+    ('recoverable', 'install_recovery_required'),
+    ('blocked', 'install_recovery_required'),
+])
+def test_launch_cli_rejects_foreign_pending_install(h, status, code):
+    """外来未决事务阻止启动 CLI，且不创建进程。"""
+    h.session._update_inspect = lambda root: {
+        'status': status, 'transaction_id': 'f' * 32, 'message': ''}
+
+    reply = h.action('launch_cli')
+
+    assert reply.status == 'error'
+    assert reply.code == code
+    assert h.cli.spawned == []
+
+
+def test_update_state_recovery_defaults_none(updater):
+    assert updater.update()['recovery'] is None
+
+
+def test_retry_recovery_accepts_recoverable_and_reports_terminal(
+        updater, monkeypatch):
+    """受理后先记录已启动，后台终态到达才更新为终态。"""
+    transaction_id = 'c' * 32
+    updater.session._update_inspect = lambda root: {
+        'status': 'recoverable',
+        'transaction_id': transaction_id,
+        'message': '',
+    }
+    started = []
+    process = SimpleNamespace()
+    updater.session._update_recover = (
+        lambda root, requested: started.append((root, requested)) or process)
+    gate = threading.Event()
+
+    def wait_terminal(root, requested, *, process=None, timeout=300.0,
+                      interval=0.1):
+        gate.wait(5.0)
+        return 'rolled_back'
+
+    monkeypatch.setattr(
+        update_install, 'wait_for_terminal', wait_terminal)
+
+    reply = updater.action(
+        'retry_recovery', {'transaction_id': transaction_id})
+
+    assert reply.status == 'ok'
+    assert reply.code == 'recovery_started'
+    assert started == [(updater.session._install_root(), transaction_id)]
+    assert updater.update()['recovery'] == {
+        'transaction_id': transaction_id, 'status': 'started'}
+
+    gate.set()
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        recovery = updater.update()['recovery']
+        if recovery is not None and recovery['status'] == 'rolled_back':
+            break
+        time.sleep(0.01)
+    assert updater.update()['recovery'] == {
+        'transaction_id': transaction_id, 'status': 'rolled_back'}
+
+
+@pytest.mark.parametrize(('report', 'code'), [
+    ({'status': 'active', 'transaction_id': 'c' * 32, 'message': ''}, 'busy'),
+    ({'status': 'blocked', 'transaction_id': 'c' * 32, 'message': ''},
+     'install_recovery_required'),
+    ({'status': 'clear', 'transaction_id': None, 'message': ''}, 'no_plan'),
+    ({'status': 'recoverable', 'transaction_id': 'd' * 32, 'message': ''},
+     'install_recovery_required'),
+])
+def test_retry_recovery_rejects_non_recoverable(
+        updater, report, code):
+    """非目标事务的可恢复状态一律拒绝且不启动 Helper。"""
+    transaction_id = 'c' * 32
+    updater.session._update_inspect = lambda root: dict(report)
+    called = []
+    updater.session._update_recover = (
+        lambda *args: called.append(args) or SimpleNamespace())
+
+    reply = updater.action(
+        'retry_recovery', {'transaction_id': transaction_id})
+
+    assert reply.status == 'error'
+    assert reply.code == code
+    assert called == []
+    assert updater.update()['recovery'] is None
+
+
+@pytest.mark.parametrize('payload', [
+    {},
+    {'transaction_id': 'xyz'},
+    {'transaction_id': 'c' * 32, 'extra': True},
+    {'transaction_id': 1},
+], ids=['missing', 'short', 'extra', 'not-string'])
+def test_retry_recovery_rejects_invalid_payload(updater, payload):
+    """恢复负载必须严格只含一个合法事务标识。"""
+    called = []
+    updater.session._update_recover = (
+        lambda *args: called.append(args) or SimpleNamespace())
+
+    reply = updater.action('retry_recovery', payload)
+
+    assert reply.status == 'error'
+    assert reply.code == 'invalid_command'
+    assert called == []
