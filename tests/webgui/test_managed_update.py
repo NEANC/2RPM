@@ -4,12 +4,15 @@
 
 import hashlib
 import logging
+import subprocess
+import sys
 
 from pathlib import Path
 
 import pytest
 import requests
 
+from modules import cli_update_verify
 from modules.webgui import update_catalog
 from modules.webgui import update_service
 from modules.webgui.build_identity import BuildIdentity
@@ -698,3 +701,158 @@ def test_download_manager_keeps_console_mode_signature():
     assert parameters['console_progress'].default is True
     assert parameters['on_progress'].kind is inspect.Parameter.KEYWORD_ONLY
     assert parameters['console_progress'].kind is inspect.Parameter.KEYWORD_ONLY
+
+
+_VERIFY = cli_update_verify.VERIFY_FLAG
+_SHA = '--expected-sha256'
+_VERSION = '--expected-version'
+_HEX_A = 'a' * 64
+_HEX_B = 'b' * 64
+
+_IDENTITY = BuildIdentity('v4.0.0', 'PyInstaller', 'AMD64', 'c' * 40)
+
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+_CLI_ENTRY = _PROJECT_ROOT / '2RPM.py'
+
+
+@pytest.mark.parametrize(('actual_digest', 'expected_digest', 'identity',
+                          'expected_code'), [
+    pytest.param(_HEX_A, _HEX_A, _IDENTITY, 0, id='pass'),
+    pytest.param(_HEX_A, _HEX_B, _IDENTITY, 2, id='digest-mismatch'),
+    pytest.param(_HEX_A, _HEX_A, None, 3, id='identity-missing'),
+    pytest.param(
+        _HEX_A, _HEX_A, BuildIdentity('v9.9.9', 'PyInstaller', 'AMD64', 'c' * 40),
+        3, id='version-mismatch'),
+])
+def test_verify_artifact_returns_expected_exit_code(
+        tmp_path, actual_digest, expected_digest, identity, expected_code):
+    """摘要与身份校验分别映射到 0、2、3；注入函数不触碰真实文件。"""
+    artifact = tmp_path / 'artifact.exe'
+    artifact.write_bytes(b'payload')
+
+    code = cli_update_verify.verify_artifact(
+        artifact, expected_digest, 'v4.0.0',
+        identity_reader=lambda path: identity,
+        sha256_func=lambda path: actual_digest)
+
+    assert code == expected_code
+
+
+def test_verify_artifact_read_failure_returns_one(tmp_path):
+    """摘要读取异常映射为 1，且不读取身份。"""
+    def broken(path):
+        raise OSError('denied')
+
+    code = cli_update_verify.verify_artifact(
+        tmp_path / 'missing.exe', _HEX_A, 'v4.0.0',
+        identity_reader=lambda path: _IDENTITY,
+        sha256_func=broken)
+
+    assert code == 1
+
+
+@pytest.mark.parametrize('argv', [
+    pytest.param([], id='missing-flag'),
+    pytest.param([_VERIFY], id='missing-both-values'),
+    pytest.param([_VERIFY, _SHA, _HEX_A], id='missing-version'),
+    pytest.param([_VERIFY, _VERSION, 'v4.0.0'], id='missing-sha'),
+    pytest.param([_VERIFY, _SHA], id='missing-sha-value'),
+    pytest.param([_VERIFY, _VERSION], id='missing-version-value'),
+    pytest.param(
+        [_VERIFY, _VERIFY, _SHA, _HEX_A, _VERSION, 'v4.0.0'],
+        id='duplicate-flag'),
+    pytest.param(
+        [_VERIFY, _SHA, _HEX_A, _SHA, _HEX_B, _VERSION, 'v4.0.0'],
+        id='duplicate-sha'),
+    pytest.param(
+        [_VERIFY, _SHA, _HEX_A, _VERSION, 'v4.0.0', _VERSION, 'v4.0.1'],
+        id='duplicate-version'),
+    pytest.param(
+        [_VERIFY, _SHA, _HEX_A, _VERSION, 'v4.0.0', '--unknown'],
+        id='unknown-argument'),
+    pytest.param(
+        [_VERIFY, _SHA, 'xyz', _VERSION, 'v4.0.0'], id='short-digest'),
+    pytest.param(
+        [_VERIFY, _SHA, 'g' * 64, _VERSION, 'v4.0.0'],
+        id='non-hex-digest'),
+    pytest.param(
+        [_VERIFY, _SHA, _HEX_A, _VERSION, ''], id='empty-version'),
+    pytest.param(
+        [_VERIFY, _SHA, _HEX_A, _VERSION, '   '], id='blank-version'),
+])
+def test_parse_verify_args_rejects_invalid_arguments(argv):
+    """缺失、重复、未知参数与非法摘要或版本一律抛 ValueError。"""
+    with pytest.raises(ValueError):
+        cli_update_verify.parse_verify_args(argv)
+
+
+@pytest.mark.parametrize('argv', [
+    pytest.param([_VERIFY], id='missing-values'),
+    pytest.param([_VERIFY, _SHA], id='missing-sha-value'),
+    pytest.param(
+        [_VERIFY, _SHA, _HEX_A, _SHA, _HEX_B, _VERSION, 'v4.0.0'],
+        id='duplicate-sha'),
+    pytest.param(
+        [_VERIFY, _SHA, _HEX_A, _VERSION, 'v4.0.0', '--unknown'],
+        id='unknown-argument'),
+    pytest.param(
+        [_VERIFY, _SHA, 'xyz', _VERSION, 'v4.0.0'], id='bad-digest'),
+    pytest.param(
+        [_VERIFY, _SHA, _HEX_A, _VERSION, ''], id='empty-version'),
+])
+def test_handle_early_maps_invalid_arguments_to_one(argv):
+    """含验证标记但参数不合法时立即返回 1，不进入业务。"""
+    assert cli_update_verify.handle_early(argv) == 1
+
+
+def test_handle_early_ignores_normal_arguments():
+    """不含验证标记时返回 None，交由普通入口继续。"""
+    assert cli_update_verify.handle_early(
+        ['screenshot', '--source', 'adb:127.0.0.1:16384']) is None
+
+
+def _run_cli(cwd, *args):
+    """在指定工作目录用当前解释器运行 CLI 入口。
+
+    Args:
+        cwd: 子进程工作目录。
+        *args: 传给 2RPM.py 的参数。
+
+    Returns:
+        subprocess.CompletedProcess: 含字节标准输出的完成结果。
+    """
+    return subprocess.run(
+        [sys.executable, str(_CLI_ENTRY), *args],
+        cwd=str(cwd), capture_output=True)
+
+
+def test_cli_help_hides_verify_and_update(tmp_path):
+    """--help 不暴露只读验证参数与更新命令。"""
+    result = _run_cli(tmp_path, '--help')
+    output = result.stdout.decode('utf-8', 'replace')
+
+    assert result.returncode == 0
+    assert 'self-update-verify' not in output
+    assert '--update' not in output
+
+
+def test_cli_rejects_update_command(tmp_path):
+    """未知的 --update 由 argparse 以非零码拒绝。"""
+    result = _run_cli(tmp_path, '--update')
+
+    assert result.returncode != 0
+
+
+def test_cli_verify_mode_returns_version_mismatch_without_side_effects(
+        tmp_path):
+    """摘要匹配但身份缺失时返回 3，且不打印、不创建配置或日志。"""
+    digest = hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest()
+
+    result = _run_cli(
+        tmp_path, _VERIFY, _SHA, digest, _VERSION, 'v0.0.0')
+
+    assert result.returncode == 3
+    assert result.stdout == b''
+    assert not (tmp_path / 'config.yaml').exists()
+    assert not (tmp_path / 'logs').exists()
+    assert list(tmp_path.glob('*.log')) == []

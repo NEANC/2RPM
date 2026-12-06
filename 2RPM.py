@@ -7,6 +7,7 @@ import argparse
 import logging
 from collections.abc import Mapping
 
+from modules.cli_update_verify import handle_early
 from modules.config import load_config
 from modules.logger import setup_default_logging, setup_logging
 from modules.logger import screenshot_logging
@@ -70,10 +71,14 @@ def parse_args():
 def main():
     """主函数。
 
-    首个命令参数为 screenshot 时进入截图调试分流，否则初始化程序、
-    加载配置、设置日志，并运行主监视器。
+    含自更新只读验证参数时先完成校验并退出；首个命令参数为 screenshot
+    时进入截图调试分流，否则初始化程序、加载配置、设置日志，并运行主监视器。
     """
     global CONFIG, LOGGER
+
+    early_exit = handle_early(sys.argv[1:])
+    if early_exit is not None:
+        sys.exit(early_exit)
 
     if _is_screenshot_command():
         screenshot_args = parse_screenshot_args(sys.argv[2:])
