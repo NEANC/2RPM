@@ -8,6 +8,7 @@ import {
   makePageData,
   makeState,
   makeSummary,
+  makeUpdate,
   mountApp,
   settle,
 } from './fixtures'
@@ -162,6 +163,225 @@ describe('设置页', () => {
       expect(wrapper.find('.app').attributes('data-theme')).toBe(theme)
     },
   )
+
+  it('打开设置页不发送任何更新动作', async () => {
+    const { wrapper, calls } = await mountApp({ state: makeState() })
+    await wrapper.find('button[data-page="settings"]').trigger('click')
+    await settle()
+
+    expect(wrapper.find('[data-page-root="settings"]')
+      .find('button[data-update="check"]').exists()).toBe(true)
+    for (const name of [
+      'check_updates',
+      'prepare_update',
+      'confirm_update',
+      'cancel_update',
+    ]) {
+      expect(namedActions(calls, name)).toHaveLength(0)
+    }
+  })
+
+  it('预发布开关通过 set_preferences 保存', async () => {
+    const { wrapper, calls } = await mountApp({ state: makeState() })
+    await wrapper.find('button[data-page="settings"]').trigger('click')
+    const page = wrapper.find('[data-page-root="settings"]')
+
+    await page.find('[data-preference="allow_prerelease"]').setValue(true)
+    await settle()
+
+    expect(namedActions(calls, 'set_preferences').at(-1)?.payload)
+      .toEqual({ allow_prerelease: true })
+  })
+
+  it('检查、准备与确认按后端状态发送指定负载', async () => {
+    const plan = 'a'.repeat(32)
+    const { wrapper, calls } = await mountApp({
+      state: makeState(),
+      onAction: (command) => {
+        if (command.type !== 'action') {
+          return null
+        }
+        if (command.name === 'check_updates') {
+          return {
+            update: makeUpdate({
+              generation: 1,
+              phase: 'available',
+              components: {
+                gui: { current: 'v4.0.0', candidate: 'v4.0.1' },
+                cli: { current: 'v4.0.0', candidate: 'v4.0.2' },
+              },
+            }),
+          }
+        }
+        if (command.name === 'prepare_update') {
+          return {
+            update: makeUpdate({
+              generation: 1,
+              plan_id: plan,
+              phase: 'confirming',
+              cancellable: true,
+              components: {
+                gui: { current: 'v4.0.0', candidate: 'v4.0.1' },
+                cli: { current: 'v4.0.0', candidate: 'v4.0.2' },
+              },
+              confirmation: {
+                components: [
+                  { component: 'gui', current: 'v4.0.0', candidate: 'v4.0.1' },
+                  { component: 'cli', current: 'v4.0.0', candidate: 'v4.0.2' },
+                ],
+                restart_gui: true,
+              },
+            }),
+          }
+        }
+        if (command.name === 'confirm_update') {
+          return {
+            update: makeUpdate({
+              generation: 1,
+              plan_id: plan,
+              phase: 'downloading',
+              cancellable: true,
+              progress: {
+                component: 'gui',
+                completed_bytes: 5,
+                total_bytes: 10,
+              },
+            }),
+          }
+        }
+        return null
+      },
+    })
+    await wrapper.find('button[data-page="settings"]').trigger('click')
+    await settle()
+    const page = wrapper.find('[data-page-root="settings"]')
+
+    const prepare = page.find('button[data-update="prepare"]')
+    expect(prepare.attributes('disabled')).toBeDefined()
+    await page.find('button[data-update="check"]').trigger('click')
+    await settle()
+
+    expect(page.find('[data-update-component="gui"]').element)
+      .toHaveProperty('checked', true)
+    expect(page.find('[data-update-component="cli"]').element)
+      .toHaveProperty('checked', true)
+    expect(prepare.attributes('disabled')).toBeUndefined()
+    await prepare.trigger('click')
+    await settle()
+
+    expect(namedActions(calls, 'prepare_update').at(-1)?.payload).toEqual({
+      generation: 1,
+      components: ['gui', 'cli'],
+      restart_gui: true,
+    })
+    expect(page.text()).toContain('v4.0.1')
+
+    await page.find('button[data-update="confirm"]').trigger('click')
+    await settle()
+
+    expect(namedActions(calls, 'confirm_update').at(-1)?.payload).toEqual({
+      plan_id: plan,
+      generation: 1,
+    })
+    expect(page.find('button[data-update="confirm"]').attributes('disabled'))
+      .toBeDefined()
+  })
+
+  it('未知总量显示不确定进度且不出现百分比文本', async () => {
+    const { wrapper } = await mountApp({
+      state: makeState({
+        update: makeUpdate({
+          generation: 1,
+          plan_id: 'b'.repeat(32),
+          phase: 'downloading',
+          cancellable: true,
+          progress: {
+            component: 'gui',
+            completed_bytes: 512,
+            total_bytes: null,
+          },
+        }),
+      }),
+    })
+    await wrapper.find('button[data-page="settings"]').trigger('click')
+    await settle()
+    const page = wrapper.find('[data-page-root="settings"]')
+    const progress = page.find('[data-update-progress]')
+
+    expect(progress.exists()).toBe(true)
+    expect(progress.text()).toContain('512')
+    expect(progress.text()).not.toContain('%')
+    expect(progress.find('.update-progress-track.indeterminate').exists())
+      .toBe(true)
+  })
+
+  it('下载完成只提示等待安装，不宣称更新成功', async () => {
+    const { wrapper } = await mountApp({
+      state: makeState({
+        update: makeUpdate({
+          generation: 1,
+          plan_id: 'c'.repeat(32),
+          phase: 'ready',
+          progress: {
+            component: 'cli',
+            completed_bytes: 10,
+            total_bytes: 10,
+          },
+        }),
+      }),
+    })
+    await wrapper.find('button[data-page="settings"]').trigger('click')
+    await settle()
+    const text = wrapper.find('[data-page-root="settings"]').text()
+
+    expect(text).toContain('下载完成，等待安装')
+    expect(text).not.toContain('已更新成功')
+    expect(text).not.toContain('更新成功')
+  })
+
+  it('取消按钮按可取消字段发送计划标识', async () => {
+    const plan = 'd'.repeat(32)
+    const { wrapper, calls } = await mountApp({
+      state: makeState({
+        update: makeUpdate({
+          generation: 1,
+          plan_id: plan,
+          phase: 'confirming',
+          cancellable: true,
+        }),
+      }),
+    })
+    await wrapper.find('button[data-page="settings"]').trigger('click')
+    await settle()
+    const page = wrapper.find('[data-page-root="settings"]')
+
+    const cancel = page.find('button[data-update="cancel"]')
+    expect(cancel.attributes('disabled')).toBeUndefined()
+    await cancel.trigger('click')
+    await settle()
+
+    expect(namedActions(calls, 'cancel_update').at(-1)?.payload)
+      .toEqual({ plan_id: plan })
+  })
+
+  it('不可取消时取消按钮禁用', async () => {
+    const { wrapper } = await mountApp({
+      state: makeState({
+        update: makeUpdate({
+          generation: 1,
+          plan_id: 'e'.repeat(32),
+          phase: 'downloading',
+          cancellable: false,
+        }),
+      }),
+    })
+    await wrapper.find('button[data-page="settings"]').trigger('click')
+    await settle()
+
+    expect(wrapper.find('[data-page-root="settings"]')
+      .find('button[data-update="cancel"]').attributes('disabled'))
+      .toBeDefined()
+  })
 })
 
 describe('日志页', () => {

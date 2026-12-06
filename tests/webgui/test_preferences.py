@@ -161,6 +161,69 @@ def test_notices_coexist_without_overwrite(h, monkeypatch):
     assert codes == {'auto_save_enabled', 'not_persisted'}
 
 
+def test_allow_prerelease_roundtrip(tmp_path):
+    path = tmp_path / 'gui.ini'
+
+    save_preferences(
+        path, Preferences(theme='dark', auto_save=True, allow_prerelease=True))
+
+    assert load_preferences(path) == Preferences(
+        theme='dark', auto_save=True, allow_prerelease=True)
+    text = path.read_text(encoding='utf-8')
+    assert '[updates]' in text
+    assert 'allow_prerelease = true' in text
+
+
+def test_missing_allow_prerelease_defaults_false(tmp_path):
+    path = tmp_path / 'gui.ini'
+    path.write_text('[appearance]\ntheme = light\n', encoding='utf-8')
+
+    preferences = load_preferences(path)
+
+    assert preferences.theme == 'light'
+    assert preferences.allow_prerelease is False
+
+
+def test_invalid_allow_prerelease_falls_back(tmp_path):
+    path = tmp_path / 'gui.ini'
+    path.write_text('[updates]\nallow_prerelease = maybe\n', encoding='utf-8')
+
+    assert load_preferences(path).allow_prerelease is False
+
+
+def test_legacy_preferences_without_updates_section(tmp_path):
+    path = tmp_path / 'gui.ini'
+    path.write_text(
+        '[appearance]\ntheme = dark\n[editing]\nauto_save = false\n',
+        encoding='utf-8')
+
+    preferences = load_preferences(path)
+
+    assert preferences == Preferences(
+        theme='dark', auto_save=False, allow_prerelease=False)
+
+
+def test_session_set_allow_prerelease_persists(tmp_path):
+    path = tmp_path / 'gui.ini'
+    session = Session(
+        new_document(), clock=Clock(), preferences_path=path)
+
+    reply = _action(session, 'set_preferences', {'allow_prerelease': True})
+
+    assert reply.status == 'ok'
+    assert reply.code == 'accepted'
+    assert session.preferences.allow_prerelease is True
+    assert load_preferences(path).allow_prerelease is True
+    assert session.state_view().update['phase'] == 'idle'
+    assert session.state_view().update['generation'] == 1
+
+    bad = _action(session, 'set_preferences', {'allow_prerelease': 1})
+
+    assert bad.status == 'error'
+    assert bad.code == 'invalid_preferences'
+    assert session.preferences.allow_prerelease is True
+
+
 def test_reenable_prompts_and_reschedules(h):
     h.action('set_preferences', auto_save=False)
     h.edit('log.max_log_files', '16')

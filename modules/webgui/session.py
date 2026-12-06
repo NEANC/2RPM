@@ -40,6 +40,11 @@ from modules.webgui.preferences import save_preferences
 from modules.webgui.summary import build_summary
 from modules.webgui.test_service import TestService
 from modules.webgui.transactions import Transactions
+from modules.webgui.update_flow import PHASE_CANCELLING
+from modules.webgui.update_flow import PHASE_CHECKING
+from modules.webgui.update_flow import PHASE_DOWNLOADING
+from modules.webgui.update_flow import PHASE_VERIFYING
+from modules.webgui.update_flow import UpdateFlow
 
 
 _FILE_ACTIONS = frozenset({'save_as', 'new', 'open'})
@@ -62,6 +67,25 @@ _DISK_BLOCKED_ACTIONS = frozenset({
 })
 
 _TEST_IMAGE_SUFFIXES = frozenset({'.png', '.jpg', '.jpeg'})
+
+_UPDATE_ACTIONS = frozenset({
+    'check_updates',
+    'prepare_update',
+    'confirm_update',
+    'cancel_update',
+})
+_UPDATE_METHODS = {
+    'check_updates': 'check',
+    'prepare_update': 'prepare',
+    'confirm_update': 'confirm',
+    'cancel_update': 'cancel',
+}
+_UPDATE_BUSY_PHASES = frozenset({
+    PHASE_CHECKING,
+    PHASE_DOWNLOADING,
+    PHASE_VERIFYING,
+    PHASE_CANCELLING,
+})
 
 
 def _lookup(tree, path):
@@ -134,7 +158,9 @@ class Session:
                  saver=None, dialogs=None, program_dir=None, test_worker=None,
                  session_dir=None, directory_opener=None, url_opener=None,
                  window_lister=None, launch_identity=None, cli_resolver=None,
-                 cli_launcher=None, identity_reader=None):
+                 cli_launcher=None, identity_reader=None, update_fetch=None,
+                 update_find=None, update_download=None, local_versions=None,
+                 update_now=None):
         self._baseline = document
         self._draft = document
         self._key = DocumentKey(secrets.token_hex(16), 1)
@@ -175,6 +201,11 @@ class Session:
             self, identity_provider=launch_identity, resolver=cli_resolver,
             process_launcher=cli_launcher,
             resource_reader=identity_reader)
+        self._update_flow = UpdateFlow(
+            local_versions=local_versions, fetch_releases=update_fetch,
+            find_updates=update_find, download=update_download,
+            now=update_now)
+        self._update_flow.allow_prerelease = self._preferences.allow_prerelease
         self._seed()
 
     @property
@@ -201,6 +232,11 @@ class Session:
     def launch_service(self):
         """返回会话唯一的启动服务。"""
         return self._launch_service
+
+    @property
+    def update_flow(self):
+        """返回会话唯一的更新流程状态机。"""
+        return self._update_flow
 
     @property
     def test_active(self):
@@ -431,7 +467,8 @@ class Session:
             'summary': build_summary(
                 self._draft.tree, self.path, self._program_dir),
             'preferences': page_commands.preference_view(
-                self._preferences.theme, self._preferences.auto_save),
+                self._preferences.theme, self._preferences.auto_save,
+                self._preferences.allow_prerelease),
             'channel_catalog': copy.deepcopy(self._channel_catalog),
             'image_host_providers': list(page_commands.IMAGE_HOST_PROVIDERS),
             'event_variables': page_commands.event_variable_catalog(),
@@ -467,6 +504,7 @@ class Session:
             path=None if self.path is None else str(self.path),
             page_data=self._page_data(),
             launch=self._launch_service.state(),
+            update=self._update_flow.state(),
         )
 
     def touch(self):
@@ -843,6 +881,11 @@ class Session:
                 and (command.name in _FILE_ACTIONS
                      or command.name in ('save', 'close'))):
             return self._error(command.request_id, 'test_busy')
+        if command.name in _UPDATE_ACTIONS:
+            if (self._test_service.preparing or self._launch_service.pending
+                    or self._transactions.active is not None):
+                return self._error(command.request_id, 'busy')
+            return self._update_action(command)
         if command.name in _TEST_ACTIONS:
             if (command.name in ('prepare_test', 'retry_test')
                     and self._launch_service.pending):
@@ -952,6 +995,35 @@ class Session:
         self._test_service.on_reaped(result)
         return self.state_view()
 
+    def apply_update_event(self, event):
+        """在消费者内应用更新后台事件并推进状态版本。
+
+        Args:
+            event: 检查或下载线程投递的事件。
+
+        Returns:
+            StateView: 应用后的状态快照；过期事件不改变状态。
+        """
+        if self._update_flow.apply_event(event):
+            self._state_version += 1
+        return self.state_view()
+
+    def _update_action(self, command):
+        """把更新动作路由到状态机并构造回复。
+
+        Args:
+            command: 动作命令。
+
+        Returns:
+            Reply: 接受或稳定错误码回复。
+        """
+        method = getattr(self._update_flow, _UPDATE_METHODS[command.name])
+        code = method(command.payload)
+        self._state_version += 1
+        if code is None:
+            return self._ok(command.request_id, 'accepted')
+        return self._error(command.request_id, code)
+
     def _save_reply(self, request_id):
         outcome = self._persistence.save_current()
         status = (STATUS_OK if outcome in (SAVED, SAVING)
@@ -961,16 +1033,26 @@ class Session:
     def _set_preferences(self, command):
         request_id = command.request_id
         payload = command.payload
-        if set(payload) - {'auto_save', 'theme'}:
+        if set(payload) - {'auto_save', 'theme', 'allow_prerelease'}:
             return self._error(request_id, 'invalid_preferences')
         theme = payload.get('theme', self._preferences.theme)
         auto_save = payload.get('auto_save', self._preferences.auto_save)
-        if type(auto_save) is not bool:
+        allow_prerelease = payload.get(
+            'allow_prerelease', self._preferences.allow_prerelease)
+        if type(auto_save) is not bool or type(allow_prerelease) is not bool:
             return self._error(request_id, 'invalid_preferences')
         if not isinstance(theme, str) or theme not in THEMES:
             return self._error(request_id, 'invalid_preferences')
+        prerelease_changed = (
+            allow_prerelease != self._preferences.allow_prerelease)
+        if (prerelease_changed
+                and self._update_flow.state()['phase'] in _UPDATE_BUSY_PHASES):
+            return self._error(request_id, 'busy')
         enabling = auto_save and not self._preferences.auto_save
-        self._preferences = Preferences(theme=theme, auto_save=auto_save)
+        self._preferences = Preferences(
+            theme=theme, auto_save=auto_save,
+            allow_prerelease=allow_prerelease)
+        self._update_flow.allow_prerelease = allow_prerelease
         self._drop_notices({'auto_save_enabled', 'not_persisted'})
         if not auto_save:
             self._persistence.cancel_pending()
@@ -979,10 +1061,15 @@ class Session:
             self._add_notice(
                 'auto_save_enabled', AUTO_SAVE_ENABLED_NOTICE, 'info')
         self._state_version += 1
+        persisted = True
         try:
             save_preferences(self._preferences_path, self._preferences)
         except OSError:
+            persisted = False
             self._add_notice('not_persisted', NOT_PERSISTED_NOTICE)
+        if prerelease_changed:
+            self._update_flow.invalidate()
+        if not persisted:
             return self._ok(request_id, 'not_persisted')
         return self._ok(request_id, 'accepted')
 

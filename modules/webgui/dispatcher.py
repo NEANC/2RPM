@@ -19,6 +19,7 @@ from modules.webgui.contracts import state_to_dict
 from modules.webgui.persistence import SaveCompleted
 from modules.webgui.test_service import TestResult
 from modules.webgui.transactions import DialogCompleted
+from modules.webgui.update_flow import UpdateEvent
 
 
 _STOP = object()
@@ -70,6 +71,7 @@ class Dispatcher:
         self._last_state = session.state_view()
         session.persistence.publisher = self._publish
         session.persistence.events = self._post_event
+        session.update_flow.post_event = self.post
         self._queue = queue.Queue()
         self._lock = threading.Lock()
         self._closed = False
@@ -190,6 +192,8 @@ class Dispatcher:
                 job.event.context, job.event.selection)
         elif isinstance(job.event, TestResult):
             job.result = self._session.apply_test_reaped(job.event)
+        elif isinstance(job.event, UpdateEvent):
+            job.result = self._session.apply_update_event(job.event)
         elif job.event is None:
             job.result = self._session.state_view()
 

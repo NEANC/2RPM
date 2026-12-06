@@ -302,7 +302,11 @@ export function makePageData(
 ): Record<string, unknown> {
   return {
     summary: makeSummary(),
-    preferences: { theme: 'dark', auto_save: false },
+    preferences: {
+      theme: 'dark',
+      auto_save: false,
+      allow_prerelease: false,
+    },
     channel_catalog: channelCatalog(),
     image_host_providers: ['wmimg', 'beeimg', 'beeimg_cn', 'superbed', 'boltp'],
     event_variables: eventVariables(),
@@ -340,8 +344,30 @@ export function makeState(overrides: StateOverrides = {}): StateView {
     path: 'D:\\2RPM\\configs\\2RPM\\default.yaml',
     page_data: makePageData(),
     launch: null,
+    update: null,
     ...overrides,
   } as unknown as StateView
+}
+
+/** 返回默认更新状态视图。 */
+export function makeUpdate(
+  overrides: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return {
+    generation: 0,
+    plan_id: null,
+    phase: 'idle',
+    components: {
+      gui: { current: null, candidate: null },
+      cli: { current: null, candidate: null },
+    },
+    confirmation: null,
+    cancellable: false,
+    error: null,
+    progress: null,
+    recovery: null,
+    ...overrides,
+  }
 }
 
 /** 返回默认测试结果视图，字段与后端 state.test.result 一致。 */

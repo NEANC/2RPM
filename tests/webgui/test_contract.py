@@ -256,6 +256,19 @@ def test_python_state_and_reply_keys_match_fixture():
         fixture['reply'])
 
 
+def test_update_actions_and_state_field(h):
+    assert {'check_updates', 'prepare_update', 'confirm_update',
+            'cancel_update'} <= ACTION_NAMES
+
+    state = state_to_dict(h.state)
+
+    assert set(state['update']) == {
+        'generation', 'plan_id', 'phase', 'components', 'confirmation',
+        'cancellable', 'error', 'progress', 'recovery'}
+    assert state['update']['phase'] == 'idle'
+    assert state['update']['generation'] == 0
+
+
 def test_test_result_exposes_request_identity(h):
     h.start_test('capture')
 
