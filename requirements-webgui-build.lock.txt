@@ -33,5 +33,6 @@ requests==2.34.2
 retry2==0.9.5
 ruamel.yaml==0.19.1
 setuptools==84.2.1
+tqdm==4.70.1
 typing_extensions==4.16.0
 urllib3==2.8.0
