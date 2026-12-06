@@ -1,0 +1,670 @@
+#!/usr/bin/env python3
+# -_- coding: utf-8 -_-
+"""候选选择、分页拉取、复用下载器与下载进度回调的测试。"""
+
+import hashlib
+import logging
+
+from pathlib import Path
+
+import pytest
+import requests
+
+from modules.webgui import update_catalog
+from modules.webgui import update_service
+from modules.webgui.build_identity import BuildIdentity
+from modules.webgui.build_identity import release_names
+from modules.webgui.download import manager as download_manager
+from modules.webgui.update_catalog import Candidate
+from modules.webgui.update_catalog import UpdateCatalogError
+from modules.webgui.update_catalog import fetch_releases
+from modules.webgui.update_catalog import find_updates
+from modules.webgui.update_service import UpdateDownloadError
+from modules.webgui.update_service import download_candidate
+
+_DIGEST = 'sha256:' + 'a' * 64
+_URL = 'https://example.test/download/asset.exe'
+
+
+def _local_versions():
+    """返回 GUI 与 CLI 均声明为 AMD64/PyInstaller 的本地版本映射。"""
+    return {
+        'gui': {
+            'version': 'v4.0.0',
+            'tool': 'PyInstaller',
+            'architecture': 'AMD64',
+        },
+        'cli': {
+            'version': 'v4.0.0',
+            'tool': 'PyInstaller',
+            'architecture': 'AMD64',
+        },
+    }
+
+
+def _asset(name, *, asset_id=11, size=1024, digest=_DIGEST, url=_URL):
+    """构造一条 GitHub 资产对象。
+
+    Args:
+        name: 资产文件名。
+        asset_id: 资产 ID。
+        size: 资产字节数。
+        digest: 资产摘要，None 表示缺失。
+        url: 资产下载地址。
+
+    Returns:
+        dict: 资产对象。
+    """
+    return {
+        'id': asset_id,
+        'name': name,
+        'size': size,
+        'browser_download_url': url,
+        'digest': digest,
+    }
+
+
+def _release(component, version, *, release_id=1, tool='PyInstaller',
+             prerelease=False, assets=None, **asset_kwargs):
+    """构造一条固定 tag 前缀的发布对象。
+
+    Args:
+        component: 组件名，gui 或 cli。
+        version: 发布版本，例如 v4.0.1。
+        release_id: 发布 ID。
+        tool: 冻结工具。
+        prerelease: 发布预发布标记。
+        assets: 显式资产列表；None 时按精确文件名生成单个资产。
+        **asset_kwargs: 传给 ``_asset`` 的其余字段。
+
+    Returns:
+        dict: GitHub 发布对象。
+    """
+    if assets is None:
+        index = 0 if component == 'gui' else 1
+        assets = [_asset(release_names(tool, version)[index], **asset_kwargs)]
+    return {
+        'id': release_id,
+        'tag_name': f'{component}-{version}',
+        'prerelease': prerelease,
+        'assets': assets,
+    }
+
+
+def _candidate(*, size=8, sha256='0' * 64, url=None):
+    """构造下载测试用的 GUI 候选。
+
+    Args:
+        size: 资产字节数。
+        sha256: 资产 SHA256 十六进制摘要。
+        url: 资产下载地址；None 时使用默认地址。
+
+    Returns:
+        Candidate: 固定版本的 GUI 候选。
+    """
+    asset_name = release_names('PyInstaller', 'v4.0.1')[0]
+    if url is None:
+        url = f'https://example.test/{asset_name}'
+    return Candidate(
+        component='gui',
+        version='v4.0.1',
+        tool='PyInstaller',
+        architecture='AMD64',
+        release_id=1,
+        asset_id=2,
+        asset_name=asset_name,
+        url=url,
+        size=size,
+        sha256=sha256,
+        prerelease=False,
+    )
+
+
+_CASES = [
+    pytest.param(
+        [
+            _release('cli', 'v4.0.2', release_id=11, asset_id=21),
+            _release('gui', 'v4.0.1', release_id=12, asset_id=22),
+            _release('gui', 'v3.9.9', release_id=13, asset_id=23),
+        ],
+        False,
+        {'gui': 'v4.0.1', 'cli': 'v4.0.2'},
+        id='interleaved-components',
+    ),
+    pytest.param(
+        [
+            _release('gui', 'v3.9.9', release_id=14, asset_id=24),
+            _release('cli', 'v4.0.3', release_id=15, asset_id=25),
+        ],
+        False,
+        {'cli': 'v4.0.3'},
+        id='cli-only-newer',
+    ),
+    pytest.param(
+        [_release('gui', 'v4.1.0-rc.1', release_id=16, asset_id=26,
+                  prerelease=True)],
+        False,
+        {},
+        id='prerelease-disabled',
+    ),
+    pytest.param(
+        [_release('gui', 'v4.1.0-rc.1', release_id=16, asset_id=26,
+                  prerelease=True)],
+        True,
+        {'gui': 'v4.1.0-rc.1'},
+        id='prerelease-enabled',
+    ),
+    pytest.param(
+        [_release('gui', 'v4.1.0-RC.1', release_id=20, asset_id=32)],
+        False,
+        {},
+        id='uppercase-prerelease-disabled',
+    ),
+    pytest.param(
+        [_release('gui', 'v4.1.0-RC.1', release_id=20, asset_id=32)],
+        True,
+        {'gui': 'v4.1.0-RC.1'},
+        id='uppercase-prerelease-enabled',
+    ),
+    pytest.param(
+        [
+            _release('gui', 'v4.0.1', release_id=23, asset_id=35),
+            _release('gui', 'v4.0.2', release_id=24, asset_id=36),
+            _release('gui', 'v4.0.0', release_id=25, asset_id=37),
+        ],
+        False,
+        {'gui': 'v4.0.2'},
+        id='highest-version-wins',
+    ),
+    pytest.param(
+        [
+            _release('gui', 'v4.0.1-rc.1', release_id=21, asset_id=33,
+                     prerelease=True),
+            _release('gui', 'v4.0.1', release_id=22, asset_id=34),
+        ],
+        True,
+        {'gui': 'v4.0.1'},
+        id='stable-beats-same-numbered-prerelease',
+    ),
+    pytest.param(
+        [_release('gui', 'v4.0.1', release_id=17, asset_id=27, digest=None)],
+        False,
+        {},
+        id='missing-digest',
+    ),
+    pytest.param(
+        [_release(
+            'gui', 'v4.0.1',
+            assets=[
+                _asset(release_names('PyInstaller', 'v4.0.1')[0], asset_id=28),
+                _asset(release_names('PyInstaller', 'v4.0.1')[0], asset_id=29),
+            ],
+        )],
+        False,
+        {},
+        id='duplicate-asset',
+    ),
+    pytest.param(
+        [_release('gui', 'v4.0.1-build.abc', release_id=18, asset_id=30)],
+        False,
+        {},
+        id='unknown-version-suffix',
+    ),
+    pytest.param(
+        [_release('gui', 'v4.0.1-preview.1', release_id=19, asset_id=31)],
+        False,
+        {},
+        id='unknown-prerelease-label',
+    ),
+]
+
+
+@pytest.mark.parametrize(('releases', 'allow_prerelease', 'expected'), _CASES)
+def test_find_updates_selects_expected_candidates(releases, allow_prerelease,
+                                                  expected):
+    """按组件选择最新受检候选并过滤渠道与非法资产。"""
+    result = find_updates(releases, _local_versions(), allow_prerelease)
+    actual = {component: item.version for component, item in result.items()}
+    assert actual == expected
+
+
+def test_find_updates_binds_exact_asset_metadata():
+    """候选应绑定精确文件名、发布/资产身份、大小与摘要。"""
+    release = _release('gui', 'v4.0.1', release_id=41, asset_id=42,
+                       size=2048, digest=_DIGEST)
+    result = find_updates([release], _local_versions(), False)
+    assert result['gui'] == Candidate(
+        component='gui',
+        version='v4.0.1',
+        tool='PyInstaller',
+        architecture='AMD64',
+        release_id=41,
+        asset_id=42,
+        asset_name=release_names('PyInstaller', 'v4.0.1')[0],
+        url=_URL,
+        size=2048,
+        sha256='a' * 64,
+        prerelease=False,
+    )
+
+
+@pytest.mark.parametrize('local', [
+    {'version': 'v4.0.0', 'tool': 'PyInstaller'},
+    {'version': 'v4.0.0', 'architecture': 'AMD64'},
+    {'version': 'v4.0.0', 'tool': 'PyInstaller', 'architecture': 'ARM64'},
+    {'version': 'v4.0.0', 'tool': 'Unknown', 'architecture': 'AMD64'},
+    None,
+], ids=['missing-arch', 'missing-tool', 'arm64', 'unknown-tool',
+        'missing-component'])
+def test_find_updates_requires_known_local_component(local):
+    """缺字段、未知工具或未知架构的本地组件不产出候选。"""
+    releases = [_release('gui', 'v4.0.1', release_id=50, asset_id=51)]
+    assert find_updates(releases, {'gui': local}, False) == {}
+
+
+class _FakeReleaseResponse:
+    """发布接口响应替身。"""
+
+    def __init__(self, payload=None, *, status_code=200, json_error=False):
+        self.payload = payload
+        self.status_code = status_code
+        self.json_error = json_error
+
+    def raise_for_status(self):
+        """按状态码模拟 HTTP 错误。"""
+        if self.status_code >= 400:
+            raise requests.HTTPError(f'HTTP {self.status_code}')
+
+    def json(self):
+        """返回预设负载或模拟 JSON 解析失败。"""
+        if self.json_error:
+            raise ValueError('bad json')
+        return self.payload
+
+
+class _FakeReleaseSession:
+    """按页返回预设响应的发布接口会话替身。"""
+
+    def __init__(self, pages):
+        self.pages = list(pages)
+        self.calls = []
+        self.closed = False
+
+    def get(self, url, **kwargs):
+        """记录一次分页请求并返回下一页响应。"""
+        self.calls.append({'url': url, **kwargs})
+        page = self.pages.pop(0)
+        if isinstance(page, Exception):
+            raise page
+        return page
+
+    def close(self):
+        """记录关闭。"""
+        self.closed = True
+
+
+def test_fetch_releases_reads_all_pages():
+    """按 per_page=100 逐页拉取直到返回页不足一页。"""
+    first = _FakeReleaseResponse([{'id': index} for index in range(100)])
+    second = _FakeReleaseResponse([{'id': 100}, {'id': 101}])
+    session = _FakeReleaseSession([first, second])
+
+    releases = fetch_releases(session=session)
+
+    assert [item['id'] for item in releases] == list(range(102))
+    assert len(session.calls) == 2
+    assert session.calls[0]['params'] == {'per_page': 100, 'page': 1}
+    assert session.calls[1]['params'] == {'per_page': 100, 'page': 2}
+    assert {call['url'] for call in session.calls} == {
+        update_catalog.RELEASES_URL}
+    assert '/latest' not in update_catalog.RELEASES_URL
+
+
+@pytest.mark.parametrize('page', [
+    pytest.param(requests.ConnectionError('boom'), id='connection-error'),
+    pytest.param(_FakeReleaseResponse(status_code=500), id='http-error'),
+    pytest.param(_FakeReleaseResponse(json_error=True), id='json-error'),
+])
+def test_fetch_releases_fails_without_fallback(page):
+    """任一页请求或解析失败抛 UpdateCatalogError，不回退最新版。"""
+    session = _FakeReleaseSession([page])
+    with pytest.raises(UpdateCatalogError):
+        fetch_releases(session=session)
+    assert len(session.calls) == 1
+
+
+class _StubManager:
+    """下载管理器替身，记录调用并按需写出预设内容。"""
+
+    def __init__(self, *, result=True, payload=None):
+        self.result = result
+        self.payload = payload
+        self.calls = []
+
+    def download_file_with_progress(self, url, save_path, *, on_progress=None,
+                                    console_progress=True):
+        """记录一次下载调用并返回预设结果。"""
+        self.calls.append({
+            'url': url,
+            'save_path': save_path,
+            'on_progress': on_progress,
+            'console_progress': console_progress,
+        })
+        if self.payload is not None:
+            Path(save_path).write_bytes(self.payload)
+        return self.result
+
+
+def _install_stub_manager(monkeypatch, manager):
+    """把下载管理器构造替换为固定的替身。"""
+    monkeypatch.setattr(
+        update_service, '_create_manager', lambda destination: manager)
+
+
+def test_download_candidate_raises_on_download_failure(tmp_path, monkeypatch):
+    """下载器返回 False 时抛错且不返回路径。"""
+    manager = _StubManager(result=False)
+    _install_stub_manager(monkeypatch, manager)
+    destination = tmp_path / 'gui.exe'
+
+    with pytest.raises(UpdateDownloadError):
+        download_candidate(
+            _candidate(), destination,
+            on_progress=lambda completed, total: None)
+
+    assert not destination.exists()
+    assert manager.calls[0]['console_progress'] is False
+
+
+def test_download_candidate_rejects_digest_mismatch(tmp_path, monkeypatch):
+    """文件大小正确但摘要不符时抛错。"""
+    manager = _StubManager(payload=b'\x00' * 8)
+    _install_stub_manager(monkeypatch, manager)
+    destination = tmp_path / 'gui.exe'
+
+    with pytest.raises(UpdateDownloadError):
+        download_candidate(_candidate(size=8, sha256='1' * 64), destination)
+
+    assert destination.exists()
+
+
+def test_download_candidate_rejects_size_mismatch(tmp_path, monkeypatch):
+    """写出字节数与候选大小不符时抛错。"""
+    manager = _StubManager(payload=b'\x00' * 3)
+    _install_stub_manager(monkeypatch, manager)
+
+    with pytest.raises(UpdateDownloadError):
+        download_candidate(_candidate(size=8), tmp_path / 'gui.exe')
+
+
+_PAYLOAD = b'2RPM'
+
+
+def _matching_candidate():
+    """返回摘要与预设负载一致的候选。"""
+    return _candidate(
+        size=len(_PAYLOAD),
+        sha256=hashlib.sha256(_PAYLOAD).hexdigest())
+
+
+@pytest.mark.parametrize('identity', [
+    None,
+    BuildIdentity('v9.9.9', 'PyInstaller', 'AMD64', 'c' * 40),
+    BuildIdentity('v4.0.1', 'Nuitka', 'AMD64', 'c' * 40),
+    BuildIdentity('v4.0.1', 'PyInstaller', 'ARM64', 'c' * 40),
+], ids=['missing-identity', 'version-mismatch', 'tool-mismatch',
+        'architecture-mismatch'])
+def test_download_candidate_rejects_identity(tmp_path, monkeypatch, identity):
+    """身份缺失或 version/tool/architecture 不符时抛错。"""
+    manager = _StubManager(payload=_PAYLOAD)
+    _install_stub_manager(monkeypatch, manager)
+    monkeypatch.setattr(
+        update_service, 'read_identity_resource', lambda path: identity)
+
+    with pytest.raises(UpdateDownloadError):
+        download_candidate(_matching_candidate(), tmp_path / 'gui.exe')
+
+
+def test_download_candidate_returns_verified_path(tmp_path, monkeypatch):
+    """大小、摘要与身份均通过时返回下载路径并透传回调。"""
+    manager = _StubManager(payload=_PAYLOAD)
+    _install_stub_manager(monkeypatch, manager)
+    monkeypatch.setattr(
+        update_service, 'read_identity_resource',
+        lambda path: BuildIdentity('v4.0.1', 'PyInstaller', 'AMD64', 'c' * 40))
+    destination = tmp_path / 'gui.exe'
+    callback = lambda completed, total: None
+
+    result = download_candidate(
+        _matching_candidate(), destination, on_progress=callback)
+
+    assert result == destination
+    assert destination.read_bytes() == _PAYLOAD
+    assert manager.calls[0]['on_progress'] is callback
+    assert manager.calls[0]['console_progress'] is False
+
+
+class _FakeClock:
+    """可手动推进的单调时钟替身。"""
+
+    def __init__(self):
+        self.seconds = 0.0
+
+    def __call__(self):
+        """返回当前秒数。"""
+        return self.seconds
+
+    def advance(self, seconds):
+        """推进秒数。"""
+        self.seconds += seconds
+
+
+def test_progress_adapter_reports_first_reset_and_final(monkeypatch):
+    """首次、n 回退与最终强制回报，其余按 200ms 节流。"""
+    from modules.webgui.download.manager import _ProgressAdapter
+
+    clock = _FakeClock()
+    monkeypatch.setattr(download_manager.time, 'monotonic', clock)
+    reports = []
+    adapter = _ProgressAdapter(
+        None, lambda completed, total: reports.append((completed, total)),
+        total=100)
+
+    adapter.refresh()
+    assert reports == [(0, 100)]
+
+    clock.advance(0.1)
+    adapter.update(10)
+    adapter.refresh()
+    assert reports == [(0, 100)]
+
+    clock.advance(0.1)
+    adapter.update(10)
+    adapter.refresh()
+    assert reports == [(0, 100), (20, 100)]
+
+    clock.advance(0.01)
+    adapter.n = 5
+    adapter.refresh()
+    assert reports[-1] == (5, 100)
+
+    adapter.close()
+    assert reports[-1] == (5, 100)
+    assert len(reports) == 4
+
+
+def test_progress_adapter_reports_unknown_total_as_none(monkeypatch):
+    """未知总长必须传 None，不能把占位 1 当作真实总量。"""
+    from modules.webgui.download.manager import _ProgressAdapter
+
+    clock = _FakeClock()
+    monkeypatch.setattr(download_manager.time, 'monotonic', clock)
+    reports = []
+    adapter = _ProgressAdapter(
+        None, lambda completed, total: reports.append((completed, total)),
+        total=None)
+
+    adapter.refresh()
+    adapter.update(3)
+    adapter.close()
+
+    assert reports[0] == (0, None)
+    assert reports[-1] == (3, None)
+
+
+def test_progress_adapter_swallows_callback_errors(caplog):
+    """回调异常只记录 debug 日志，不向外传播。"""
+    from modules.webgui.download.manager import _ProgressAdapter
+
+    def boom(completed, total):
+        raise RuntimeError('callback boom')
+
+    adapter = _ProgressAdapter(None, boom, total=10)
+    with caplog.at_level(logging.DEBUG):
+        adapter.refresh()
+        adapter.update(5)
+        adapter.refresh()
+        adapter.close()
+
+    assert any(record.levelno == logging.DEBUG for record in caplog.records)
+
+
+class _FakeResponse:
+    """requests 响应替身，支持上下文管理、分块迭代与状态检查。"""
+
+    def __init__(self, *, status_code=200, headers=None, body=b''):
+        self.status_code = status_code
+        self.headers = dict(headers or {})
+        self._body = body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+
+    def raise_for_status(self):
+        """按状态码模拟 HTTP 错误。"""
+        if self.status_code >= 400:
+            raise requests.HTTPError(f'HTTP {self.status_code}')
+
+    def iter_content(self, chunk_size=1):
+        """按块产出响应体。"""
+        for start in range(0, len(self._body), chunk_size):
+            yield self._body[start:start + chunk_size]
+
+
+class _FakeSession:
+    """requests 会话替身，返回预设 HEAD 与 GET 响应。"""
+
+    def __init__(self, head_factory, get_factory):
+        self._head_factory = head_factory
+        self._get_factory = get_factory
+
+    def head(self, url, **kwargs):
+        """返回一次新的 HEAD 响应。"""
+        return self._head_factory()
+
+    def get(self, url, **kwargs):
+        """返回一次新的 GET 响应。"""
+        return self._get_factory()
+
+    def close(self):
+        """无资源需要释放。"""
+
+
+def _install_fake_session(monkeypatch, head_factory, get_factory):
+    """替换 requests.Session 为返回预设响应的会话替身。"""
+    monkeypatch.setattr(
+        download_manager.requests, 'Session',
+        lambda: _FakeSession(head_factory, get_factory))
+
+
+def _reject_progress_bar(*args, **kwargs):
+    """在 GUI 模式下创建进度条即视为失败。"""
+    raise AssertionError('console_progress=False 时不应创建进度条')
+
+
+def _test_logger():
+    """返回不向控制台输出的隔离日志记录器。"""
+    logger = logging.Logger('test-managed-update-download')
+    logger.addHandler(logging.NullHandler())
+    logger.propagate = False
+    return logger
+
+
+@pytest.mark.parametrize(('head_headers', 'get_headers', 'expected_total'), [
+    ({'Content-Length': '16', 'Accept-Ranges': 'bytes'},
+     {'Content-Length': '16'}, 16),
+    ({}, {}, None),
+], ids=['known-total', 'unknown-total'])
+def test_download_manager_reports_progress_without_console(
+        tmp_path, monkeypatch, capsys, head_headers, get_headers,
+        expected_total):
+    """关闭终端输出时不创建 tqdm、不打印，并回报首末进度。"""
+    body = b'x' * 16
+    monkeypatch.setattr(
+        download_manager, 'create_download_progress_bar',
+        _reject_progress_bar)
+    _install_fake_session(
+        monkeypatch,
+        lambda: _FakeResponse(headers=head_headers),
+        lambda: _FakeResponse(headers=get_headers, body=body))
+    manager = download_manager.DownloadManager(
+        proxy='', temp_folder=str(tmp_path), logger=_test_logger(),
+        download_threads=1)
+    reports = []
+    target = tmp_path / 'asset.exe'
+
+    result = manager.download_file_with_progress(
+        'https://example.test/asset.exe', str(target),
+        on_progress=lambda completed, total: reports.append(
+            (completed, total)),
+        console_progress=False)
+
+    assert result is True
+    assert target.read_bytes() == body
+    assert reports[0] == (0, expected_total)
+    assert reports[-1] == (len(body), expected_total)
+    captured = capsys.readouterr()
+    assert captured.out == ''
+    assert captured.err == ''
+
+
+def test_download_manager_survives_progress_callback_error(tmp_path, monkeypatch):
+    """进度回调抛异常不应让下载失败。"""
+    body = b'y' * 8
+    monkeypatch.setattr(
+        download_manager, 'create_download_progress_bar',
+        _reject_progress_bar)
+    _install_fake_session(
+        monkeypatch,
+        lambda: _FakeResponse(headers={}),
+        lambda: _FakeResponse(headers={}, body=body))
+    manager = download_manager.DownloadManager(
+        proxy='', temp_folder=str(tmp_path), logger=_test_logger(),
+        download_threads=1)
+    target = tmp_path / 'asset.exe'
+
+    def boom(completed, total):
+        raise RuntimeError('callback boom')
+
+    result = manager.download_file_with_progress(
+        'https://example.test/asset.exe', str(target),
+        on_progress=boom, console_progress=False)
+
+    assert result is True
+    assert target.read_bytes() == body
+
+
+def test_download_manager_keeps_console_mode_signature():
+    """旧调用只传 url 与 save_path 时仍按控制台模式工作。"""
+    import inspect
+
+    signature = inspect.signature(
+        download_manager.DownloadManager.download_file_with_progress)
+    parameters = signature.parameters
+    assert parameters['on_progress'].default is None
+    assert parameters['console_progress'].default is True
+    assert parameters['on_progress'].kind is inspect.Parameter.KEYWORD_ONLY
+    assert parameters['console_progress'].kind is inspect.Parameter.KEYWORD_ONLY
