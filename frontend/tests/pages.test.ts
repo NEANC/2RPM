@@ -315,6 +315,32 @@ describe('设置页', () => {
       .toBe(true)
   })
 
+  it('复核候选期间显示提示并禁用检查与确认', async () => {
+    const { wrapper } = await mountApp({
+      state: makeState({
+        update: makeUpdate({
+          generation: 1,
+          plan_id: 'f'.repeat(32),
+          phase: 'revalidating',
+          cancellable: true,
+        }),
+      }),
+    })
+    await wrapper.find('button[data-page="settings"]').trigger('click')
+    await settle()
+    const page = wrapper.find('[data-page-root="settings"]')
+
+    expect(page.text()).toContain('正在复核候选')
+    expect(page.find('button[data-update="check"]').attributes('disabled'))
+      .toBeDefined()
+    expect(page.find('button[data-update="prepare"]').attributes('disabled'))
+      .toBeDefined()
+    expect(page.find('button[data-update="confirm"]').attributes('disabled'))
+      .toBeDefined()
+    expect(page.find('button[data-update="cancel"]').attributes('disabled'))
+      .toBeUndefined()
+  })
+
   it('下载完成只提示等待安装，不宣称更新成功', async () => {
     const { wrapper } = await mountApp({
       state: makeState({

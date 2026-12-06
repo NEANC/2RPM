@@ -43,6 +43,7 @@ from modules.webgui.transactions import Transactions
 from modules.webgui.update_flow import PHASE_CANCELLING
 from modules.webgui.update_flow import PHASE_CHECKING
 from modules.webgui.update_flow import PHASE_DOWNLOADING
+from modules.webgui.update_flow import PHASE_REVALIDATING
 from modules.webgui.update_flow import PHASE_VERIFYING
 from modules.webgui.update_flow import UpdateFlow
 
@@ -82,6 +83,7 @@ _UPDATE_METHODS = {
 }
 _UPDATE_BUSY_PHASES = frozenset({
     PHASE_CHECKING,
+    PHASE_REVALIDATING,
     PHASE_DOWNLOADING,
     PHASE_VERIFYING,
     PHASE_CANCELLING,
@@ -1043,8 +1045,8 @@ class Session:
             return self._error(request_id, 'invalid_preferences')
         if not isinstance(theme, str) or theme not in THEMES:
             return self._error(request_id, 'invalid_preferences')
-        prerelease_changed = (
-            allow_prerelease != self._preferences.allow_prerelease)
+        previous_prerelease = self._preferences.allow_prerelease
+        prerelease_changed = allow_prerelease != previous_prerelease
         if (prerelease_changed
                 and self._update_flow.state()['phase'] in _UPDATE_BUSY_PHASES):
             return self._error(request_id, 'busy')
@@ -1066,8 +1068,12 @@ class Session:
             save_preferences(self._preferences_path, self._preferences)
         except OSError:
             persisted = False
+            self._preferences = Preferences(
+                theme=theme, auto_save=auto_save,
+                allow_prerelease=previous_prerelease)
+            self._update_flow.allow_prerelease = previous_prerelease
             self._add_notice('not_persisted', NOT_PERSISTED_NOTICE)
-        if prerelease_changed:
+        if persisted and prerelease_changed:
             self._update_flow.invalidate()
         if not persisted:
             return self._ok(request_id, 'not_persisted')

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -_- coding: utf-8 -_-
-"""GUI 偏好存储：只保存主题与自动保存开关，不触碰业务 YAML。"""
+"""GUI 偏好存储：保存主题、自动保存与预发布开关，不触碰业务 YAML。"""
 
 import configparser
 import os
@@ -89,7 +89,7 @@ def load_preferences(path):
 
 
 def save_preferences(path, preferences):
-    """原子写入偏好文件，只保留主题与自动保存开关。
+    """原子写入偏好文件，只保留主题、自动保存与预发布开关。
 
     Args:
         path: 偏好文件路径，父目录会按需创建。

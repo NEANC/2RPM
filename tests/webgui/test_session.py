@@ -17,6 +17,7 @@ from modules.webgui.fields import list_key
 from modules.webgui.session import Session
 from modules.webgui.update_catalog import Candidate
 from modules.webgui.update_flow import UpdateChecked
+from modules.webgui.update_flow import UpdateDownloadFinished
 from modules.webgui.update_flow import UpdateProgress
 
 
@@ -192,15 +193,22 @@ def _candidate(component, version='v4.0.1', *, size=10, sha256='a' * 64,
 
 
 class _FetchStub:
-    """发布拉取替身，可注入异常并记录调用次数。"""
+    """发布拉取替身，可注入异常、门闩并记录调用次数。"""
 
     def __init__(self):
         self.calls = 0
         self.error = None
         self.releases = []
+        self.block = False
+        self.started = threading.Event()
+        self.release = threading.Event()
 
     def __call__(self):
         self.calls += 1
+        if self.block:
+            self.started.set()
+            if not self.release.wait(5.0):
+                raise RuntimeError('复核门闩超时')
         if self.error is not None:
             raise self.error
         return list(self.releases)
@@ -414,6 +422,30 @@ def test_check_updates_rejects_payload_and_busy(updater):
     updater.download.release.set()
 
 
+def test_confirm_revalidation_does_not_block_dispatcher(updater):
+    update = updater.check(('gui',))
+    plan = updater.prepare(update, ('gui',))
+    updater.fetch.block = True
+
+    reply = updater.action('confirm_update', {
+        'plan_id': plan, 'generation': update['generation']})
+
+    assert reply.status == 'ok'
+    assert updater.update()['phase'] == 'revalidating'
+    assert updater.fetch.started.wait(5.0)
+
+    other = updater.action('set_preferences', {'theme': 'light'})
+
+    assert other.status == 'ok'
+    assert updater.session.preferences.theme == 'light'
+    assert updater.update()['phase'] == 'revalidating'
+
+    updater.fetch.release.set()
+    state = updater.wait_phase('ready')
+    assert state['plan_id'] == plan
+    assert state['cancellable'] is True
+
+
 def test_prepare_update_builds_confirmation(updater):
     update = updater.check(('gui', 'cli'))
 
@@ -523,11 +555,25 @@ def test_confirm_revalidates_candidates_and_rejects_change(updater):
         'plan_id': plan, 'generation': generation})
 
     assert reply.status == 'ok'
-    state = updater.update()
-    assert state['phase'] == 'failed'
+    state = updater.wait_phase('failed')
     assert state['error']['code'] == 'candidates_changed'
     assert updater.download.calls == []
     assert updater.fetch.calls == 2
+
+
+def test_revalidation_network_failure_uses_check_failed(updater):
+    update = updater.check(('gui',))
+    plan = updater.prepare(update, ('gui',))
+    updater.fetch.error = RuntimeError('network')
+
+    reply = updater.action('confirm_update', {
+        'plan_id': plan, 'generation': update['generation']})
+
+    assert reply.status == 'ok'
+    state = updater.wait_phase('failed')
+    assert state['error']['code'] == 'check_failed'
+    assert updater.download.calls == []
+    assert updater.session.update_flow._temp_dir is None
 
 
 def test_confirm_downloads_in_plan_directory_and_reaches_ready(updater):
@@ -541,7 +587,7 @@ def test_confirm_downloads_in_plan_directory_and_reaches_ready(updater):
     assert reply.status == 'ok'
     state = updater.wait_phase('ready')
     assert state['plan_id'] == plan
-    assert state['cancellable'] is False
+    assert state['cancellable'] is True
     assert 'installed' not in state
     assert [candidate.component for candidate, _ in updater.download.calls] == [
         'gui', 'cli']
@@ -645,6 +691,85 @@ def test_cancel_during_download(updater):
     assert updater.session.update_flow._temp_dir is None
 
 
+def test_cancel_during_download_then_failure_converges_cancelled(updater):
+    updater.download.block = True
+    updater.download.error = RuntimeError('boom')
+    update = updater.check(('gui',))
+    plan = updater.prepare(update, ('gui',))
+    updater.action('confirm_update', {
+        'plan_id': plan, 'generation': update['generation']})
+    assert updater.download.started.wait(5.0)
+
+    updater.action('cancel_update', {'plan_id': plan})
+    updater.download.release.set()
+
+    state = updater.wait_phase('cancelled')
+    assert state['error'] is None
+    assert state['progress'] is None
+    assert updater.session.update_flow._temp_dir is None
+
+
+def test_cancel_during_download_then_finished_converges_cancelled(updater):
+    updater.download.block = True
+    updater.download.error = RuntimeError('boom')
+    update = updater.check(('gui',))
+    plan = updater.prepare(update, ('gui',))
+    updater.action('confirm_update', {
+        'plan_id': plan, 'generation': update['generation']})
+    assert updater.download.started.wait(5.0)
+    directory = updater.session.update_flow._temp_dir
+
+    updater.action('cancel_update', {'plan_id': plan})
+    state = updater.dispatcher.post(UpdateDownloadFinished(
+        update['generation'], plan, directory))
+
+    assert state.update['phase'] == 'cancelled'
+    assert state.update['error'] is None
+    assert state.update['progress'] is None
+    assert updater.session.update_flow._temp_dir is None
+
+
+def test_cancel_during_revalidation_converges_cancelled(updater):
+    update = updater.check(('gui',))
+    plan = updater.prepare(update, ('gui',))
+    updater.fetch.block = True
+    updater.action('confirm_update', {
+        'plan_id': plan, 'generation': update['generation']})
+    assert updater.fetch.started.wait(5.0)
+
+    reply = updater.action('cancel_update', {'plan_id': plan})
+
+    assert reply.status == 'ok'
+    assert updater.update()['phase'] == 'cancelled'
+    updater.fetch.release.set()
+    deadline = time.monotonic() + 5.0
+    while not updater.find.calls and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert updater.update()['phase'] == 'cancelled'
+    assert updater.update()['error'] is None
+    assert updater.download.calls == []
+
+
+def test_cancel_ready_cleans_staged_files(updater):
+    update = updater.check(('gui',))
+    plan = updater.prepare(update, ('gui',))
+    updater.action('confirm_update', {
+        'plan_id': plan, 'generation': update['generation']})
+    state = updater.wait_phase('ready')
+    assert state['cancellable'] is True
+    assert updater.session.update_flow._temp_dir is not None
+
+    reply = updater.action('cancel_update', {'plan_id': plan})
+
+    assert reply.status == 'ok'
+    state = updater.update()
+    assert state['phase'] == 'cancelled'
+    assert state['plan_id'] is None
+    assert state['progress'] is None
+    assert state['cancellable'] is False
+    assert updater.session.update_flow._temp_dir is None
+
+
 def test_cancel_rejected_after_handoff(updater):
     update = updater.check(('gui',))
     plan = updater.prepare(update, ('gui',))
@@ -689,6 +814,33 @@ def test_preference_change_invalidates_plan(updater):
     stale = updater.action('confirm_update', {
         'plan_id': plan, 'generation': update['generation']})
     assert stale.code == 'stale_generation'
+
+
+def test_prerelease_save_failure_reverts_memory_and_keeps_plan(
+        updater, monkeypatch):
+    update = updater.check(('gui',))
+    plan = updater.prepare(update, ('gui',))
+    generation = updater.update()['generation']
+    path = updater.session._preferences_path
+
+    def explode(*_args):
+        raise OSError('无法写入偏好')
+
+    monkeypatch.setattr('modules.webgui.session.save_preferences', explode)
+
+    reply = updater.action('set_preferences', {'allow_prerelease': True})
+
+    assert reply.status == 'ok'
+    assert reply.code == 'not_persisted'
+    assert updater.session.preferences.allow_prerelease is False
+    assert updater.session.update_flow.allow_prerelease is False
+    assert updater.session.state_view().page_data['preferences'][
+        'allow_prerelease'] is False
+    state = updater.update()
+    assert state['generation'] == generation
+    assert state['phase'] == 'confirming'
+    assert state['plan_id'] == plan
+    assert not path.exists()
 
 
 def test_preference_change_rejected_while_downloading(updater):

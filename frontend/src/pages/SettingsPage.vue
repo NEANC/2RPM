@@ -61,8 +61,20 @@ type UpdateAction =
   | 'cancel_update'
 
 const COMPONENT_NAMES: readonly ComponentName[] = ['gui', 'cli']
-const BUSY_PHASES = ['checking', 'downloading', 'verifying', 'cancelling']
-const CANCELLABLE_PHASES = ['confirming', 'downloading', 'verifying']
+const BUSY_PHASES = [
+  'checking',
+  'revalidating',
+  'downloading',
+  'verifying',
+  'cancelling',
+]
+const CANCELLABLE_PHASES = [
+  'confirming',
+  'revalidating',
+  'downloading',
+  'verifying',
+  'ready',
+]
 
 const UPDATE_MESSAGES: Record<string, string> = {
   busy: '更新操作进行中，请稍后再试。',
@@ -379,6 +391,9 @@ useFieldFocus({ page: 'settings', root })
         </button>
       </div>
       <p v-if="updatePhase === 'checking'" class="hint">正在检查更新…</p>
+      <p v-else-if="updatePhase === 'revalidating'" class="hint">
+        正在复核候选…
+      </p>
       <p v-else-if="updatePhase === 'cancelling'" class="hint">
         正在取消…
       </p>

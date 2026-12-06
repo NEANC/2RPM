@@ -26,6 +26,7 @@ PHASE_IDLE = 'idle'
 PHASE_CHECKING = 'checking'
 PHASE_AVAILABLE = 'available'
 PHASE_CONFIRMING = 'confirming'
+PHASE_REVALIDATING = 'revalidating'
 PHASE_DOWNLOADING = 'downloading'
 PHASE_VERIFYING = 'verifying'
 PHASE_READY = 'ready'
@@ -34,10 +35,14 @@ PHASE_CANCELLED = 'cancelled'
 PHASE_FAILED = 'failed'
 
 _BUSY_PHASES = frozenset({
-    PHASE_CHECKING, PHASE_DOWNLOADING, PHASE_VERIFYING, PHASE_CANCELLING})
+    PHASE_CHECKING, PHASE_REVALIDATING, PHASE_DOWNLOADING, PHASE_VERIFYING,
+    PHASE_CANCELLING})
 _CANCELLABLE_PHASES = frozenset({
-    PHASE_CONFIRMING, PHASE_DOWNLOADING, PHASE_VERIFYING})
+    PHASE_CONFIRMING, PHASE_REVALIDATING, PHASE_DOWNLOADING, PHASE_VERIFYING,
+    PHASE_READY})
 _DOWNLOAD_PHASES = frozenset({PHASE_DOWNLOADING, PHASE_VERIFYING})
+_IMMEDIATE_CANCEL_PHASES = frozenset({
+    PHASE_CONFIRMING, PHASE_REVALIDATING, PHASE_READY})
 
 ERROR_MESSAGES = {
     'source_mode': '当前运行的是源码版本，无法使用自动更新。',
@@ -128,6 +133,26 @@ class UpdateProgress(UpdateEvent):
         self.component = component
         self.completed_bytes = completed_bytes
         self.total_bytes = total_bytes
+
+
+class UpdateRevalidated(UpdateEvent):
+    """复核成功事件，携带重新筛选后的候选。"""
+
+    __slots__ = ('candidates',)
+
+    def __init__(self, generation, plan_id, candidates):
+        super().__init__(generation, plan_id)
+        self.candidates = dict(candidates)
+
+
+class UpdateRevalidationFailed(UpdateEvent):
+    """复核失败事件，code 为稳定错误码。"""
+
+    __slots__ = ('code',)
+
+    def __init__(self, generation, plan_id, code):
+        super().__init__(generation, plan_id)
+        self.code = code
 
 
 class UpdateDownloadFinished(UpdateEvent):
@@ -338,34 +363,14 @@ class UpdateFlow:
         if self._phase != PHASE_CONFIRMING or plan_id != self._plan_id:
             return 'no_plan'
         selected = tuple(self._selected)
-        self._phase = PHASE_CHECKING
-        self._cancellable = False
-        self._progress = None
-        try:
-            releases = self._fetch_releases()
-            fresh = self._find_updates(
-                releases, self._local_versions(), self.allow_prerelease)
-        except Exception:
-            self._reject_changed_candidates()
-            return None
-        if not self._candidates_match(selected, fresh):
-            self._reject_changed_candidates()
-            return None
-        self._plan_candidates = {
-            name: fresh[name] for name in selected
-        }
-        self._phase = PHASE_DOWNLOADING
+        self._phase = PHASE_REVALIDATING
         self._cancellable = True
+        self._progress = None
         self._error = None
-        self._cancel_event = threading.Event()
-        directory = tempfile.mkdtemp(prefix=PLAN_PREFIX)
-        self._temp_dir = directory
-        candidates = [self._plan_candidates[name] for name in selected]
         thread = threading.Thread(
-            target=self._download_worker,
-            args=(generation, plan_id, candidates, directory,
-                  self._cancel_event),
-            name='webgui-update-download', daemon=True)
+            target=self._revalidate_worker,
+            args=(generation, plan_id, selected),
+            name='webgui-update-revalidate', daemon=True)
         thread.start()
         return None
 
@@ -392,7 +397,7 @@ class UpdateFlow:
         if (self._phase not in _CANCELLABLE_PHASES
                 or not self._cancellable):
             return 'not_cancellable'
-        if self._phase == PHASE_CONFIRMING:
+        if self._phase in _IMMEDIATE_CANCEL_PHASES:
             self._cleanup()
             self._reset_plan()
             self._phase = PHASE_CANCELLED
@@ -445,6 +450,10 @@ class UpdateFlow:
             return self._apply_checked(event)
         if isinstance(event, UpdateCheckFailed):
             return self._apply_check_failed()
+        if isinstance(event, UpdateRevalidated):
+            return self._apply_revalidated(event)
+        if isinstance(event, UpdateRevalidationFailed):
+            return self._apply_revalidation_failed(event)
         if isinstance(event, UpdateProgress):
             return self._apply_progress(event)
         if isinstance(event, UpdateDownloadFinished):
@@ -471,6 +480,24 @@ class UpdateFlow:
             self.post_event(UpdateCheckFailed(generation))
             return
         self.post_event(UpdateChecked(generation, candidates))
+
+    def _revalidate_worker(self, generation, plan_id, selected):
+        """后台重新拉取发布并复核计划候选，只投递事件。
+
+        Args:
+            generation: 计划代次。
+            plan_id: 计划标识。
+            selected: 计划选中的组件元组。
+        """
+        try:
+            releases = self._fetch_releases()
+            fresh = self._find_updates(
+                releases, self._local_versions(), self.allow_prerelease)
+        except Exception:
+            self.post_event(UpdateRevalidationFailed(
+                generation, plan_id, 'check_failed'))
+            return
+        self.post_event(UpdateRevalidated(generation, plan_id, fresh))
 
     def _download_worker(self, generation, plan_id, candidates, directory,
                          cancel_event):
@@ -561,21 +588,82 @@ class UpdateFlow:
             self._phase = PHASE_DOWNLOADING
         return True
 
-    def _apply_download_finished(self, event):
-        """应用全部下载完成事件。"""
+    def _apply_revalidated(self, event):
+        """应用复核成功事件，一致时启动下载。"""
+        if self._phase != PHASE_REVALIDATING:
+            return False
         if event.plan_id != self._plan_id:
             return False
+        selected = tuple(self._selected)
+        if not self._candidates_match(selected, event.candidates):
+            self._cleanup()
+            self._reset_plan()
+            self._phase = PHASE_FAILED
+            self._set_error('candidates_changed')
+            return True
+        self._plan_candidates = {
+            name: event.candidates[name] for name in selected
+        }
+        self._start_download(selected)
+        return True
+
+    def _apply_revalidation_failed(self, event):
+        """应用复核失败事件并按错误码收敛。"""
+        if self._phase != PHASE_REVALIDATING:
+            return False
+        if event.plan_id != self._plan_id:
+            return False
+        self._cleanup()
+        self._reset_plan()
+        self._phase = PHASE_FAILED
+        self._set_error(event.code)
+        return True
+
+    def _start_download(self, selected):
+        """复核通过后创建计划目录并启动下载线程。
+
+        Args:
+            selected: 需要下载的组件元组。
+        """
+        self._phase = PHASE_DOWNLOADING
+        self._cancellable = True
+        self._error = None
+        self._cancel_event = threading.Event()
+        directory = tempfile.mkdtemp(prefix=PLAN_PREFIX)
+        self._temp_dir = directory
+        candidates = [self._plan_candidates[name] for name in selected]
+        thread = threading.Thread(
+            target=self._download_worker,
+            args=(self._generation, self._plan_id, candidates, directory,
+                  self._cancel_event),
+            name='webgui-update-download', daemon=True)
+        thread.start()
+
+    def _apply_download_finished(self, event):
+        """应用全部下载完成事件；取消中到达时收敛为已取消。"""
+        if event.plan_id != self._plan_id:
+            return False
+        if self._phase == PHASE_CANCELLING:
+            self._cleanup(event.directory)
+            self._reset_plan()
+            self._phase = PHASE_CANCELLED
+            return True
         if self._phase not in _DOWNLOAD_PHASES:
             return False
         self._phase = PHASE_READY
-        self._cancellable = False
+        self._cancellable = True
         self._error = None
         return True
 
     def _apply_download_failed(self, event):
-        """应用下载失败事件并清理临时文件。"""
+        """应用下载失败事件；取消中到达时收敛为已取消。"""
         if event.plan_id != self._plan_id:
             return False
+        if self._phase == PHASE_CANCELLING:
+            self._cleanup(event.directory)
+            self._reset_plan()
+            self._phase = PHASE_CANCELLED
+            return True
         if self._phase not in _DOWNLOAD_PHASES:
             return False
         self._cleanup(event.directory)
@@ -616,13 +704,6 @@ class UpdateFlow:
                    for field in fields):
                 return False
         return True
-
-    def _reject_changed_candidates(self):
-        """把复核不一致或复核失败转为候选变化状态。"""
-        self._cleanup()
-        self._reset_plan()
-        self._phase = PHASE_FAILED
-        self._set_error('candidates_changed')
 
     def _reset_plan(self):
         """清除计划标识、选择、摘要与进度。"""
