@@ -366,14 +366,24 @@ function Invoke-Recover {
             Set-RecoveryRequiredBestEffort
             exit 16
         }
-        # 目标为符号链接或 junction 时拒绝写穿，保留证据。
-        if (Test-Path -LiteralPath $targetPath) {
-            $targetItem = Get-Item -LiteralPath $targetPath -Force
-            if (($targetItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-                Write-Log 'ERROR' ("recover target is reparse point: {0}" -f $component)
-                Set-RecoveryRequiredBestEffort
-                exit 16
-            }
+        # 不依赖 Test-Path：悬空符号链接会被误判为不存在而绕过重解析检查。
+        try {
+            $targetAttributes = (New-Object System.IO.FileInfo($targetPath)).Attributes
+            # FileInfo 对缺失文件返回 -1，按目标缺失处理而非重解析点。
+            if ([int]$targetAttributes -eq -1) { $targetAttributes = $null }
+        } catch [System.IO.FileNotFoundException] {
+            $targetAttributes = $null
+        } catch [System.IO.DirectoryNotFoundException] {
+            $targetAttributes = $null
+        } catch {
+            Write-Log 'ERROR' ("recover target inspect failed: {0}: {1}" -f $component, $_.Exception.Message)
+            Set-RecoveryRequiredBestEffort
+            exit 16
+        }
+        if ($null -ne $targetAttributes -and ($targetAttributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            Write-Log 'ERROR' ("recover target is reparse point: {0}" -f $component)
+            Set-RecoveryRequiredBestEffort
+            exit 16
         }
         try {
             [System.IO.File]::Copy($backupPath, $targetPath, $true)

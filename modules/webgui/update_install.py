@@ -894,18 +894,24 @@ def inspect_installation(root):
         以及被判定的 transaction_id 与中文安全文案。
     """
     install_root = Path(os.path.abspath(str(root)))
-    try:
-        _assert_install_root(install_root)
-    except UpdateInstallError:
-        return _report('blocked', None)
     transaction_root = install_root / TRANSACTION_DIR_NAME
+    # 先确认不存在事务根：没有 .2rpm-update 时不得因安装根重解析祖先而拦截启动。
     try:
         info = os.stat(transaction_root)
         if not stat.S_ISDIR(info.st_mode):
             return _report('blocked', None)
-        entries = list(transaction_root.iterdir())
     except FileNotFoundError:
         return _report('clear', None)
+    except OSError:
+        return _report('blocked', None)
+    try:
+        _assert_install_root(install_root)
+    except UpdateInstallError:
+        return _report('blocked', None)
+    if _is_reparse_point(transaction_root):
+        return _report('blocked', None)
+    try:
+        entries = list(transaction_root.iterdir())
     except OSError:
         return _report('blocked', None)
     lock_held = _probe_lock(transaction_root)

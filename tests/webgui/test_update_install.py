@@ -1155,6 +1155,42 @@ def test_inspect_installation_blocks_reparse_target(
     assert report['status'] == 'blocked'
 
 
+def test_inspect_installation_allows_clean_junction_ancestor(tmp_path):
+    """junction 祖先下没有事务根时 clear；事务根本身为 junction 时 blocked。"""
+    from tests.test_screenshot_winfs import make_junction
+    actual = tmp_path / 'actual'
+    actual.mkdir()
+    link = tmp_path / 'link'
+    install_root = link / 'install'
+    try:
+        make_junction(link, actual)
+        install_root.mkdir()
+        os.stat(link)
+    except OSError as exc:
+        pytest.skip(f'junction 不可用：{exc}')
+    try:
+        assert update_install.inspect_installation(
+            install_root)['status'] == 'clear'
+
+        real_root = tmp_path / 'real-install'
+        real_root.mkdir()
+        target_dir = tmp_path / 'transaction-target'
+        target_dir.mkdir()
+        transaction_root = real_root / update_install.TRANSACTION_DIR_NAME
+        make_junction(transaction_root, target_dir)
+        try:
+            assert update_install.inspect_installation(
+                real_root)['status'] == 'blocked'
+        finally:
+            os.rmdir(transaction_root)
+    finally:
+        for path in (link / 'install', link):
+            try:
+                os.rmdir(path)
+            except OSError:
+                pass
+
+
 def test_inspect_installation_active_when_lock_held_for_terminal_transaction(
         fake_exe, tmp_path, monkeypatch):
     """锁仍被占用时，即使只剩终态事务也报告 active。"""
@@ -1275,3 +1311,52 @@ def test_recovery_refused_while_writer_holds_lock(
         assert sandbox.targets['cli'].read_bytes() == old
     finally:
         _release_install_lock(handle)
+
+
+@pytest.mark.parametrize('kind', ('link', 'dangling'))
+def test_recovery_refuses_replaced_target_link(
+        fake_exe, tmp_path, monkeypatch, kind):
+    """目标被替换为符号链接或悬空符号链接时 Recover 拒写并保留备份。"""
+    sandbox = _make_sandbox(fake_exe, tmp_path, monkeypatch, ('cli',))
+    old = sandbox.targets['cli'].read_bytes()
+    sandbox.member('cli').backup.write_bytes(old)
+    _write_recovery_state(sandbox, 'replacing', {
+        'cli': {'backup_verified': True, 'replace_intent': True,
+                'replace_done': True},
+    })
+    target = sandbox.targets['cli']
+    redirect = tmp_path / 'redirect.bin'
+    redirect.write_bytes(b'do-not-write')
+    missing = tmp_path / 'missing.bin'
+    target.unlink()
+    destination = redirect if kind == 'link' else missing
+    if kind == 'dangling':
+        missing.write_bytes(b'temporary')
+    try:
+        os.symlink(str(destination), str(target))
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f'无法创建符号链接：{exc}')
+    if kind == 'dangling':
+        missing.unlink()
+
+    result = _invoke_helper(
+        sandbox, '-Mode', 'Recover', '-TransactionId', sandbox.plan.plan_id)
+
+    assert result.returncode == 16
+    assert target.is_symlink()
+    assert redirect.read_bytes() == b'do-not-write'
+    assert not missing.exists()
+    assert sandbox.member('cli').backup.read_bytes() == old
+
+
+def test_unknown_mode_exits_with_usage_error(fake_exe, tmp_path, monkeypatch):
+    """未知 -Mode 退出 10，且不改目标、不写状态。"""
+    sandbox = _make_sandbox(fake_exe, tmp_path, monkeypatch, ('cli',))
+    old = _sha256(sandbox.targets['cli'])
+
+    result = _invoke_helper(
+        sandbox, '-Mode', 'Bogus', '-TransactionId', sandbox.plan.plan_id)
+
+    assert result.returncode == 10
+    assert _sha256(sandbox.targets['cli']) == old
+    assert not (sandbox.transaction / 'state.ini').exists()
