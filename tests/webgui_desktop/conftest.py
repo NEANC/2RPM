@@ -20,7 +20,9 @@ _USER32.CloseDesktop.argtypes = [wintypes.HANDLE]
 _USER32.CloseDesktop.restype = wintypes.BOOL
 
 _DESKTOP_READOBJECTS = 0x0001
-_REQUIRED_TOOL = 'PyInstaller'
+_REQUIRED_GUI_TOOL = 'PyInstaller'
+_ALLOWED_CLI_TOOLS = frozenset({'PyInstaller', 'Nuitka'})
+_PRODUCT = '2RPM'
 _CHUNK = 1024 * 1024
 
 
@@ -42,6 +44,12 @@ def pytest_addoption(parser):
     parser.addoption(
         '--cli-exe', default=None, metavar='PATH',
         help='同次同源码构建的 CLI 可执行文件路径')
+    parser.addoption(
+        '--old-gui-exe', default=None, metavar='PATH',
+        help='冻结更新使用的旧版 GUI 可执行文件路径')
+    parser.addoption(
+        '--old-cli-exe', default=None, metavar='PATH',
+        help='冻结更新使用的旧版 CLI 可执行文件路径')
     parser.addoption(
         '--require-desktop', action='store_true', default=False,
         help='声明本次运行为桌面验收，必须提供 GUI 与 CLI')
@@ -80,7 +88,7 @@ def _provided_path(request, option):
 
 
 def _read_identity(path, option):
-    """读取可执行文件的四字段构建身份；缺失时直接失败。
+    """读取可执行文件的六字段组件身份；缺失时直接失败。
 
     Args:
         path: 可执行文件路径。
@@ -92,6 +100,30 @@ def _read_identity(path, option):
     identity = read_identity_resource(path)
     if identity is None:
         pytest.fail(f'{option} 读取不到构建身份：{path}')
+    return identity
+
+
+def _read_component_identity(path, option, component):
+    """读取并校验组件身份，保证 GUI 与 CLI 各自带正确组件字段。
+
+    Args:
+        path: 可执行文件路径。
+        option: 参数名，用于失败信息。
+        component: 期望组件名，gui 或 cli。
+
+    Returns:
+        BuildIdentity: 已通过组件校验的构建身份。
+    """
+    identity = _read_identity(path, option)
+    if identity.product != _PRODUCT or identity.component != component:
+        pytest.fail(
+            f'{option} 组件身份不符：期望 {_PRODUCT}/{component}，'
+            f'实际 {identity.product}/{identity.component}')
+    if component == 'gui' and identity.tool != _REQUIRED_GUI_TOOL:
+        pytest.fail(
+            f'{option} 构建工具不是 {_REQUIRED_GUI_TOOL}：{identity.tool}')
+    if component == 'cli' and identity.tool not in _ALLOWED_CLI_TOOLS:
+        pytest.fail(f'{option} 构建工具不受支持：{identity.tool}')
     return identity
 
 
@@ -138,6 +170,8 @@ def validate_desktop_options(request):
     """显式传入的可执行文件必须存在且带身份；声明验收时两者齐全。"""
     gui = _provided_path(request, '--gui-exe')
     cli = _provided_path(request, '--cli-exe')
+    old_gui = _provided_path(request, '--old-gui-exe')
+    old_cli = _provided_path(request, '--old-cli-exe')
     worker = _provided_path(request, '--worker-smoke-exe')
     if worker is not None:
         _require_mz(worker, '--worker-smoke-exe')
@@ -145,9 +179,13 @@ def validate_desktop_options(request):
         if gui is None or cli is None:
             pytest.fail('--require-desktop 需要同时提供 --gui-exe 与 --cli-exe')
     if gui is not None:
-        _read_identity(gui, '--gui-exe')
+        _read_component_identity(gui, '--gui-exe', 'gui')
     if cli is not None:
-        _read_identity(cli, '--cli-exe')
+        _read_component_identity(cli, '--cli-exe', 'cli')
+    if old_gui is not None:
+        _read_component_identity(old_gui, '--old-gui-exe', 'gui')
+    if old_cli is not None:
+        _read_component_identity(old_cli, '--old-cli-exe', 'cli')
 
 
 @pytest.fixture(scope='session')
@@ -163,7 +201,7 @@ def gui_exe(request):
     path = _provided_path(request, '--gui-exe')
     if path is None:
         pytest.fail('缺少 --gui-exe：GUI 桌面验收未提供可执行文件')
-    _read_identity(path, '--gui-exe')
+    _read_component_identity(path, '--gui-exe', 'gui')
     return path
 
 
@@ -180,7 +218,41 @@ def cli_exe(request):
     path = _provided_path(request, '--cli-exe')
     if path is None:
         pytest.fail('缺少 --cli-exe：CLI 独立性验收未提供可执行文件')
-    _read_identity(path, '--cli-exe')
+    _read_component_identity(path, '--cli-exe', 'cli')
+    return path
+
+
+@pytest.fixture(scope='session')
+def old_gui_exe(request):
+    """返回冻结更新使用的旧版 GUI；缺失时失败而不是跳过。
+
+    Args:
+        request: pytest 会话请求对象。
+
+    Returns:
+        Path: 已通过组件身份校验的旧版 GUI 路径。
+    """
+    path = _provided_path(request, '--old-gui-exe')
+    if path is None:
+        pytest.fail('缺少 --old-gui-exe：冻结更新旧版 GUI 未提供')
+    _read_component_identity(path, '--old-gui-exe', 'gui')
+    return path
+
+
+@pytest.fixture(scope='session')
+def old_cli_exe(request):
+    """返回冻结更新使用的旧版 CLI；缺失时失败而不是跳过。
+
+    Args:
+        request: pytest 会话请求对象。
+
+    Returns:
+        Path: 已通过组件身份校验的旧版 CLI 路径。
+    """
+    path = _provided_path(request, '--old-cli-exe')
+    if path is None:
+        pytest.fail('缺少 --old-cli-exe：冻结更新旧版 CLI 未提供')
+    _read_component_identity(path, '--old-cli-exe', 'cli')
     return path
 
 
@@ -220,23 +292,31 @@ def nonreading_probe_exe(request):
 
 @pytest.fixture(scope='session')
 def paired_package(gui_exe, cli_exe, tmp_path_factory):
-    """把配对包复制到中文与空格目录，校验身份并返回安全运行上下文。
+    """把配对包复制到中文与空格目录，校验组件身份并返回运行上下文。
+
+    GUI 与 CLI 按 T3 组件身份模型独立发布：两者 product 与 architecture
+    必须一致，version、commit 与 CLI 工具可不同。复制后必须逐文件复核
+    摘要与身份。
 
     Args:
         gui_exe: 完整 GUI 可执行文件。
-        cli_exe: 同源码 CLI 可执行文件。
+        cli_exe: 同次发布的 CLI 可执行文件。
         tmp_path_factory: pytest 临时目录工厂。
 
     Returns:
-        dict: 含 gui、cli、cwd 与 package 的发布目录上下文。
+        dict: 含 gui、cli、cwd、package、gui_identity 与 cli_identity
+        的发布目录上下文。
     """
-    gui_identity = _read_identity(gui_exe, '--gui-exe')
-    cli_identity = _read_identity(cli_exe, '--cli-exe')
-    if gui_identity != cli_identity:
+    gui_identity = _read_component_identity(gui_exe, '--gui-exe', 'gui')
+    cli_identity = _read_component_identity(cli_exe, '--cli-exe', 'cli')
+    if gui_identity.product != cli_identity.product:
         pytest.fail(
-            f'GUI 与 CLI 构建身份不一致：{gui_identity} != {cli_identity}')
-    if gui_identity.tool != _REQUIRED_TOOL:
-        pytest.fail(f'构建工具不是 {_REQUIRED_TOOL}：{gui_identity.tool}')
+            f'GUI 与 CLI 产品不一致：{gui_identity.product} != '
+            f'{cli_identity.product}')
+    if gui_identity.architecture != cli_identity.architecture:
+        pytest.fail(
+            f'GUI 与 CLI 架构不一致：{gui_identity.architecture} != '
+            f'{cli_identity.architecture}')
 
     base = tmp_path_factory.mktemp('发布 包')
     package = base / '发布 目录'
@@ -263,5 +343,6 @@ def paired_package(gui_exe, cli_exe, tmp_path_factory):
         'cli': cli,
         'cwd': unrelated,
         'package': package,
-        'identity': gui_identity,
+        'gui_identity': gui_identity,
+        'cli_identity': cli_identity,
     }

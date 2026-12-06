@@ -128,9 +128,15 @@ def test_pair_identities_and_subsystems(paired_package):
     gui_identity = read_identity_resource(gui)
     cli_identity = read_identity_resource(cli)
     assert gui_identity is not None and cli_identity is not None
-    assert gui_identity == cli_identity
-    assert gui_identity == paired_package['identity']
+    assert gui_identity.product == '2RPM'
+    assert cli_identity.product == '2RPM'
+    assert gui_identity.component == 'gui'
+    assert cli_identity.component == 'cli'
+    assert gui_identity.architecture == cli_identity.architecture
     assert gui_identity.tool == 'PyInstaller'
+    assert cli_identity.tool in ('PyInstaller', 'Nuitka')
+    assert gui_identity == paired_package['gui_identity']
+    assert cli_identity == paired_package['cli_identity']
 
 
 def test_frozen_gui_starts_from_copied_package(paired_package):

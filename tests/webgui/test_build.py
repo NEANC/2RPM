@@ -203,6 +203,20 @@ def test_write_inputs_single_component_only_writes_cli(tmp_path):
     assert not (tmp_path / 'build' / 'webgui').exists()
 
 
+def test_write_inputs_cli_does_not_require_frontend(tmp_path):
+    """只有 CLI 身份时无前端产物也应可写入构建记录。"""
+    record = build_webgui.write_inputs(
+        tmp_path, _VERSION, _COMMIT, component='cli',
+        head_resolver=lambda _root: _COMMIT,
+        dirty_checker=lambda _root: True,
+        digest_resolver=lambda _root: 'sha256:' + '1' * 64,
+        allow_dirty=True)
+
+    assert record['component'] == 'cli'
+    assert record['frontend_digest'] == build_webgui.NOT_APPLICABLE
+    assert build_webgui.load_record(tmp_path, 'cli') == record
+
+
 def test_version_resource_text_keeps_identity():
     identity = _identity(_VERSION)
     text = build_webgui.version_resource_text(

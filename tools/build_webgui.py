@@ -26,6 +26,7 @@ TOOL = 'PyInstaller'
 PRODUCT = '2RPM'
 IDENTITY_KEY = '2RPM_IDENTITY'
 IDENTITY_TABLE = '040904B0'
+NOT_APPLICABLE = 'not-applicable'
 COMPONENT_PARTS = {
     'gui': ('build', 'webgui'),
     'cli': ('build', 'cli'),
@@ -355,8 +356,11 @@ def write_inputs(root, version, commit, *, component=None, allow_dirty=False,
     if dirty and not allow_dirty:
         raise BuildError('工作树存在未提交变更，请先提交或为试包显式允许')
     source_digest = digest_resolver(root)
-    frontend_digest = frontend_dist_digest(root)
     names = tuple(COMPONENT_PARTS) if component is None else (component,)
+    # CLI 不打包前端资源；只有涉及 GUI 时才要求可读取的构建产物。
+    frontend_digest = (
+        frontend_dist_digest(root)
+        if 'gui' in names else NOT_APPLICABLE)
     try:
         records = {
             name: _write_component(

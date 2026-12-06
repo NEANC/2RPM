@@ -180,6 +180,13 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      # 构建前写入 CLI 组件身份；该 job 已修改 modules/version.py，需显式允许脏树
+      - name: Write CLI build identity
+        env:
+          CLI_VERSION: ${{ needs.meta.outputs.tag }}
+          CLI_COMMIT: ${{ github.sha }}
+        run: python tools/build_webgui.py --component cli --version "$env:CLI_VERSION" --commit "$env:CLI_COMMIT" --allow-dirty
+
       # 安装 UPX 压缩工具
       - name: Setup UPX
         shell: powershell
@@ -338,6 +345,13 @@ jobs:
           python -m pip install --upgrade pip
           pip install pyinstaller
           pip install -r requirements.txt
+
+      # 构建前写入 CLI 组件身份；该 job 已修改 modules/version.py，需显式允许脏树
+      - name: Write CLI build identity
+        env:
+          CLI_VERSION: ${{ needs.meta.outputs.tag }}
+          CLI_COMMIT: ${{ github.sha }}
+        run: python tools/build_webgui.py --component cli --version "$env:CLI_VERSION" --commit "$env:CLI_COMMIT" --allow-dirty
 
       # 安装 UPX 压缩工具
       - name: Setup UPX

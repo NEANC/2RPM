@@ -1,11 +1,15 @@
 name: Build WebGUI
 
-# 仅手动触发：正式 tag 由 version 输入注入，不从基础 VERSION 推断
+# 仅手动触发：GUI 与 CLI 版本分别注入，不从基础 VERSION 推断
 on:
   workflow_dispatch:
     inputs:
-      version:
-        description: '完整版本，例如 v4.0.0-rc.1'
+      gui_version:
+        description: 'GUI 完整版本，例如 v4.0.0-rc.1'
+        required: true
+        type: string
+      cli_version:
+        description: 'CLI 完整版本，例如 v4.0.0'
         required: true
         type: string
 
@@ -53,11 +57,17 @@ jobs:
       - name: Python tests
         run: .\.venv-build\Scripts\python.exe -m pytest tests -q --ignore=tests/webgui_desktop
 
-      - name: Write build identity
+      - name: Write GUI build identity
         env:
-          WEBGUI_VERSION: ${{ inputs.version }}
+          WEBGUI_GUI_VERSION: ${{ inputs.gui_version }}
           WEBGUI_COMMIT: ${{ github.sha }}
-        run: .\.venv-build\Scripts\python.exe tools/build_webgui.py --version "$env:WEBGUI_VERSION" --commit "$env:WEBGUI_COMMIT"
+        run: .\.venv-build\Scripts\python.exe tools/build_webgui.py --component gui --version "$env:WEBGUI_GUI_VERSION" --commit "$env:WEBGUI_COMMIT"
+
+      - name: Write CLI build identity
+        env:
+          WEBGUI_CLI_VERSION: ${{ inputs.cli_version }}
+          WEBGUI_COMMIT: ${{ github.sha }}
+        run: .\.venv-build\Scripts\python.exe tools/build_webgui.py --component cli --version "$env:WEBGUI_CLI_VERSION" --commit "$env:WEBGUI_COMMIT"
 
       - name: Build CLI executable
         run: .\.venv-build\Scripts\python.exe -m PyInstaller --clean --noconfirm 2RPM.spec
@@ -67,8 +77,8 @@ jobs:
 
       - name: Stage paired executables
         env:
-          WEBGUI_VERSION: ${{ inputs.version }}
-        run: .\.venv-build\Scripts\python.exe tools/stage_webgui.py --version "$env:WEBGUI_VERSION"
+          WEBGUI_GUI_VERSION: ${{ inputs.gui_version }}
+        run: .\.venv-build\Scripts\python.exe tools/stage_webgui.py --version "$env:WEBGUI_GUI_VERSION"
 
       - name: Upload staging artifact
         uses: actions/upload-artifact@v7
