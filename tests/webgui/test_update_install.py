@@ -86,7 +86,25 @@ class FakeExe
         string raw = Environment.GetEnvironmentVariable("FAKE_SLEEP_MS");
         if (args.Length >= 2 && args[0] == "-c")
         {
-            File.WriteAllText(args[1], "started");
+            string lockState = "lock-held";
+            try
+            {
+                string installRoot = Path.GetDirectoryName(
+                    Assembly.GetExecutingAssembly().Location);
+                string lockPath = Path.Combine(
+                    installRoot, ".2rpm-update", "install.lock");
+                using (FileStream probe = new FileStream(
+                    lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite,
+                    FileShare.None))
+                {
+                }
+                lockState = "lock-free";
+            }
+            catch
+            {
+                lockState = "lock-held";
+            }
+            File.WriteAllText(args[1], lockState);
             return 0;
         }
         int sleep;
@@ -758,6 +776,9 @@ def test_start_install_uses_fixed_arguments(fake_exe, tmp_path, monkeypatch):
     assert captured['kwargs']['stdin'] == subprocess.DEVNULL
     assert captured['kwargs']['stdout'] == subprocess.DEVNULL
     assert captured['kwargs']['stderr'] == subprocess.DEVNULL
+    flags = captured['kwargs']['creationflags']
+    assert flags & subprocess.CREATE_NO_WINDOW
+    assert flags & subprocess.CREATE_NEW_PROCESS_GROUP
 
 
 def test_wait_for_ready_stops_when_process_exited(tmp_path):
@@ -809,6 +830,53 @@ def test_wait_for_terminal_reads_terminal_and_exit(tmp_path):
         tmp_path, plan_id, timeout=0.2) is None
 
 
+class _StateWritingProcess:
+    """退出时写入新状态，模拟进程结束前后的状态落盘顺序。"""
+
+    def __init__(self, callback):
+        self._callback = callback
+        self._done = False
+
+    def poll(self):
+        """首次轮询时执行回调并返回已退出。"""
+        if not self._done:
+            self._done = True
+            self._callback()
+        return 1
+
+
+def test_wait_after_process_exit_rereads_state(tmp_path):
+    plan_id = 'f' * 32
+    state = tmp_path / update_install.TRANSACTION_DIR_NAME / plan_id / (
+        'state.ini')
+    state.parent.mkdir(parents=True)
+    state.write_text(
+        f'[State]\ntransaction_id = {plan_id}\nphase = prepared\n',
+        encoding='utf-8')
+
+    def mark_ready():
+        state.write_text(
+            f'[State]\ntransaction_id = {plan_id}\nphase = ready\n',
+            encoding='utf-8')
+
+    assert update_install.wait_for_ready(
+        tmp_path, plan_id, timeout=0.5, interval=0.01,
+        process=_StateWritingProcess(mark_ready)) is True
+
+    state.write_text(
+        f'[State]\ntransaction_id = {plan_id}\nphase = prepared\n',
+        encoding='utf-8')
+
+    def mark_committed():
+        state.write_text(
+            f'[State]\ntransaction_id = {plan_id}\nphase = committed\n',
+            encoding='utf-8')
+
+    assert update_install.wait_for_terminal(
+        tmp_path, plan_id, timeout=0.5, interval=0.01,
+        process=_StateWritingProcess(mark_committed)) == 'committed'
+
+
 @pytest.mark.parametrize('tamper', ('escape', 'duplicate'))
 def test_tampered_plan_paths_are_rejected(
         fake_exe, tmp_path, monkeypatch, tamper):
@@ -839,8 +907,9 @@ def test_tampered_plan_paths_are_rejected(
     assert escape.read_bytes() == b'escape'
 
 
-def test_restart_gui_after_commit(fake_exe, tmp_path, monkeypatch):
-    marker = tmp_path / 'restart.marker'
+@pytest.mark.parametrize('name', ('restart.marker', '带 空格 marker.yaml'))
+def test_restart_gui_after_commit(fake_exe, tmp_path, monkeypatch, name):
+    marker = tmp_path / name
     sandbox = _make_sandbox(
         fake_exe, tmp_path, monkeypatch, ('gui', 'cli'),
         restart_gui=True, config_path=marker)
@@ -852,4 +921,4 @@ def test_restart_gui_after_commit(fake_exe, tmp_path, monkeypatch):
     deadline = time.monotonic() + 10.0
     while not marker.exists() and time.monotonic() < deadline:
         time.sleep(0.05)
-    assert marker.read_text(encoding='utf-8') == 'started'
+    assert marker.read_text(encoding='utf-8') == 'lock-free'

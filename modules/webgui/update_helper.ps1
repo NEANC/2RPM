@@ -410,6 +410,15 @@ try {
             Write-Log 'WARN' ("staged cleanup failed: {0}: {1}" -f [string]$member.component, $_.Exception.Message)
         }
     }
+    # 安装已提交，先释放安装锁再按计划重启 GUI。
+    if ($null -ne $script:LockStream) {
+        try {
+            $script:LockStream.Dispose()
+        } catch {
+            Write-Log 'WARN' ("release install lock failed: {0}" -f $_.Exception.Message)
+        }
+        $script:LockStream = $null
+    }
     if ($plan.restart_gui -eq $true) {
         $guiTarget = $null
         foreach ($member in $members) {
@@ -422,7 +431,8 @@ try {
                 if ([string]::IsNullOrEmpty($configPath)) {
                     Start-Process -FilePath $guiTarget | Out-Null
                 } else {
-                    Start-Process -FilePath $guiTarget -ArgumentList @('-c', $configPath) | Out-Null
+                    $argumentText = '-c ' + (Format-Argument $configPath)
+                    Start-Process -FilePath $guiTarget -ArgumentList $argumentText | Out-Null
                 }
             } catch {
                 Write-Log 'WARN' ("restart gui failed: {0}" -f $_.Exception.Message)

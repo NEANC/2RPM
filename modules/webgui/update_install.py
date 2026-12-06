@@ -556,7 +556,8 @@ def wait_for_ready(install_root, plan_id, *, timeout=30.0, interval=0.05,
         if phase in _FAILED_PHASES:
             return False
         if process is not None and process.poll() is not None:
-            return False
+            phase = _read_state_phase(state_path, plan_id)
+            return phase in _READY_PHASES
         if time.monotonic() >= deadline:
             return False
         time.sleep(interval)
@@ -585,6 +586,9 @@ def wait_for_terminal(install_root, plan_id, *, process=None, timeout=300.0,
         if phase in _TERMINAL_PHASES:
             return phase
         if process is not None and process.poll() is not None:
+            phase = _read_state_phase(state_path, plan_id)
+            if phase in _TERMINAL_PHASES:
+                return phase
             return None
         if time.monotonic() >= deadline:
             return None

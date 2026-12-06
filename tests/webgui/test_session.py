@@ -1088,6 +1088,29 @@ def test_cli_only_installs_without_exit(
     assert cancel.code == 'not_cancellable'
     flow = updater.session.update_flow
     assert flow.downloaded_members() == ()
+    assert flow._temp_dir is None
+    deadline = time.monotonic() + 2.0
+    while not install_stub.terminal_calls and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert install_stub.terminal_calls == [
+        (Path('E:/fake-root'), 'f' * 32)]
+
+
+def test_cli_waiter_posts_terminal_event(
+        updater, install_stub, monkeypatch):
+    monkeypatch.setattr(update_install, 'PRODUCTION_INSTALL_ENABLED', True)
+    _confirm_download(updater, ('cli',))
+    state = updater.wait_phase('installing')
+    install_stub.terminal_result = 'rolled_back'
+
+    install_stub.terminal_gate.set()
+
+    final = updater.wait_phase('failed')
+    assert final['error']['code'] == 'install_rolled_back'
+    assert final['cancellable'] is False
+    assert install_stub.terminal_calls == [
+        (Path('E:/fake-root'), 'f' * 32)]
+    assert state['plan_id'] == final['plan_id']
 
 
 def test_cli_only_gate_disabled_reports(updater, install_stub):
