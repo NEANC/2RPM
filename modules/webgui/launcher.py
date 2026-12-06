@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -_- coding: utf-8 -_-
-"""同目录 CLI 精确配对与独立控制台进程创建。"""
+"""同目录 CLI 组件解析、旧精确配对与独立控制台进程创建。"""
 
 import subprocess
 from dataclasses import dataclass
@@ -17,6 +17,9 @@ _SOURCE_NAMES = frozenset({'python.exe', 'pythonw.exe'})
 _FROZEN_TOOLS = frozenset({'PyInstaller', 'Nuitka'})
 _LOCAL_GUI_NAME = '2RPM-GUI.exe'
 _LOCAL_CLI_NAME = '2RPM.exe'
+_PRODUCT = '2RPM'
+_GUI_COMPONENT = 'gui'
+_CLI_COMPONENT = 'cli'
 
 
 @dataclass(frozen=True)
@@ -60,6 +63,40 @@ def _source_command(executable, project_dir, identity):
     return str(python), str(entry)
 
 
+def _component_command(executable, identity, resource_reader):
+    """按新组件身份解析同目录稳定名 CLI。
+
+    Args:
+        executable: 当前冻结 GUI 入口。
+        identity: GUI 组件构建身份。
+        resource_reader: 读取候选 CLI 身份的函数。
+
+    Returns:
+        tuple[str, ...]: 唯一 CLI 的绝对路径。
+
+    Raises:
+        CliLocationError: 身份、稳定名、目标存在性或目标身份不符合规则。
+    """
+    if identity.tool not in _FROZEN_TOOLS:
+        raise CliLocationError(MISMATCH_IDENTITY)
+    if identity.product != _PRODUCT or identity.component != _GUI_COMPONENT:
+        raise CliLocationError(MISMATCH_IDENTITY)
+    if executable.name != _LOCAL_GUI_NAME:
+        raise CliLocationError(MISSING_CLI)
+    cli = executable.parent / _LOCAL_CLI_NAME
+    if not cli.is_file():
+        raise CliLocationError(MISSING_CLI)
+    target = resource_reader(cli)
+    if target is None:
+        raise CliLocationError(MISSING_IDENTITY)
+    if (target.product != identity.product
+            or target.component != _CLI_COMPONENT
+            or target.architecture != identity.architecture
+            or target.tool not in _FROZEN_TOOLS):
+        raise CliLocationError(MISMATCH_IDENTITY)
+    return (str(cli),)
+
+
 def _frozen_command(executable, identity, resource_reader):
     """按发布名与内嵌身份解析同目录 CLI。
 
@@ -74,6 +111,8 @@ def _frozen_command(executable, identity, resource_reader):
     Raises:
         CliLocationError: 名称、存在性或四字段身份不匹配。
     """
+    if identity.product:
+        return _component_command(executable, identity, resource_reader)
     if identity.tool not in _FROZEN_TOOLS:
         raise CliLocationError(MISMATCH_IDENTITY)
     gui_name, cli_name = release_names(identity.tool, identity.version)

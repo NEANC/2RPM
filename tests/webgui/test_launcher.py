@@ -3,6 +3,7 @@
 """构建身份、精确 CLI 配对与独立控制台创建测试。"""
 
 import dataclasses
+import json
 import platform
 import subprocess
 from pathlib import Path
@@ -29,7 +30,26 @@ def _source_identity():
     Returns:
         BuildIdentity: 版本取现有版本模块的源码身份。
     """
-    return BuildIdentity(VERSION, 'source', platform.machine(), 'source')
+    return BuildIdentity(
+        VERSION, 'source', platform.machine(), 'source', '2RPM', 'gui')
+
+
+def _component_identity(version, component, *, tool='PyInstaller',
+                        architecture='AMD64', commit='a' * 40):
+    """构造新格式组件身份。
+
+    Args:
+        version: 完整版本。
+        component: 组件名，gui 或 cli。
+        tool: 冻结工具名称。
+        architecture: 目标架构。
+        commit: 40 位提交。
+
+    Returns:
+        BuildIdentity: 含 product 与 component 的身份。
+    """
+    return BuildIdentity(
+        version, tool, architecture, commit, '2RPM', component)
 
 
 class _Process:
@@ -97,7 +117,7 @@ def test_frozen_rejects_missing_cli(tmp_path):
 
 @pytest.mark.parametrize(
     'field', ('version', 'tool', 'architecture', 'commit'))
-def test_frozen_rejects_any_identity_difference(tmp_path, field):
+def test_legacy_frozen_rejects_any_identity_difference(tmp_path, field):
     tool = 'PyInstaller'
     tag = 'v4.0.0'
     gui = tmp_path / f'2RPM-GUI-{tool}-{tag}.exe'
@@ -138,6 +158,105 @@ def test_frozen_does_not_search_path(tmp_path, monkeypatch):
         resolve_cli_command(
             gui, True, tmp_path, identity,
             resource_reader=lambda _path: identity)
+
+
+@pytest.mark.parametrize('tool', ('PyInstaller', 'Nuitka'))
+def test_component_frozen_accepts_independent_cli_metadata(tmp_path, tool):
+    gui = tmp_path / '2RPM-GUI.exe'
+    gui.touch()
+    cli = tmp_path / '2RPM.exe'
+    cli.touch()
+    identity = _component_identity(
+        'v4.0.1', 'gui', tool='PyInstaller', commit='a' * 40)
+    target = _component_identity(
+        'v4.0.2', 'cli', tool=tool, commit='b' * 40)
+
+    command = resolve_cli_command(
+        gui, True, tmp_path, identity,
+        resource_reader=lambda _path: target)
+
+    assert command == (str(cli.resolve()),)
+
+
+@pytest.mark.parametrize('change', (
+    {'product': 'Other'},
+    {'component': 'cli'},
+    {'tool': 'Manual'},
+))
+def test_component_frozen_rejects_wrong_gui_identity(tmp_path, change):
+    (tmp_path / '2RPM-GUI.exe').touch()
+    (tmp_path / '2RPM.exe').touch()
+    identity = dataclasses.replace(
+        _component_identity('v4.0.1', 'gui'), **change)
+
+    with pytest.raises(CliLocationError):
+        resolve_cli_command(
+            tmp_path / '2RPM-GUI.exe', True, tmp_path, identity,
+            resource_reader=lambda _path: _component_identity(
+                'v4.0.2', 'cli'))
+
+
+@pytest.mark.parametrize('change', (
+    {'product': 'Other'},
+    {'component': 'gui'},
+    {'architecture': 'ARM64'},
+    {'tool': 'Manual'},
+))
+def test_component_frozen_rejects_wrong_cli_identity(tmp_path, change):
+    (tmp_path / '2RPM-GUI.exe').touch()
+    (tmp_path / '2RPM.exe').touch()
+    identity = _component_identity('v4.0.1', 'gui')
+    target = dataclasses.replace(
+        _component_identity('v4.0.2', 'cli'), **change)
+
+    with pytest.raises(CliLocationError):
+        resolve_cli_command(
+            tmp_path / '2RPM-GUI.exe', True, tmp_path, identity,
+            resource_reader=lambda _path: target)
+
+
+def test_component_frozen_rejects_missing_target(tmp_path):
+    (tmp_path / '2RPM-GUI.exe').touch()
+
+    with pytest.raises(CliLocationError):
+        resolve_cli_command(
+            tmp_path / '2RPM-GUI.exe', True, tmp_path,
+            _component_identity('v4.0.1', 'gui'),
+            resource_reader=lambda _path: _component_identity('v4.0.2', 'cli'))
+
+
+def test_component_frozen_rejects_missing_target_identity(tmp_path):
+    (tmp_path / '2RPM-GUI.exe').touch()
+    (tmp_path / '2RPM.exe').touch()
+
+    with pytest.raises(CliLocationError):
+        resolve_cli_command(
+            tmp_path / '2RPM-GUI.exe', True, tmp_path,
+            _component_identity('v4.0.1', 'gui'),
+            resource_reader=lambda _path: None)
+
+
+def test_component_frozen_rejects_unstable_gui_name(tmp_path):
+    renamed = tmp_path / '2RPM-GUI-PyInstaller-v4.0.1.exe'
+    renamed.touch()
+    (tmp_path / '2RPM-PyInstaller-v4.0.1.exe').touch()
+    (tmp_path / '2RPM.exe').touch()
+
+    with pytest.raises(CliLocationError):
+        resolve_cli_command(
+            renamed, True, tmp_path, _component_identity('v4.0.1', 'gui'),
+            resource_reader=lambda _path: _component_identity('v4.0.2', 'cli'))
+
+
+def test_component_frozen_does_not_accept_versioned_cli(tmp_path):
+    (tmp_path / '2RPM-GUI.exe').touch()
+    (tmp_path / '2RPM-PyInstaller-v4.0.1.exe').touch()
+
+    with pytest.raises(CliLocationError):
+        resolve_cli_command(
+            tmp_path / '2RPM-GUI.exe', True, tmp_path,
+            _component_identity('v4.0.1', 'gui'),
+            resource_reader=lambda _path: _component_identity('v4.0.2', 'cli'))
 
 
 def test_source_pythonw_resolves_sibling_python(tmp_path):
@@ -224,9 +343,14 @@ def test_release_names_use_tool_and_version():
 
 
 def test_identity_json_round_trip():
-    identity = BuildIdentity('v4.0.0-rc.1', 'Nuitka', 'AMD64', 'b' * 40)
+    identity = _component_identity('v4.0.0-rc.1', 'cli', tool='Nuitka',
+                                   commit='b' * 40)
 
-    assert identity_from_json(identity_to_json(identity)) == identity
+    text = identity_to_json(identity)
+
+    assert identity_from_json(text) == identity
+    assert set(json.loads(text)) == {
+        'version', 'tool', 'architecture', 'commit', 'product', 'component'}
 
 
 @pytest.mark.parametrize('text', (
@@ -243,6 +367,12 @@ def test_identity_json_round_trip():
     ' "commit": "abc"}',
     '{"version": "v4.0.0", "tool": "source", "architecture": "AMD64",'
     ' "commit": "abc", "extra": "x"}',
+    '{"version": "v4.0.0", "tool": "source", "architecture": "AMD64",'
+    ' "commit": "abc", "product": "2RPM"}',
+    '{"version": "v4.0.0", "tool": "source", "architecture": "AMD64",'
+    ' "commit": "abc", "product": "", "component": "gui"}',
+    '{"version": "v4.0.0", "tool": "source", "architecture": "AMD64",'
+    ' "commit": "abc", "product": "2RPM", "component": ""}',
 ))
 def test_identity_json_rejects_invalid_text(text):
     assert identity_from_json(text) is None
@@ -250,7 +380,7 @@ def test_identity_json_rejects_invalid_text(text):
 
 def test_current_identity_source_mode():
     assert current_identity(frozen=False) == BuildIdentity(
-        VERSION, 'source', platform.machine(), 'source')
+        VERSION, 'source', platform.machine(), 'source', '2RPM', 'gui')
 
 
 def test_current_identity_frozen_reads_resource(monkeypatch, tmp_path):

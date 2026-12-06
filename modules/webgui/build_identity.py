@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -_- coding: utf-8 -_-
-"""GUI 构建身份：四字段标识、发布名与 PE 资源读取。"""
+"""GUI 组件构建身份：字段标识、发布名与 PE 资源读取。"""
 
 import ctypes
 import json
@@ -20,16 +20,20 @@ _LOAD_LIBRARY_AS_DATAFILE = 0x00000002
 _LOAD_LIBRARY_AS_IMAGE_RESOURCE = 0x00000020
 
 _FIELDS = ('version', 'tool', 'architecture', 'commit')
+_COMPONENT_FIELDS = ('version', 'tool', 'architecture', 'commit',
+                     'product', 'component')
 
 
 @dataclass(frozen=True)
 class BuildIdentity:
-    """构建身份；四字段任一不同都视为不同的构建。"""
+    """组件构建身份；旧构建只含前四字段，product 与 component 为空。"""
 
     version: str
     tool: str
     architecture: str
     commit: str
+    product: str = ''
+    component: str = ''
 
 
 def release_names(tool, version):
@@ -53,15 +57,15 @@ def identity_to_json(identity):
         identity: 构建身份。
 
     Returns:
-        str: 仅含四个身份字段的 JSON 文本。
+        str: 含六个身份字段的 JSON 文本。
     """
     return json.dumps(
-        {name: getattr(identity, name) for name in _FIELDS},
+        {name: getattr(identity, name) for name in _COMPONENT_FIELDS},
         ensure_ascii=False, sort_keys=True, separators=(',', ':'))
 
 
 def identity_from_json(text):
-    """严格解析四字段构建身份；任何不合法内容返回 None。
+    """严格解析四字段旧身份或六字段组件身份；其他内容返回 None。
 
     Args:
         text: UTF-8 JSON 文本。
@@ -73,15 +77,20 @@ def identity_from_json(text):
         data = json.loads(text)
     except (TypeError, ValueError):
         return None
-    if not isinstance(data, dict) or set(data) != set(_FIELDS):
+    if not isinstance(data, dict):
         return None
-    values = {}
-    for name in _FIELDS:
+    keys = set(data)
+    if keys == set(_FIELDS):
+        names = _FIELDS
+    elif keys == set(_COMPONENT_FIELDS):
+        names = _COMPONENT_FIELDS
+    else:
+        return None
+    for name in names:
         value = data[name]
         if type(value) is not str or not value:
             return None
-        values[name] = value
-    return BuildIdentity(**values)
+    return BuildIdentity(**{name: data[name] for name in names})
 
 
 def _load_library(kernel32, path):
@@ -223,7 +232,7 @@ def read_identity_resource(path):
     """读取候选程序内嵌的构建身份；失败一律返回 None。
 
     先读取任务 12 约定的 RT_RCDATA 资源，再读取版本资源中的身份串，
-    两条路径都要求严格四字段 JSON。
+    两条路径都要求严格四字段旧身份或六字段组件身份 JSON。
 
     Args:
         path: 候选程序路径。
@@ -259,6 +268,7 @@ def current_identity(*, frozen, executable=None):
         BuildIdentity | None: 源码身份或内嵌身份；缺失时为 None。
     """
     if not frozen:
-        return BuildIdentity(VERSION, 'source', platform.machine(), 'source')
+        return BuildIdentity(
+            VERSION, 'source', platform.machine(), 'source', '2RPM', 'gui')
     target = Path(sys.executable) if executable is None else Path(executable)
     return read_identity_resource(target)
