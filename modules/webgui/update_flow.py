@@ -31,13 +31,14 @@ PHASE_DOWNLOADING = 'downloading'
 PHASE_VERIFYING = 'verifying'
 PHASE_READY = 'ready'
 PHASE_INSTALLING = 'installing'
+PHASE_INSTALLED = 'installed'
 PHASE_CANCELLING = 'cancelling'
 PHASE_CANCELLED = 'cancelled'
 PHASE_FAILED = 'failed'
 
 _BUSY_PHASES = frozenset({
     PHASE_CHECKING, PHASE_REVALIDATING, PHASE_DOWNLOADING, PHASE_VERIFYING,
-    PHASE_INSTALLING, PHASE_CANCELLING})
+    PHASE_INSTALLING, PHASE_INSTALLED, PHASE_CANCELLING})
 _CANCELLABLE_PHASES = frozenset({
     PHASE_CONFIRMING, PHASE_REVALIDATING, PHASE_DOWNLOADING, PHASE_VERIFYING,
     PHASE_READY})
@@ -52,6 +53,8 @@ ERROR_MESSAGES = {
     'download_failed': '下载或校验失败，请重试。',
     'install_failed': '安装未能完成，请稍后重试。',
     'install_disabled': '自动安装尚未启用，请稍后手动更新。',
+    'install_rolled_back': '安装未能完成，已恢复旧版本。',
+    'install_recovery_required': '安装恢复未完成，请稍后重试或联系支持。',
 }
 
 
@@ -186,6 +189,16 @@ class UpdateDownloadCancelled(UpdateEvent):
     def __init__(self, generation, plan_id, directory):
         super().__init__(generation, plan_id)
         self.directory = directory
+
+
+class UpdateInstallFinished(UpdateEvent):
+    """CLI 安装等待线程投递的终态事件。"""
+
+    __slots__ = ('terminal_phase',)
+
+    def __init__(self, generation, plan_id, terminal_phase):
+        super().__init__(generation, plan_id)
+        self.terminal_phase = terminal_phase
 
 
 class UpdateFlow:
@@ -451,15 +464,18 @@ class UpdateFlow:
         self._phase = PHASE_INSTALLING
         self._cancellable = False
         self._downloaded = {}
+        self._cleanup()
 
-    def mark_install_error(self, code):
-        """记录安装交接失败并关闭取消入口。
+    def fail_install(self, code):
+        """记录安装失败并清理下载成员与临时目录。
 
         Args:
-            code: 稳定错误码，install_failed 或 install_disabled。
+            code: 稳定错误码。
         """
         self._phase = PHASE_FAILED
         self._cancellable = False
+        self._downloaded = {}
+        self._cleanup()
         self._set_error(code)
 
     def selected_components(self):
@@ -513,6 +529,8 @@ class UpdateFlow:
             return self._apply_download_failed(event)
         if isinstance(event, UpdateDownloadCancelled):
             return self._apply_download_cancelled(event)
+        if isinstance(event, UpdateInstallFinished):
+            return self._apply_install_finished(event)
         return False
 
     def _check_worker(self, generation, local_versions, allow_prerelease):
@@ -741,6 +759,36 @@ class UpdateFlow:
         self._cleanup(event.directory)
         self._reset_plan()
         self._phase = PHASE_CANCELLED
+        return True
+
+    def _apply_install_finished(self, event):
+        """应用 CLI 安装终态，映射为 installed 或稳定安装错误码。
+
+        Args:
+            event: 安装等待线程投递的终态事件。
+
+        Returns:
+            bool: 代次、计划与阶段均匹配时为 True。
+        """
+        if self._phase != PHASE_INSTALLING:
+            return False
+        if event.plan_id != self._plan_id:
+            return False
+        terminal = event.terminal_phase
+        if terminal == 'committed':
+            self._phase = PHASE_INSTALLED
+            self._cancellable = False
+            self._error = None
+            return True
+        self._phase = PHASE_FAILED
+        self._cancellable = False
+        if terminal == 'rolled_back':
+            code = 'install_rolled_back'
+        elif terminal == 'recovery_required':
+            code = 'install_recovery_required'
+        else:
+            code = 'install_failed'
+        self._set_error(code)
         return True
 
     def _candidates_match(self, selected, fresh):

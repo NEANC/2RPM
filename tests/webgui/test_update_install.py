@@ -8,6 +8,7 @@ import os
 import re
 import stat
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -83,6 +84,11 @@ class FakeExe
             return 0;
         }
         string raw = Environment.GetEnvironmentVariable("FAKE_SLEEP_MS");
+        if (args.Length >= 2 && args[0] == "-c")
+        {
+            File.WriteAllText(args[1], "started");
+            return 0;
+        }
         int sleep;
         if (!int.TryParse(raw, out sleep))
         {
@@ -249,7 +255,7 @@ class Sandbox:
 def _make_sandbox(fake_exe, tmp_path, monkeypatch, components, *,
                   install_dir='install', versions=None, force_fail=None,
                   poison=None, initiator=(DEAD_PID, '0'), wait_seconds=120,
-                  restart_gui=False):
+                  restart_gui=False, config_path=None):
     """在临时目录构造旧目标与下载产物并生成安装计划。
 
     Args:
@@ -264,6 +270,7 @@ def _make_sandbox(fake_exe, tmp_path, monkeypatch, components, *,
         initiator: 发起进程 (pid, 创建时间) 替身。
         wait_seconds: 写入计划的 GUI 等待秒数。
         restart_gui: 计划的重启界面标志。
+        config_path: 计划记录的配置路径；None 时使用临时目录默认值。
 
     Returns:
         Sandbox: 已生成计划的沙盒。
@@ -294,7 +301,7 @@ def _make_sandbox(fake_exe, tmp_path, monkeypatch, components, *,
     monkeypatch.setattr(update_install, 'GUI_WAIT_SECONDS', wait_seconds)
     plan = update_install.prepare_install(
         tuple(inputs), restart_gui=restart_gui,
-        config_path=tmp_path / 'config.yaml')
+        config_path=config_path or (tmp_path / 'config.yaml'))
     return Sandbox(plan, targets, downloads)
 
 
@@ -327,6 +334,38 @@ def _invoke_helper(sandbox, *arguments):
          '-ExecutionPolicy', 'Bypass', '-File',
          str(transaction / 'update_helper.ps1'), *arguments],
         cwd=str(transaction), capture_output=True, timeout=60)
+
+
+def _wait_phase(sandbox, phase, timeout=30.0, process=None):
+    """轮询等待 Helper 写入指定状态阶段。
+
+    Args:
+        sandbox: 已生成计划的沙盒。
+        phase: 期望阶段。
+        timeout: 最长等待秒数。
+        process: 可选 Helper 进程；提前退出时立即报错。
+    """
+    deadline = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < deadline:
+        try:
+            last = sandbox.phase()
+        except OSError:
+            last = None
+        if last == phase:
+            return
+        if process is not None and process.poll() is not None:
+            raise AssertionError(f'Helper 提前退出，最后阶段={last}')
+        time.sleep(0.02)
+    raise AssertionError(f'等待 Helper 阶段超时: {phase}，最后阶段={last}')
+
+
+class _ExitedProcess:
+    """模拟已退出的 Helper 进程。"""
+
+    def poll(self):
+        """返回非 None 表示进程已退出。"""
+        return 1
 
 
 @pytest.mark.parametrize('components', [
@@ -380,7 +419,7 @@ def test_backup_failure_keeps_targets(fake_exe, tmp_path, monkeypatch):
 
     assert code != 0
     assert _sha256(sandbox.targets['cli']) == old
-    assert sandbox.phase() == 'prepared'
+    assert sandbox.phase() == 'cancelled'
 
 
 def test_second_member_failure_restores_first(
@@ -635,11 +674,15 @@ def test_wait_for_ready_reads_only_state(tmp_path):
     state = tmp_path / update_install.TRANSACTION_DIR_NAME / plan_id / (
         'state.ini')
     state.parent.mkdir(parents=True)
-    state.write_text('[State]\nphase = prepared\n', encoding='utf-8')
+    state.write_text(
+        f'[State]\ntransaction_id = {plan_id}\nphase = prepared\n',
+        encoding='utf-8')
     assert update_install.wait_for_ready(
         tmp_path, plan_id, timeout=0.2, interval=0.05) is False
 
-    state.write_text('[State]\nphase = ready\n', encoding='utf-8')
+    state.write_text(
+        f'[State]\ntransaction_id = {plan_id}\nphase = ready\n',
+        encoding='utf-8')
     assert update_install.wait_for_ready(
         tmp_path, plan_id, timeout=0.2) is True
 
@@ -659,3 +702,154 @@ def test_helper_script_is_utf8_bom_crlf():
     assert b'\r\n' in data
     assert b'\n' not in data.replace(b'\r\n', b'')
     assert 'function ' in data[3:].decode('utf-8')
+
+
+def test_replace_digest_mismatch_restores_intent(
+        fake_exe, tmp_path, monkeypatch):
+    initiator = subprocess.Popen(
+        [sys.executable, '-c', 'import time; time.sleep(120)'])
+    try:
+        epoch = update_install._process_creation_epoch(initiator.pid)
+        sandbox = _make_sandbox(
+            fake_exe, tmp_path, monkeypatch, ('gui', 'cli'),
+            initiator=(initiator.pid, str(epoch)), wait_seconds=30)
+        old = {name: _sha256(path) for name, path in sandbox.targets.items()}
+        process = update_install.start_install(sandbox.plan)
+        _wait_phase(sandbox, 'ready', timeout=60, process=process)
+        sandbox.member('cli').staged.write_bytes(b'corrupted-after-ready')
+        initiator.terminate()
+        initiator.wait(timeout=10)
+        code = process.wait(timeout=60)
+    finally:
+        if initiator.poll() is None:
+            initiator.kill()
+            initiator.wait(timeout=10)
+
+    assert code == 3
+    assert sandbox.phase() == 'rolled_back'
+    assert _sha256(sandbox.targets['cli']) == old['cli']
+    assert _sha256(sandbox.targets['gui']) == old['gui']
+
+
+def test_start_install_uses_fixed_arguments(fake_exe, tmp_path, monkeypatch):
+    sandbox = _make_sandbox(fake_exe, tmp_path, monkeypatch, ('cli',))
+    captured = {}
+
+    class _DummyProcess:
+        pass
+
+    def fake_popen(arguments, **kwargs):
+        captured['arguments'] = arguments
+        captured['kwargs'] = kwargs
+        return _DummyProcess()
+
+    monkeypatch.setattr(update_install.subprocess, 'Popen', fake_popen)
+
+    process = update_install.start_install(sandbox.plan)
+
+    assert isinstance(process, _DummyProcess)
+    arguments = captured['arguments']
+    assert arguments[1:5] == [
+        '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass']
+    assert arguments[5] == '-File'
+    assert arguments[-4:] == [
+        '-Mode', 'Install', '-TransactionId', sandbox.plan.plan_id]
+    assert captured['kwargs']['cwd'] == str(sandbox.transaction)
+    assert captured['kwargs']['stdin'] == subprocess.DEVNULL
+    assert captured['kwargs']['stdout'] == subprocess.DEVNULL
+    assert captured['kwargs']['stderr'] == subprocess.DEVNULL
+
+
+def test_wait_for_ready_stops_when_process_exited(tmp_path):
+    plan_id = 'b' * 32
+    state = tmp_path / update_install.TRANSACTION_DIR_NAME / plan_id / (
+        'state.ini')
+    state.parent.mkdir(parents=True)
+    state.write_text(
+        f'[State]\ntransaction_id = {plan_id}\nphase = prepared\n',
+        encoding='utf-8')
+    started = time.monotonic()
+
+    assert update_install.wait_for_ready(
+        tmp_path, plan_id, timeout=5.0,
+        process=_ExitedProcess()) is False
+    assert time.monotonic() - started < 2.0
+
+    state.write_text(
+        '[State]\ntransaction_id = ' + 'c' * 32 + '\nphase = ready\n',
+        encoding='utf-8')
+    assert update_install.wait_for_ready(
+        tmp_path, plan_id, timeout=0.2) is False
+
+
+def test_wait_for_terminal_reads_terminal_and_exit(tmp_path):
+    plan_id = 'd' * 32
+    state = tmp_path / update_install.TRANSACTION_DIR_NAME / plan_id / (
+        'state.ini')
+    state.parent.mkdir(parents=True)
+    state.write_text(
+        f'[State]\ntransaction_id = {plan_id}\nphase = committed\n',
+        encoding='utf-8')
+    assert update_install.wait_for_terminal(
+        tmp_path, plan_id, timeout=0.2) == 'committed'
+
+    state.write_text(
+        f'[State]\ntransaction_id = {plan_id}\nphase = prepared\n',
+        encoding='utf-8')
+    started = time.monotonic()
+    assert update_install.wait_for_terminal(
+        tmp_path, plan_id, timeout=5.0,
+        process=_ExitedProcess()) is None
+    assert time.monotonic() - started < 2.0
+
+    state.write_text(
+        '[State]\ntransaction_id = ' + 'e' * 32 + '\nphase = committed\n',
+        encoding='utf-8')
+    assert update_install.wait_for_terminal(
+        tmp_path, plan_id, timeout=0.2) is None
+
+
+@pytest.mark.parametrize('tamper', ('escape', 'duplicate'))
+def test_tampered_plan_paths_are_rejected(
+        fake_exe, tmp_path, monkeypatch, tamper):
+    sandbox = _make_sandbox(fake_exe, tmp_path, monkeypatch, ('cli',))
+    target = sandbox.targets['cli']
+    old = _sha256(target)
+    escape = tmp_path / 'escape.exe'
+    escape.write_bytes(b'escape')
+    plan_path = sandbox.transaction / 'plan.json'
+    payload = json.loads(plan_path.read_text(encoding='utf-8'))
+    if tamper == 'escape':
+        payload['members'][0]['target'] = str(escape)
+    else:
+        payload['members'].append(dict(payload['members'][0]))
+    data = json.dumps(
+        payload, ensure_ascii=False, sort_keys=True,
+        separators=(',', ':')).encode('utf-8')
+    plan_path.write_bytes(data)
+    (sandbox.transaction / 'plan.sha256').write_text(
+        hashlib.sha256(data).hexdigest(), encoding='ascii')
+
+    result = _invoke_helper(
+        sandbox, '-Mode', 'Install', '-TransactionId', sandbox.plan.plan_id)
+
+    assert result.returncode != 0
+    assert not (sandbox.transaction / 'state.ini').exists()
+    assert _sha256(target) == old
+    assert escape.read_bytes() == b'escape'
+
+
+def test_restart_gui_after_commit(fake_exe, tmp_path, monkeypatch):
+    marker = tmp_path / 'restart.marker'
+    sandbox = _make_sandbox(
+        fake_exe, tmp_path, monkeypatch, ('gui', 'cli'),
+        restart_gui=True, config_path=marker)
+
+    code = _run_helper(sandbox)
+
+    assert code == 0
+    assert sandbox.phase() == 'committed'
+    deadline = time.monotonic() + 10.0
+    while not marker.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert marker.read_text(encoding='utf-8') == 'started'

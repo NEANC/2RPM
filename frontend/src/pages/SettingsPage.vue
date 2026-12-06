@@ -67,6 +67,7 @@ const BUSY_PHASES = [
   'downloading',
   'verifying',
   'installing',
+  'installed',
   'cancelling',
 ]
 const CANCELLABLE_PHASES = [
@@ -86,7 +87,15 @@ const UPDATE_MESSAGES: Record<string, string> = {
   no_plan: '更新计划已失效，请重新检查。',
   install_failed: '安装未能完成，请稍后重试。',
   install_disabled: '自动安装尚未启用，请稍后手动更新。',
+  install_rolled_back: '安装未能完成，已恢复旧版本。',
+  install_recovery_required: '安装恢复未完成，请稍后重试或联系支持。',
 }
+
+const INSTALL_FAILURE_CODES = [
+  'install_failed',
+  'install_rolled_back',
+  'install_recovery_required',
+]
 
 const notice = ref('')
 const root = ref<HTMLElement | null>(null)
@@ -123,17 +132,23 @@ const updatePhase = computed(() => update.value?.phase ?? 'idle')
 const confirmation = computed(() => update.value?.confirmation ?? null)
 const progress = computed(() => update.value?.progress ?? null)
 const updateError = computed(() => update.value?.error ?? null)
+const installFailed = computed(() => INSTALL_FAILURE_CODES.includes(
+  updateError.value?.code ?? ''))
 
-const canCheck = computed(() => !BUSY_PHASES.includes(updatePhase.value))
+const canCheck = computed(() => !BUSY_PHASES.includes(updatePhase.value)
+  && !installFailed.value)
 const canCancel = computed(() => CANCELLABLE_PHASES.includes(updatePhase.value)
-  && update.value?.cancellable === true)
+  && update.value?.cancellable === true
+  && !installFailed.value)
 const selectedList = computed<ComponentName[]>(() => COMPONENT_NAMES.filter(
   (name) => selected.value[name] && componentView(name).candidate !== null,
 ))
 const canPrepare = computed(() => updatePhase.value === 'available'
-  && selectedList.value.length > 0)
+  && selectedList.value.length > 0
+  && !installFailed.value)
 const canConfirm = computed(() => updatePhase.value === 'confirming'
-  && Boolean(update.value?.plan_id))
+  && Boolean(update.value?.plan_id)
+  && !installFailed.value)
 
 const showProgress = computed(() => progress.value !== null
   && ['downloading', 'verifying', 'ready'].includes(updatePhase.value))
@@ -406,6 +421,13 @@ useFieldFocus({ page: 'settings', root })
         data-update-status="installing"
       >
         正在安装，请稍后重启界面
+      </p>
+      <p
+        v-else-if="updatePhase === 'installed'"
+        class="hint"
+        data-update-status="installed"
+      >
+        更新完成，请重新启动相应程序
       </p>
       <p
         v-else-if="updatePhase === 'cancelled'"

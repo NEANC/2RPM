@@ -33,6 +33,8 @@ COMPONENT_ORDER = ('cli', 'gui')
 
 _READY_PHASES = frozenset({'ready', 'replacing', 'validating', 'committed'})
 _FAILED_PHASES = frozenset({'cancelled', 'rolled_back', 'recovery_required'})
+_TERMINAL_PHASES = frozenset({
+    'committed', 'rolled_back', 'recovery_required', 'cancelled'})
 _PLAN_ID_LENGTH = 32
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _FILETIME_EPOCH_OFFSET = 116444736000000000
@@ -483,28 +485,54 @@ def start_install(plan):
         raise UpdateInstallError('无法启动安装 Helper') from error
 
 
-def _read_state_phase(state_path):
-    """只读解析 state.ini 的 phase 字段。
+def _read_state(state_path, expected_transaction_id=None):
+    """只读解析 state.ini 的键值。
 
     Args:
         state_path: 状态文件路径。
+        expected_transaction_id: 需要匹配的事务标识。
 
     Returns:
-        str | None: 阶段名；缺失、不可读或无法解析时为 None。
+        dict[str, str] | None: 键值映射；缺失、不可读、无法解析或
+        事务标识不符时为 None。
     """
     try:
         text = Path(state_path).read_text(encoding='utf-8-sig')
     except (OSError, UnicodeDecodeError):
         return None
+    values = {}
     for line in text.splitlines():
         key, separator, value = line.partition('=')
-        if separator and key.strip() == 'phase':
-            phase = value.strip()
-            return phase or None
-    return None
+        if not separator:
+            continue
+        name = key.strip()
+        if name:
+            values.setdefault(name, value.strip())
+    if expected_transaction_id is not None:
+        if values.get('transaction_id') != expected_transaction_id:
+            return None
+    return values
 
 
-def wait_for_ready(install_root, plan_id, *, timeout=30.0, interval=0.05):
+def _read_state_phase(state_path, expected_transaction_id=None):
+    """只读解析 state.ini 的 phase 字段。
+
+    Args:
+        state_path: 状态文件路径。
+        expected_transaction_id: 需要匹配的事务标识。
+
+    Returns:
+        str | None: 阶段名；缺失、不可读、无法解析或标识不符时为 None。
+    """
+    values = _read_state(state_path, expected_transaction_id)
+    if values is None:
+        return None
+    phase = values.get('phase')
+    return phase or None
+
+
+def wait_for_ready(install_root, plan_id, *, timeout=30.0, interval=0.05,
+                   process=None):
     """只读轮询事务状态，等待 Helper 完成备份并写入 ready。
 
     Args:
@@ -512,20 +540,62 @@ def wait_for_ready(install_root, plan_id, *, timeout=30.0, interval=0.05):
         plan_id: 计划标识。
         timeout: 最长等待秒数。
         interval: 轮询间隔秒数。
+        process: 可选 Helper 进程；已退出且未 ready 时立即返回 False。
 
     Returns:
-        bool: 已进入 ready 或更后续阶段时为 True；超时、取消或损坏
-        时为 False；不清理任何证据。
+        bool: 已进入 ready 或更后续阶段时为 True；超时、取消、进程提前
+        退出或状态损坏时为 False；不清理任何证据。
     """
     state_path = (
         Path(install_root) / TRANSACTION_DIR_NAME / plan_id / STATE_NAME)
     deadline = time.monotonic() + timeout
     while True:
-        phase = _read_state_phase(state_path)
+        phase = _read_state_phase(state_path, plan_id)
         if phase in _READY_PHASES:
             return True
         if phase in _FAILED_PHASES:
             return False
+        if process is not None and process.poll() is not None:
+            return False
         if time.monotonic() >= deadline:
             return False
         time.sleep(interval)
+
+
+def wait_for_terminal(install_root, plan_id, *, process=None, timeout=300.0,
+                      interval=0.1):
+    """只读轮询事务终态，供 CLI 安装结果回传。
+
+    Args:
+        install_root: 安装根目录。
+        plan_id: 计划标识。
+        process: 可选 Helper 进程；已退出且无终态时立即返回 None。
+        timeout: 最长等待秒数。
+        interval: 轮询间隔秒数。
+
+    Returns:
+        str | None: committed、rolled_back、recovery_required、cancelled
+        之一；进程提前退出、超时或状态损坏时为 None。
+    """
+    state_path = (
+        Path(install_root) / TRANSACTION_DIR_NAME / plan_id / STATE_NAME)
+    deadline = time.monotonic() + timeout
+    while True:
+        phase = _read_state_phase(state_path, plan_id)
+        if phase in _TERMINAL_PHASES:
+            return phase
+        if process is not None and process.poll() is not None:
+            return None
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(interval)
+
+
+def discard_transaction(install_root, plan_id):
+    """删除指定事务目录及其暂存与备份。
+
+    Args:
+        install_root: 安装根目录。
+        plan_id: 计划标识。
+    """
+    shutil.rmtree(_transaction_dir(install_root, plan_id), ignore_errors=True)

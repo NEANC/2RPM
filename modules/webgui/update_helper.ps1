@@ -132,14 +132,19 @@ function Set-Phase {
 }
 
 function Get-ProcessStartEpoch {
-    # 读取进程创建时间（epoch 秒）；进程不存在或读取失败返回 -1。
+    # 读取进程创建时间（epoch 秒）；不存在返回 -1，存在但读取失败返回 -2。
     param([int]$ProcessId)
+    $process = $null
     try {
         $process = Get-Process -Id $ProcessId -ErrorAction Stop
+    } catch {
+        return -1
+    }
+    try {
         $offset = [System.DateTimeOffset]$process.StartTime
         return [long]$offset.ToUnixTimeSeconds()
     } catch {
-        return -1
+        return -2
     }
 }
 
@@ -156,8 +161,10 @@ function Wait-InitiatorExit {
     $deadline = (Get-Date).AddSeconds($waitSeconds)
     while ((Get-Date) -lt $deadline) {
         $epoch = Get-ProcessStartEpoch -ProcessId $initiatorPid
-        if ($epoch -lt 0) { return $true }
-        if ([math]::Abs($epoch - $expected) -gt 2) { return $true }
+        if ($epoch -eq -1) { return $true }
+        if ($epoch -ne -2) {
+            if ([math]::Abs($epoch - $expected) -gt 2) { return $true }
+        }
         Start-Sleep -Milliseconds 200
     }
     return $false
@@ -201,15 +208,25 @@ function Invoke-Rollback {
     [array]::Reverse($reversed)
     foreach ($member in $reversed) {
         $component = [string]$member.component
-        if (-not $script:MemberState[$component]['replace_done']) { continue }
+        if (-not $script:MemberState[$component]['replace_intent']) { continue }
         try {
             $backup = [string]$member.backup
-            if (-not (Test-Path -LiteralPath $backup -PathType Leaf)) {
-                throw 'backup missing'
+            $targetPath = [string]$member.target
+            $oldDigest = ([string]$member.old_sha256).ToLowerInvariant()
+            $currentDigest = ''
+            try {
+                $currentDigest = Get-SHA256File $targetPath
+            } catch {
+                $currentDigest = ''
             }
-            [System.IO.File]::Copy($backup, [string]$member.target, $true)
-            $actual = Get-SHA256File ([string]$member.target)
-            if ($actual -ne ([string]$member.old_sha256).ToLowerInvariant()) {
+            if ($currentDigest -ne $oldDigest) {
+                if (-not (Test-Path -LiteralPath $backup -PathType Leaf)) {
+                    throw 'backup missing'
+                }
+                [System.IO.File]::Copy($backup, $targetPath, $true)
+                $currentDigest = Get-SHA256File $targetPath
+            }
+            if ($currentDigest -ne $oldDigest) {
                 throw 'restored digest mismatch'
             }
         } catch {
@@ -250,14 +267,22 @@ $transactionRoot = Join-Path $installRoot '.2rpm-update'
 if (-not (Test-Path -LiteralPath $transactionRoot -PathType Container)) { exit 10 }
 
 $orderMap = @{ 'cli' = 0; 'gui' = 1 }
+$stableNames = @{ 'cli' = '2RPM.exe'; 'gui' = '2RPM-GUI.exe' }
 $members = @(@($plan.members) | Sort-Object { $orderMap[[string]$_.component] })
 if ($members.Count -eq 0) { exit 10 }
+if ((Split-Path -Leaf (Split-Path -Parent $script:TransactionDir)) -ne '.2rpm-update') { exit 10 }
+if ((Split-Path -Parent (Split-Path -Parent $script:TransactionDir)) -ne $installRoot) { exit 10 }
+$seenComponents = @{}
 foreach ($member in $members) {
     $component = [string]$member.component
     if ($component -ne 'cli' -and $component -ne 'gui') { exit 10 }
+    if ($seenComponents.ContainsKey($component)) { exit 10 }
+    $seenComponents[$component] = $true
     if ((Split-Path -Parent ([string]$member.staged)) -ne $script:TransactionDir) { exit 10 }
     if ((Split-Path -Parent ([string]$member.backup)) -ne $script:TransactionDir) { exit 10 }
-    if ((Split-Path -Parent ([string]$member.target)) -ne $installRoot) { exit 10 }
+    $targetPath = [string]$member.target
+    if ((Split-Path -Parent $targetPath) -ne $installRoot) { exit 10 }
+    if ((Split-Path -Leaf $targetPath) -ne $stableNames[$component]) { exit 10 }
 }
 
 # 取得安装目录级排他锁；失败即退出且不改目标。
@@ -317,6 +342,7 @@ try {
             }
         } catch {
             Write-Log 'ERROR' ("backup failed: {0}: {1}" -f $component, $_.Exception.Message)
+            Set-Phase 'cancelled'
             exit 5
         }
         $script:MemberState[$component]['backup_verified'] = $true
@@ -382,6 +408,25 @@ try {
             }
         } catch {
             Write-Log 'WARN' ("staged cleanup failed: {0}: {1}" -f [string]$member.component, $_.Exception.Message)
+        }
+    }
+    if ($plan.restart_gui -eq $true) {
+        $guiTarget = $null
+        foreach ($member in $members) {
+            if ([string]$member.component -eq 'gui') { $guiTarget = [string]$member.target }
+        }
+        if ($null -ne $guiTarget) {
+            try {
+                $configPath = ''
+                if ($null -ne $plan.config_path) { $configPath = [string]$plan.config_path }
+                if ([string]::IsNullOrEmpty($configPath)) {
+                    Start-Process -FilePath $guiTarget | Out-Null
+                } else {
+                    Start-Process -FilePath $guiTarget -ArgumentList @('-c', $configPath) | Out-Null
+                }
+            } catch {
+                Write-Log 'WARN' ("restart gui failed: {0}" -f $_.Exception.Message)
+            }
         }
     }
     exit 0

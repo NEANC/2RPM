@@ -6,6 +6,7 @@ import copy
 import ntpath
 import secrets
 import sys
+import threading
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -52,6 +53,7 @@ from modules.webgui.update_flow import PHASE_REVALIDATING
 from modules.webgui.update_flow import PHASE_VERIFYING
 from modules.webgui.update_flow import UpdateDownloadFinished
 from modules.webgui.update_flow import UpdateFlow
+from modules.webgui.update_flow import UpdateInstallFinished
 
 
 _FILE_ACTIONS = frozenset({'save_as', 'new', 'open'})
@@ -1034,7 +1036,7 @@ class Session:
         if not self._update_flow.downloaded_members():
             return True
         if not update_install.PRODUCTION_INSTALL_ENABLED:
-            self._update_flow.mark_install_error('install_disabled')
+            self._update_flow.fail_install('install_disabled')
             self._state_version += 1
             return True
         return self._start_update_install(exit_gui=True)
@@ -1065,12 +1067,12 @@ class Session:
             bool: 允许继续时为 True；失败需保留窗口时为 False。
         """
         if not update_install.PRODUCTION_INSTALL_ENABLED:
-            self._update_flow.mark_install_error('install_disabled')
+            self._update_flow.fail_install('install_disabled')
             self._state_version += 1
             return False
         members = self._update_flow.downloaded_members()
         if not members:
-            self._update_flow.mark_install_error('install_failed')
+            self._update_flow.fail_install('install_failed')
             self._state_version += 1
             return False
         inputs = tuple(
@@ -1081,21 +1083,62 @@ class Session:
                 inputs,
                 restart_gui=self._update_flow.restart_gui,
                 config_path=self._config_path())
-            self._update_flow.mark_handed_off()
-            self._state_version += 1
-            update_install.start_install(plan)
-            if exit_gui and not update_install.wait_for_ready(
-                    plan.install_root, plan.plan_id):
-                self._update_flow.mark_install_error('install_failed')
-                self._state_version += 1
-                return False
         except Exception:
-            self._update_flow.mark_install_error('install_failed')
+            self._update_flow.fail_install('install_failed')
+            self._state_version += 1
+            return False
+        state = self._update_flow.state()
+        generation = state['generation']
+        flow_plan_id = state['plan_id']
+        self._update_flow.mark_handed_off()
+        self._state_version += 1
+        try:
+            process = update_install.start_install(plan)
+        except Exception:
+            update_install.discard_transaction(plan.install_root, plan.plan_id)
+            self._update_flow.fail_install('install_failed')
+            self._state_version += 1
+            return False
+        if exit_gui and not update_install.wait_for_ready(
+                plan.install_root, plan.plan_id, process=process):
+            self._update_flow.fail_install('install_failed')
             self._state_version += 1
             return False
         self._update_flow.mark_installing()
         self._state_version += 1
+        if not exit_gui and flow_plan_id is not None:
+            self._start_install_waiter(
+                generation, flow_plan_id, plan, process)
         return True
+
+    def _start_install_waiter(self, generation, plan_id, plan, process):
+        """启动后台线程等待 CLI 安装终态，避免阻塞消费者线程。
+
+        Args:
+            generation: 当前更新代次。
+            plan_id: 状态机计划标识。
+            plan: 安装计划。
+            process: 已启动的 Helper 进程。
+        """
+        thread = threading.Thread(
+            target=self._await_install_terminal,
+            args=(generation, plan_id, plan, process),
+            name='webgui-install-wait', daemon=True)
+        thread.start()
+
+    def _await_install_terminal(self, generation, plan_id, plan, process):
+        """后台只读等待安装终态并投递回调度器。
+
+        Args:
+            generation: 当前更新代次。
+            plan_id: 状态机计划标识。
+            plan: 安装计划。
+            process: 已启动的 Helper 进程。
+        """
+        terminal = update_install.wait_for_terminal(
+            plan.install_root, plan.plan_id, process=process)
+        self._update_flow.post_event(
+            UpdateInstallFinished(generation, plan_id, terminal))
 
     def _install_root(self):
         """返回安装目录：冻结时取当前 EXE 目录，源码取程序目录。

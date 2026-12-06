@@ -388,6 +388,54 @@ describe('设置页', () => {
     expect(page.text()).not.toContain('更新成功')
   })
 
+  it('安装完成提示重启并禁用全部更新按钮', async () => {
+    const { wrapper } = await mountApp({
+      state: makeState({
+        update: makeUpdate({
+          generation: 1,
+          plan_id: 'f'.repeat(32),
+          phase: 'installed',
+          cancellable: false,
+        }),
+      }),
+    })
+    await wrapper.find('button[data-page="settings"]').trigger('click')
+    await settle()
+    const page = wrapper.find('[data-page-root="settings"]')
+
+    expect(page.text()).toContain('更新完成，请重新启动相应程序')
+    for (const name of ['check', 'prepare', 'confirm', 'cancel']) {
+      expect(page.find(`button[data-update="${name}"]`).attributes('disabled'))
+        .toBeDefined()
+    }
+    expect(page.text()).not.toContain('更新成功')
+  })
+
+  it('安装失败终态展示错误并禁用全部更新按钮', async () => {
+    const { wrapper } = await mountApp({
+      state: makeState({
+        update: makeUpdate({
+          generation: 1,
+          plan_id: 'f'.repeat(32),
+          phase: 'failed',
+          error: {
+            code: 'install_rolled_back',
+            message: '安装未能完成，已恢复旧版本。',
+          },
+        }),
+      }),
+    })
+    await wrapper.find('button[data-page="settings"]').trigger('click')
+    await settle()
+    const page = wrapper.find('[data-page-root="settings"]')
+
+    expect(page.text()).toContain('安装未能完成，已恢复旧版本。')
+    for (const name of ['check', 'prepare', 'confirm', 'cancel']) {
+      expect(page.find(`button[data-update="${name}"]`).attributes('disabled'))
+        .toBeDefined()
+    }
+  })
+
   it('取消按钮按可取消字段发送计划标识', async () => {
     const plan = 'd'.repeat(32)
     const { wrapper, calls } = await mountApp({

@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import os
 import re
 import shutil
@@ -21,6 +22,7 @@ from modules.webgui.session import Session
 from modules.webgui.update_catalog import Candidate
 from modules.webgui.update_flow import UpdateChecked
 from modules.webgui.update_flow import UpdateDownloadFinished
+from modules.webgui.update_flow import UpdateInstallFinished
 from modules.webgui.update_flow import UpdateProgress
 
 
@@ -193,6 +195,13 @@ def _candidate(component, version='v4.0.1', *, size=10, sha256='a' * 64,
         sha256=sha256,
         prerelease=False,
     )
+
+
+def _download_candidate(component, data=b'x' * 10):
+    """构造与下载替身写入字节完全匹配的候选。"""
+    return _candidate(
+        component, size=len(data),
+        sha256=hashlib.sha256(data).hexdigest())
 
 
 class _FetchStub:
@@ -881,11 +890,14 @@ def test_allow_prerelease_reaches_find_after_change(updater):
 
 
 class _InstallStub:
-    """记录安装交接调用顺序，并可配置 ready 结果。"""
+    """记录安装交接调用顺序，并可配置 ready 与终态等待。"""
 
     def __init__(self):
         self.events = []
         self.ready = True
+        self.terminal_result = 'committed'
+        self.terminal_gate = threading.Event()
+        self.terminal_calls = []
 
     def prepare(self, inputs, *, restart_gui, config_path):
         """记录安装计划输入并返回固定计划替身。"""
@@ -896,13 +908,20 @@ class _InstallStub:
     def start(self, plan):
         """记录 Helper 启动并返回进程替身。"""
         self.events.append(('start', plan))
-        return SimpleNamespace(pid=1)
+        return SimpleNamespace(pid=1, poll=lambda: None)
 
     def wait_for_ready(self, install_root, plan_id, *, timeout=30.0,
-                       interval=0.05):
+                       interval=0.05, process=None):
         """记录 ready 轮询并返回预设结果。"""
         self.events.append(('wait', install_root, plan_id))
         return self.ready
+
+    def wait_terminal(self, install_root, plan_id, *, process=None,
+                      timeout=300.0, interval=0.1):
+        """阻塞到用例放行后返回预设终态。"""
+        self.terminal_calls.append((install_root, plan_id))
+        self.terminal_gate.wait(5.0)
+        return self.terminal_result
 
 
 @pytest.fixture
@@ -913,7 +932,12 @@ def install_stub(monkeypatch):
     monkeypatch.setattr(update_install, 'start_install', stub.start)
     monkeypatch.setattr(
         update_install, 'wait_for_ready', stub.wait_for_ready)
-    return stub
+    monkeypatch.setattr(
+        update_install, 'wait_for_terminal', stub.wait_terminal)
+    try:
+        yield stub
+    finally:
+        stub.terminal_gate.set()
 
 
 def _make_dirty(updater):
@@ -1074,3 +1098,124 @@ def test_cli_only_gate_disabled_reports(updater, install_stub):
     assert state['error']['code'] == 'install_disabled'
     assert install_stub.events == []
     assert updater.session.exit_requested is False
+
+
+def test_start_install_failure_removes_transaction(updater, monkeypatch):
+    monkeypatch.setattr(update_install, 'PRODUCTION_INSTALL_ENABLED', True)
+    target = updater.session.program_dir / '2RPM.exe'
+    target.write_bytes(b'old-binary')
+    real_prepare = update_install.prepare_install
+    captured = {}
+
+    def prepare(inputs, **kwargs):
+        plan = real_prepare(inputs, **kwargs)
+        captured['plan'] = plan
+        return plan
+
+    def fail(_plan):
+        raise update_install.UpdateInstallError('boom')
+
+    monkeypatch.setattr(update_install, 'prepare_install', prepare)
+    monkeypatch.setattr(update_install, 'start_install', fail)
+    updater.find.result = {'cli': _download_candidate('cli')}
+    reply = updater.action('check_updates')
+    assert reply.status == 'ok'
+    update = updater.wait_phase('available')
+    plan = updater.prepare(update, ('cli',))
+    updater.action('confirm_update', {
+        'plan_id': plan, 'generation': update['generation']})
+
+    state = updater.wait_phase('failed')
+
+    assert state['error']['code'] == 'install_failed'
+    transaction = (
+        captured['plan'].install_root / update_install.TRANSACTION_DIR_NAME /
+        captured['plan'].plan_id)
+    assert not transaction.exists()
+    flow = updater.session.update_flow
+    assert flow.downloaded_members() == ()
+    assert flow._temp_dir is None
+    assert updater.session.exit_requested is False
+
+
+def test_wait_ready_failure_clears_members_without_discard(
+        updater, install_stub, monkeypatch):
+    monkeypatch.setattr(update_install, 'PRODUCTION_INSTALL_ENABLED', True)
+    discarded = []
+    monkeypatch.setattr(
+        update_install, 'discard_transaction',
+        lambda *args: discarded.append(args))
+    install_stub.ready = False
+    _make_dirty(updater)
+    _confirm_download(updater, ('gui',))
+    transaction = _wait_transaction(updater)
+
+    reply = _answer_close(updater, transaction, 'discard')
+
+    assert reply.status == 'ok'
+    assert discarded == []
+    assert updater.session.exit_requested is False
+    final = updater.update()
+    assert final['phase'] == 'failed'
+    assert final['error']['code'] == 'install_failed'
+    flow = updater.session.update_flow
+    assert flow.downloaded_members() == ()
+    assert flow._temp_dir is None
+
+
+@pytest.mark.parametrize(('terminal', 'phase', 'code'), [
+    ('committed', 'installed', None),
+    ('rolled_back', 'failed', 'install_rolled_back'),
+    ('recovery_required', 'failed', 'install_recovery_required'),
+    ('cancelled', 'failed', 'install_failed'),
+    (None, 'failed', 'install_failed'),
+])
+def test_cli_terminal_mapping(
+        updater, install_stub, monkeypatch, terminal, phase, code):
+    monkeypatch.setattr(update_install, 'PRODUCTION_INSTALL_ENABLED', True)
+    _confirm_download(updater, ('cli',))
+    state = updater.wait_phase('installing')
+    plan_id = state['plan_id']
+
+    updater.dispatcher.post(UpdateInstallFinished(
+        state['generation'], plan_id, terminal))
+
+    final = updater.update()
+    assert final['phase'] == phase
+    assert final['cancellable'] is False
+    assert final['plan_id'] == plan_id
+    if code is None:
+        assert final['error'] is None
+    else:
+        assert final['error']['code'] == code
+
+
+def test_install_finished_stale_events_are_dropped(
+        updater, install_stub, monkeypatch):
+    monkeypatch.setattr(update_install, 'PRODUCTION_INSTALL_ENABLED', True)
+    _confirm_download(updater, ('cli',))
+    state = updater.wait_phase('installing')
+
+    updater.dispatcher.post(UpdateInstallFinished(
+        state['generation'] - 1, state['plan_id'], 'committed'))
+    updater.dispatcher.post(UpdateInstallFinished(
+        state['generation'], 'f' * 32, 'committed'))
+
+    assert updater.update()['phase'] == 'installing'
+
+
+def test_installed_blocks_new_check_and_cancel(
+        updater, install_stub, monkeypatch):
+    monkeypatch.setattr(update_install, 'PRODUCTION_INSTALL_ENABLED', True)
+    _confirm_download(updater, ('cli',))
+    state = updater.wait_phase('installing')
+    plan_id = state['plan_id']
+    updater.dispatcher.post(UpdateInstallFinished(
+        state['generation'], plan_id, 'committed'))
+    assert updater.update()['phase'] == 'installed'
+
+    check = updater.action('check_updates')
+    cancel = updater.action('cancel_update', {'plan_id': plan_id})
+
+    assert check.code == 'busy'
+    assert cancel.code == 'not_cancellable'
