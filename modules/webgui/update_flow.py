@@ -30,13 +30,14 @@ PHASE_REVALIDATING = 'revalidating'
 PHASE_DOWNLOADING = 'downloading'
 PHASE_VERIFYING = 'verifying'
 PHASE_READY = 'ready'
+PHASE_INSTALLING = 'installing'
 PHASE_CANCELLING = 'cancelling'
 PHASE_CANCELLED = 'cancelled'
 PHASE_FAILED = 'failed'
 
 _BUSY_PHASES = frozenset({
     PHASE_CHECKING, PHASE_REVALIDATING, PHASE_DOWNLOADING, PHASE_VERIFYING,
-    PHASE_CANCELLING})
+    PHASE_INSTALLING, PHASE_CANCELLING})
 _CANCELLABLE_PHASES = frozenset({
     PHASE_CONFIRMING, PHASE_REVALIDATING, PHASE_DOWNLOADING, PHASE_VERIFYING,
     PHASE_READY})
@@ -49,6 +50,8 @@ ERROR_MESSAGES = {
     'check_failed': '检查更新失败，请检查网络后重试。',
     'candidates_changed': '候选版本已变化，请重新检查更新。',
     'download_failed': '下载或校验失败，请重试。',
+    'install_failed': '安装未能完成，请稍后重试。',
+    'install_disabled': '自动安装尚未启用，请稍后手动更新。',
 }
 
 
@@ -222,6 +225,8 @@ class UpdateFlow:
         self._selected = ()
         self._candidates = {}
         self._plan_candidates = {}
+        self._downloaded = {}
+        self._restart_gui = False
         self._cancel_event = threading.Event()
         self._temp_dir = None
         self._handed_off = False
@@ -321,6 +326,7 @@ class UpdateFlow:
             return 'invalid_command'
         self._plan_id = secrets.token_hex(16)
         self._selected = tuple(ordered)
+        self._restart_gui = restart_gui
         self._plan_candidates = {
             name: self._candidates[name] for name in ordered
         }
@@ -434,6 +440,51 @@ class UpdateFlow:
             None
         """
         self._handed_off = True
+        self._cancellable = False
+
+    def mark_installing(self):
+        """标记安装已启动，取消入口关闭且下载成员不再复用。
+
+        Returns:
+            None
+        """
+        self._phase = PHASE_INSTALLING
+        self._cancellable = False
+        self._downloaded = {}
+
+    def mark_install_error(self, code):
+        """记录安装交接失败并关闭取消入口。
+
+        Args:
+            code: 稳定错误码，install_failed 或 install_disabled。
+        """
+        self._phase = PHASE_FAILED
+        self._cancellable = False
+        self._set_error(code)
+
+    def selected_components(self):
+        """返回本次计划选中的组件元组。
+
+        Returns:
+            tuple[str, ...]: 按计划顺序排列的组件名。
+        """
+        return tuple(self._selected)
+
+    @property
+    def restart_gui(self):
+        """返回计划是否要求重新启动界面。"""
+        return self._restart_gui
+
+    def downloaded_members(self):
+        """返回下载完成的候选与本地路径，按计划顺序排列。
+
+        Returns:
+            tuple[tuple[Candidate, Path], ...]: 仅含已记录下载结果的
+            成员；尚未进入 ready 或已重置计划时为空。
+        """
+        return tuple(
+            self._downloaded[name]
+            for name in self._selected if name in self._downloaded)
 
     def apply_event(self, event):
         """应用后台事件；代次或计划不匹配时丢弃。
@@ -628,6 +679,7 @@ class UpdateFlow:
         self._phase = PHASE_DOWNLOADING
         self._cancellable = True
         self._error = None
+        self._downloaded = {}
         self._cancel_event = threading.Event()
         directory = tempfile.mkdtemp(prefix=PLAN_PREFIX)
         self._temp_dir = directory
@@ -650,6 +702,13 @@ class UpdateFlow:
             return True
         if self._phase not in _DOWNLOAD_PHASES:
             return False
+        directory = Path(event.directory)
+        self._downloaded = {
+            name: (self._plan_candidates[name],
+                   directory / self._plan_candidates[name].asset_name)
+            for name in self._selected
+            if name in self._plan_candidates
+        }
         self._phase = PHASE_READY
         self._cancellable = True
         self._error = None
@@ -712,6 +771,8 @@ class UpdateFlow:
         self._progress = None
         self._selected = ()
         self._plan_candidates = {}
+        self._downloaded = {}
+        self._restart_gui = False
         self._cancellable = False
 
     def _set_error(self, code):

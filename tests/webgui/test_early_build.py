@@ -83,7 +83,11 @@ def test_spec_collects_only_host_entry_and_dist():
     assert len(analysis) == 1
     args, kwargs = analysis[0]
     assert args[0] == ['2RPM_gui.py']
-    assert kwargs['datas'] == [(str(DIST), 'frontend/dist')]
+    assert kwargs['datas'] == [
+        (str(DIST), 'frontend/dist'),
+        (str(ROOT / 'modules' / 'webgui' / 'update_helper.ps1'),
+         'modules/webgui'),
+    ]
 
 
 def test_spec_is_windowed_onefile():

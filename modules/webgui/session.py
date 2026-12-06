@@ -5,6 +5,7 @@
 import copy
 import ntpath
 import secrets
+import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -17,7 +18,9 @@ from modules.utils import get_program_directory
 from modules.webgui import fields
 from modules.webgui import page_commands
 from modules.webgui import target_order
+from modules.webgui import update_install
 from modules.webgui.contracts import ACTION_NAMES
+from modules.webgui.contracts import ActionCommand
 from modules.webgui.contracts import DocumentKey
 from modules.webgui.contracts import Reply
 from modules.webgui.contracts import STATUS_ERROR
@@ -43,8 +46,11 @@ from modules.webgui.transactions import Transactions
 from modules.webgui.update_flow import PHASE_CANCELLING
 from modules.webgui.update_flow import PHASE_CHECKING
 from modules.webgui.update_flow import PHASE_DOWNLOADING
+from modules.webgui.update_flow import PHASE_INSTALLING
+from modules.webgui.update_flow import PHASE_READY
 from modules.webgui.update_flow import PHASE_REVALIDATING
 from modules.webgui.update_flow import PHASE_VERIFYING
+from modules.webgui.update_flow import UpdateDownloadFinished
 from modules.webgui.update_flow import UpdateFlow
 
 
@@ -86,6 +92,7 @@ _UPDATE_BUSY_PHASES = frozenset({
     PHASE_REVALIDATING,
     PHASE_DOWNLOADING,
     PHASE_VERIFYING,
+    PHASE_INSTALLING,
     PHASE_CANCELLING,
 })
 
@@ -1000,6 +1007,9 @@ class Session:
     def apply_update_event(self, event):
         """在消费者内应用更新后台事件并推进状态版本。
 
+        下载完成后按计划选择进入关闭交接：含 GUI 时先走既有脏文档
+        保存与关闭确认，用户取消则不启动 Helper；仅 CLI 时直接启动。
+
         Args:
             event: 检查或下载线程投递的事件。
 
@@ -1008,7 +1018,115 @@ class Session:
         """
         if self._update_flow.apply_event(event):
             self._state_version += 1
+            if (isinstance(event, UpdateDownloadFinished)
+                    and self._update_flow.state()['phase'] == PHASE_READY):
+                self._begin_update_install()
+                self._state_version += 1
         return self.state_view()
+
+    def prepare_exit_with_update(self):
+        """GUI 关闭确认后启动安装，仅在 Helper ready 时允许退出。
+
+        Returns:
+            bool: 允许宿主退出时为 True；安装失败需要保留窗口时为
+            False。生产门禁关闭时不安装但仍允许正常退出。
+        """
+        if not self._update_flow.downloaded_members():
+            return True
+        if not update_install.PRODUCTION_INSTALL_ENABLED:
+            self._update_flow.mark_install_error('install_disabled')
+            self._state_version += 1
+            return True
+        return self._start_update_install(exit_gui=True)
+
+    def _begin_update_install(self):
+        """下载完成后按组件选择进入关闭事务或直接安装 CLI。"""
+        components = self._update_flow.selected_components()
+        if not components:
+            return
+        if 'gui' in components:
+            command = ActionCommand(
+                request_id='update-' + secrets.token_hex(8),
+                document=self._key,
+                acknowledged_seq=self._edit_seq,
+                name='close',
+                payload={})
+            self._transactions.begin(command)
+            return
+        self._start_update_install(exit_gui=False)
+
+    def _start_update_install(self, *, exit_gui):
+        """准备计划、启动 Helper，并仅在关闭路径等待 ready。
+
+        Args:
+            exit_gui: 是否属于 GUI 关闭交接。
+
+        Returns:
+            bool: 允许继续时为 True；失败需保留窗口时为 False。
+        """
+        if not update_install.PRODUCTION_INSTALL_ENABLED:
+            self._update_flow.mark_install_error('install_disabled')
+            self._state_version += 1
+            return False
+        members = self._update_flow.downloaded_members()
+        if not members:
+            self._update_flow.mark_install_error('install_failed')
+            self._state_version += 1
+            return False
+        inputs = tuple(
+            (candidate, self._install_target(candidate), Path(downloaded))
+            for candidate, downloaded in members)
+        try:
+            plan = update_install.prepare_install(
+                inputs,
+                restart_gui=self._update_flow.restart_gui,
+                config_path=self._config_path())
+            self._update_flow.mark_handed_off()
+            self._state_version += 1
+            update_install.start_install(plan)
+            if exit_gui and not update_install.wait_for_ready(
+                    plan.install_root, plan.plan_id):
+                self._update_flow.mark_install_error('install_failed')
+                self._state_version += 1
+                return False
+        except Exception:
+            self._update_flow.mark_install_error('install_failed')
+            self._state_version += 1
+            return False
+        self._update_flow.mark_installing()
+        self._state_version += 1
+        return True
+
+    def _install_root(self):
+        """返回安装目录：冻结时取当前 EXE 目录，源码取程序目录。
+
+        Returns:
+            Path: 安装根目录。
+        """
+        if getattr(sys, 'frozen', False):
+            return Path(sys.executable).parent
+        return self._program_dir
+
+    def _install_target(self, candidate):
+        """按组件稳定名解析安装目标。
+
+        Args:
+            candidate: 已下载候选。
+
+        Returns:
+            Path: 安装目录内的稳定目标路径。
+        """
+        return (
+            self._install_root() /
+            update_install.STABLE_NAMES[candidate.component])
+
+    def _config_path(self):
+        """返回当前配置文件路径。
+
+        Returns:
+            Path | None: 新建草稿尚未保存时为 None。
+        """
+        return None if self.path is None else Path(self.path)
 
     def _update_action(self, command):
         """把更新动作路由到状态机并构造回复。

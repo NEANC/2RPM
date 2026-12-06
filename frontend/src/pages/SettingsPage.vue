@@ -66,6 +66,7 @@ const BUSY_PHASES = [
   'revalidating',
   'downloading',
   'verifying',
+  'installing',
   'cancelling',
 ]
 const CANCELLABLE_PHASES = [
@@ -83,6 +84,8 @@ const UPDATE_MESSAGES: Record<string, string> = {
   invalid_command: '操作无效，请重试。',
   not_cancellable: '当前无法取消更新。',
   no_plan: '更新计划已失效，请重新检查。',
+  install_failed: '安装未能完成，请稍后重试。',
+  install_disabled: '自动安装尚未启用，请稍后手动更新。',
 }
 
 const notice = ref('')
@@ -396,6 +399,13 @@ useFieldFocus({ page: 'settings', root })
       </p>
       <p v-else-if="updatePhase === 'cancelling'" class="hint">
         正在取消…
+      </p>
+      <p
+        v-else-if="updatePhase === 'installing'"
+        class="hint"
+        data-update-status="installing"
+      >
+        正在安装，请稍后重启界面
       </p>
       <p
         v-else-if="updatePhase === 'cancelled'"

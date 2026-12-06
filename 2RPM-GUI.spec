@@ -13,7 +13,11 @@ analysis = Analysis(
     ['2RPM_gui.py'],
     pathex=[str(ROOT)],
     binaries=[],
-    datas=[(str(ROOT / 'frontend' / 'dist'), 'frontend/dist')],
+    datas=[
+        (str(ROOT / 'frontend' / 'dist'), 'frontend/dist'),
+        (str(ROOT / 'modules' / 'webgui' / 'update_helper.ps1'),
+         'modules/webgui'),
+    ],
     hiddenimports=[
         'webview',
         'webview.platforms.winforms',

@@ -755,7 +755,13 @@ class Transactions:
         session.touch()
         if exiting:
             session.persistence.wait_for_save()
-            session.request_exit()
+            if session.prepare_exit_with_update():
+                session.request_exit()
+            else:
+                session.persistence.reschedule()
+                session.persistence.check_external()
+                if session.has_disk_block():
+                    self.on_conflict()
         else:
             session.persistence.reschedule()
             session.persistence.check_external()

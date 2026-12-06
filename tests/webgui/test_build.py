@@ -787,7 +787,11 @@ def test_gui_windowed_onefile_and_dist_only():
 
     args, analysis = calls['Analysis'][0]
     assert args == (['2RPM_gui.py'],)
-    assert analysis['datas'] == [(str(FRONTEND_DIST), 'frontend/dist')]
+    assert analysis['datas'] == [
+        (str(FRONTEND_DIST), 'frontend/dist'),
+        (str(ROOT / 'modules' / 'webgui' / 'update_helper.ps1'),
+         'modules/webgui'),
+    ]
     assert analysis['binaries'] == []
 
     exe_kwargs = calls['EXE'][0][1]

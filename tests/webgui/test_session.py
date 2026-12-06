@@ -1,13 +1,16 @@
 import copy
+import os
 import re
 import shutil
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from modules.config_document import new_document
+from modules.webgui import update_install
 from modules.webgui.build_identity import release_names
 from modules.webgui.contracts import DocumentKey
 from modules.webgui.contracts import document_key_to_dict
@@ -344,6 +347,13 @@ def updater(tmp_path):
         harness.close()
 
 
+@pytest.fixture
+def defer_install_handoff(monkeypatch):
+    """仅在本层观察 ready，安装交接由专门用例覆盖。"""
+    monkeypatch.setattr(
+        Session, '_begin_update_install', lambda self: None)
+
+
 def test_update_starts_idle_without_network(updater):
     state = updater.dispatcher.snapshot()
 
@@ -422,7 +432,8 @@ def test_check_updates_rejects_payload_and_busy(updater):
     updater.download.release.set()
 
 
-def test_confirm_revalidation_does_not_block_dispatcher(updater):
+def test_confirm_revalidation_does_not_block_dispatcher(
+        updater, defer_install_handoff):
     update = updater.check(('gui',))
     plan = updater.prepare(update, ('gui',))
     updater.fetch.block = True
@@ -576,7 +587,8 @@ def test_revalidation_network_failure_uses_check_failed(updater):
     assert updater.session.update_flow._temp_dir is None
 
 
-def test_confirm_downloads_in_plan_directory_and_reaches_ready(updater):
+def test_confirm_downloads_in_plan_directory_and_reaches_ready(
+        updater, defer_install_handoff):
     update = updater.check(('gui', 'cli'))
     plan = updater.prepare(update, ('gui', 'cli'))
     expected = [updater.find.result[name] for name in ('gui', 'cli')]
@@ -601,7 +613,8 @@ def test_confirm_downloads_in_plan_directory_and_reaches_ready(updater):
         'component': 'cli', 'completed_bytes': 10, 'total_bytes': 10}
 
 
-def test_confirm_writes_progress_before_completion(updater):
+def test_confirm_writes_progress_before_completion(
+        updater, defer_install_handoff):
     updater.download.block = True
     update = updater.check(('gui',))
     plan = updater.prepare(update, ('gui',))
@@ -750,7 +763,7 @@ def test_cancel_during_revalidation_converges_cancelled(updater):
     assert updater.download.calls == []
 
 
-def test_cancel_ready_cleans_staged_files(updater):
+def test_cancel_ready_cleans_staged_files(updater, defer_install_handoff):
     update = updater.check(('gui',))
     plan = updater.prepare(update, ('gui',))
     updater.action('confirm_update', {
@@ -865,3 +878,199 @@ def test_allow_prerelease_reaches_find_after_change(updater):
     updater.check(('gui',))
 
     assert updater.find.calls[-1]['allow_prerelease'] is True
+
+
+class _InstallStub:
+    """记录安装交接调用顺序，并可配置 ready 结果。"""
+
+    def __init__(self):
+        self.events = []
+        self.ready = True
+
+    def prepare(self, inputs, *, restart_gui, config_path):
+        """记录安装计划输入并返回固定计划替身。"""
+        self.events.append(('prepare', inputs, restart_gui, config_path))
+        return SimpleNamespace(install_root=Path('E:/fake-root'),
+                               plan_id='f' * 32)
+
+    def start(self, plan):
+        """记录 Helper 启动并返回进程替身。"""
+        self.events.append(('start', plan))
+        return SimpleNamespace(pid=1)
+
+    def wait_for_ready(self, install_root, plan_id, *, timeout=30.0,
+                       interval=0.05):
+        """记录 ready 轮询并返回预设结果。"""
+        self.events.append(('wait', install_root, plan_id))
+        return self.ready
+
+
+@pytest.fixture
+def install_stub(monkeypatch):
+    """替换安装模块入口，避免测试触发真实 Helper。"""
+    stub = _InstallStub()
+    monkeypatch.setattr(update_install, 'prepare_install', stub.prepare)
+    monkeypatch.setattr(update_install, 'start_install', stub.start)
+    monkeypatch.setattr(
+        update_install, 'wait_for_ready', stub.wait_for_ready)
+    return stub
+
+
+def _make_dirty(updater):
+    """通过调度器写入一次编辑，使关闭事务需要用户确认。"""
+    state = updater.dispatcher.snapshot()
+    reply = updater.dispatcher.submit({
+        'type': 'edit',
+        'request_id': 'install-dirty',
+        'document': document_key_to_dict(state.document),
+        'edit_seq': state.acknowledged_seq + 1,
+        'field': {'path': ['log', 'max_log_files']},
+        'raw': '3',
+    })
+    assert reply.status == 'ok'
+
+
+def _confirm_download(updater, components, *, restart_gui=False):
+    """检查、准备并确认下载指定组件。"""
+    update = updater.check(components)
+    plan = updater.prepare(update, components, restart_gui=restart_gui)
+    reply = updater.action('confirm_update', {
+        'plan_id': plan, 'generation': update['generation']})
+    assert reply.status == 'ok'
+    return plan
+
+
+def _wait_transaction(updater, timeout=5.0):
+    """等待关闭事务出现并返回其快照。"""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        transaction = updater.dispatcher.snapshot().transaction
+        if transaction is not None:
+            return transaction
+        time.sleep(0.01)
+    raise AssertionError('等待关闭事务超时')
+
+
+def _answer_close(updater, transaction, choice):
+    """按当前快照回答关闭事务。"""
+    state = updater.dispatcher.snapshot()
+    return updater.dispatcher.submit({
+        'type': 'confirm',
+        'request_id': f'close-{choice}',
+        'transaction_id': transaction['id'],
+        'document': document_key_to_dict(state.document),
+        'revision': state.revision,
+        'choice': choice,
+    })
+
+
+def test_gui_ready_enters_close_transaction_before_install(
+        updater, install_stub, monkeypatch):
+    monkeypatch.setattr(update_install, 'PRODUCTION_INSTALL_ENABLED', True)
+    _make_dirty(updater)
+    _confirm_download(updater, ('gui',), restart_gui=True)
+
+    transaction = _wait_transaction(updater)
+
+    assert transaction['kind'] == 'close'
+    assert install_stub.events == []
+    state = updater.dispatcher.snapshot()
+    reply = _answer_close(updater, transaction, 'cancel')
+    assert reply.status == 'ok'
+    assert install_stub.events == []
+    assert updater.session.exit_requested is False
+    assert updater.dispatcher.snapshot().transaction is None
+    flow = updater.session.update_flow
+    assert flow.selected_components() == ('gui',)
+    assert [candidate.component
+            for candidate, _ in flow.downloaded_members()] == ['gui']
+    assert flow.restart_gui is True
+    assert updater.update()['phase'] == 'ready'
+
+
+def test_gui_close_confirmation_starts_install_before_exit(
+        updater, install_stub, monkeypatch):
+    monkeypatch.setattr(update_install, 'PRODUCTION_INSTALL_ENABLED', True)
+    _make_dirty(updater)
+    _confirm_download(updater, ('gui',), restart_gui=True)
+    transaction = _wait_transaction(updater)
+
+    reply = _answer_close(updater, transaction, 'discard')
+
+    assert reply.status == 'ok'
+    assert [event[0] for event in install_stub.events] == [
+        'prepare', 'start', 'wait']
+    inputs = install_stub.events[0][1]
+    assert [candidate.component for candidate, _, _ in inputs] == ['gui']
+    assert inputs[0][1] == updater.session.program_dir / '2RPM-GUI.exe'
+    assert install_stub.events[0][2] is True
+    assert install_stub.events[2][1] == Path('E:/fake-root')
+    assert updater.session.exit_requested is True
+    final = updater.update()
+    assert final['phase'] == 'installing'
+    assert final['cancellable'] is False
+
+
+def test_gui_install_not_ready_keeps_window(
+        updater, install_stub, monkeypatch):
+    monkeypatch.setattr(update_install, 'PRODUCTION_INSTALL_ENABLED', True)
+    install_stub.ready = False
+    _make_dirty(updater)
+    _confirm_download(updater, ('gui',))
+    transaction = _wait_transaction(updater)
+
+    reply = _answer_close(updater, transaction, 'discard')
+
+    assert reply.status == 'ok'
+    assert [event[0] for event in install_stub.events] == [
+        'prepare', 'start', 'wait']
+    assert updater.session.exit_requested is False
+    final = updater.update()
+    assert final['phase'] == 'failed'
+    assert final['error']['code'] == 'install_failed'
+
+
+def test_gui_gate_disabled_exits_without_install(updater, install_stub):
+    _make_dirty(updater)
+    _confirm_download(updater, ('gui',))
+    transaction = _wait_transaction(updater)
+
+    reply = _answer_close(updater, transaction, 'discard')
+
+    assert reply.status == 'ok'
+    assert install_stub.events == []
+    assert updater.session.exit_requested is True
+    final = updater.update()
+    assert final['phase'] == 'failed'
+    assert final['error']['code'] == 'install_disabled'
+
+
+def test_cli_only_installs_without_exit(
+        updater, install_stub, monkeypatch):
+    monkeypatch.setattr(update_install, 'PRODUCTION_INSTALL_ENABLED', True)
+    plan = _confirm_download(updater, ('cli',))
+
+    state = updater.wait_phase('installing')
+
+    assert [event[0] for event in install_stub.events] == [
+        'prepare', 'start']
+    inputs = install_stub.events[0][1]
+    assert [candidate.component for candidate, _, _ in inputs] == ['cli']
+    assert inputs[0][1] == updater.session.program_dir / '2RPM.exe'
+    assert updater.session.exit_requested is False
+    assert updater.dispatcher.snapshot().transaction is None
+    assert state['cancellable'] is False
+    cancel = updater.action('cancel_update', {'plan_id': plan})
+    assert cancel.code == 'not_cancellable'
+    flow = updater.session.update_flow
+    assert flow.downloaded_members() == ()
+
+
+def test_cli_only_gate_disabled_reports(updater, install_stub):
+    _confirm_download(updater, ('cli',))
+
+    state = updater.wait_phase('failed')
+
+    assert state['error']['code'] == 'install_disabled'
+    assert install_stub.events == []
+    assert updater.session.exit_requested is False
