@@ -327,6 +327,48 @@ def test_changelog_orders_groups_gui_cli_misc():
     assert text.index('### GUI') < text.index('### CLI') < text.index('### 杂项')
 
 
+def test_candidate_releases_parses_lazily_until_first_reachable(monkeypatch):
+    """验证倒序解析到首个可达 tag 即停止，跳过更新但不可达的候选。
+
+    场景：
+    - v2.0.0（较新）解析成功但提交不在 reachable 中，应跳过；
+    - v1.0.0（较旧）解析成功且可达，应被选中并停止；
+    - v0.9.0（最旧）tag 在本地缺失（rev-parse 抛错），不得被解析。
+    """
+    calls = []
+
+    def fake_git(*args):
+        if args[0] != 'rev-parse':
+            raise AssertionError(f'意外的 Git 调用：{args}')
+        tag = args[1].split('^')[0]
+        calls.append(tag)
+        if tag == 'v2.0.0':
+            return 'b' * 40 + '\n'
+        if tag == 'v1.0.0':
+            return 'a' * 40 + '\n'
+        raise release_notes.ReleaseError('缺少 tag')
+
+    monkeypatch.setattr(release_notes, '_git', fake_git)
+
+    releases = [
+        _api_release('v1.0.0', '2026-01-01T00:00:00Z'),
+        _api_release('v2.0.0', '2026-02-01T00:00:00Z'),
+        _api_release('v0.9.0', '2025-12-01T00:00:00Z'),
+    ]
+
+    candidates = release_notes._candidate_releases(
+        releases, current_tag='v3.0.0', stable_only=False,
+        reachable={'a' * 40})
+
+    assert candidates == [{
+        'tag': 'v1.0.0',
+        'commit': 'a' * 40,
+        'published_at': '2026-01-01T00:00:00Z',
+        'draft': False,
+    }]
+    assert calls == ['v2.0.0', 'v1.0.0']
+
+
 def test_detect_gui_raises_on_api_failure(monkeypatch):
     def failing(_repository):
         raise release_notes.ReleaseError('API 失败')

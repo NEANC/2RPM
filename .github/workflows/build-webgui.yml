@@ -113,6 +113,7 @@ jobs:
           name: 2rpm-pyinstaller-gui
           path: staging/PyInstaller/**
           if-no-files-found: error
+          retention-days: 1
 
       - name: Mark built
         id: mark

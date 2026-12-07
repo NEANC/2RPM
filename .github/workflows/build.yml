@@ -9,8 +9,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  actions: write
+  contents: read
 
 jobs:
   # 准备步骤，用于代码检出、版本控制和版本号更新
@@ -18,7 +17,6 @@ jobs:
     name: Gather Meta Information
     runs-on: ubuntu-latest
     outputs:
-      ref_name: ${{ github.ref_name }}
       tag: ${{ steps.set_tag.outputs.tag }}
       version: ${{ steps.set_tag.outputs.tag }}
       source_sha: ${{ github.sha }}
@@ -316,7 +314,10 @@ jobs:
   release:
     name: Publish Release
     needs: [meta, build-nuitka, build-pyinstaller, build-gui]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+      actions: read
     uses: ./.github/workflows/releases.yml
     with:
       tag: ${{ needs.meta.outputs.tag }}

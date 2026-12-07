@@ -70,11 +70,8 @@ jobs:
           test -f "release/2RPM-Nuitka-${VERSION}.exe"
           test -f "release/2RPM-PyInstaller-${VERSION}.exe"
           if [ "${GUI_BUILT}" = "true" ]; then
+            test -f gui-asset/local/2RPM-GUI.exe
             cp gui-asset/local/2RPM-GUI.exe "release/2RPM-GUI-PyInstaller-${VERSION}.exe"
-            if [ ! -f "release/2RPM-GUI-PyInstaller-${VERSION}.exe" ]; then
-              echo "GUI 产物缺失：release/2RPM-GUI-PyInstaller-${VERSION}.exe" >&2
-              exit 1
-            fi
           fi
 
       # 生成分类更新日志

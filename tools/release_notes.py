@@ -244,7 +244,8 @@ def _git(*args):
         ReleaseError: Git 命令以非零退出。
     """
     result = subprocess.run(
-        ['git', *args], capture_output=True, text=True, check=False)
+        ['git', *args], capture_output=True, text=True, check=False,
+        encoding='utf-8', errors='replace')
     if result.returncode != 0:
         raise ReleaseError(result.stderr.strip() or 'Git 命令失败')
     return result.stdout
@@ -286,20 +287,25 @@ def _git_paths(base_ref, target_ref):
         _git('diff', '--name-status', '-M', base_ref, target_ref))
 
 
-def _candidate_releases(releases, *, current_tag, stable_only):
-    """把 GitHub 发布转换为带完整提交的候选。
+def _candidate_releases(releases, *, current_tag, stable_only, reachable):
+    """惰性选取目标提交可达的上一发布候选。
+
+    先过滤草稿、当前 tag 与非正式发布，再按 ``(published_at, tag)``
+    倒序逐个解析 tag；命中首个可达提交即停止，不再解析更旧的候选，
+    避免历史坏 tag 拖垮发布链。
 
     Args:
         releases: GitHub 发布对象列表。
         current_tag: 当前正在发布的 tag，始终排除。
         stable_only: 是否只保留 ``vX.Y.Z`` 正式发布。
+        reachable: 目标提交可达的完整 commit 集合。
 
     Returns:
-        list[dict]: 候选发布，键为 ``tag``、``commit``、``published_at``、
-            ``draft``。
+        list[dict]: 至多一个候选发布（首个可达者），键为 ``tag``、
+            ``commit``、``published_at``、``draft``；无可达候选时为空。
 
     Raises:
-        ReleaseError: 候选 tag 无法解析为提交。
+        ReleaseError: 被检查的候选 tag 无法解析为提交。
     """
     selected = []
     for release in releases:
@@ -309,16 +315,20 @@ def _candidate_releases(releases, *, current_tag, stable_only):
         if stable_only and not _STABLE_TAG.match(tag):
             continue
         selected.append(release)
-    candidates = []
+    selected.sort(
+        key=lambda item: (item.get('published_at') or '', item['tag_name']),
+        reverse=True)
     for release in selected:
         tag = release['tag_name']
-        candidates.append({
-            'tag': tag,
-            'commit': _git('rev-parse', f'{tag}^{{commit}}').strip(),
-            'published_at': release.get('published_at') or '',
-            'draft': bool(release.get('draft')),
-        })
-    return candidates
+        commit = _git('rev-parse', f'{tag}^{{commit}}').strip()
+        if commit in reachable:
+            return [{
+                'tag': tag,
+                'commit': commit,
+                'published_at': release.get('published_at') or '',
+                'draft': bool(release.get('draft')),
+            }]
+    return []
 
 
 def _parse_messages(text):
@@ -406,7 +416,8 @@ def detect_gui(current_tag, target_sha, *, repository):
     target = _git('rev-parse', f'{target_sha}^{{commit}}').strip()
     reachable = set(_git('rev-list', target).split())
     candidates = _candidate_releases(
-        releases, current_tag=current_tag, stable_only=False)
+        releases, current_tag=current_tag, stable_only=False,
+        reachable=reachable)
     previous = previous_release_tag(
         candidates, current_tag=current_tag, target_sha=target,
         reachable=reachable)
@@ -438,7 +449,7 @@ def build_changelog(tag, version, target_sha, output, *, repository):
     reachable = set(_git('rev-list', target).split())
     stable = bool(_STABLE_TAG.match(tag))
     candidates = _candidate_releases(
-        releases, current_tag=tag, stable_only=stable)
+        releases, current_tag=tag, stable_only=stable, reachable=reachable)
     previous = previous_release_tag(
         candidates, current_tag=tag, target_sha=target, reachable=reachable)
     first_release = previous is None
