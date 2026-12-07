@@ -289,6 +289,104 @@ def test_find_updates_requires_known_local_component(local):
     assert find_updates(releases, {'gui': local}, False) == {}
 
 
+def test_find_updates_unified_release_both_components():
+    """统一 v* tag 的同一发布可同时贡献 GUI 与 CLI 候选。"""
+    release = {
+        'id': 60,
+        'tag_name': 'v4.0.1',
+        'prerelease': False,
+        'assets': [
+            _asset(release_names('PyInstaller', 'v4.0.1')[0], asset_id=61),
+            _asset(release_names('PyInstaller', 'v4.0.1')[1], asset_id=62),
+        ],
+    }
+
+    result = find_updates([release], _local_versions(), False)
+
+    assert {component: item.version
+            for component, item in result.items()} == {
+        'gui': 'v4.0.1', 'cli': 'v4.0.1'}
+
+
+def test_find_updates_unified_release_cli_only_falls_back():
+    """统一发布缺 GUI 资产时，GUI 回退到更旧的历史发布。"""
+    local = {
+        'gui': {'version': 'v3.9.9', 'tool': 'PyInstaller',
+                'architecture': 'AMD64'},
+        'cli': {'version': 'v3.9.9', 'tool': 'PyInstaller',
+                'architecture': 'AMD64'},
+    }
+    releases = [
+        {
+            'id': 63,
+            'tag_name': 'v4.0.1',
+            'prerelease': False,
+            'assets': [
+                _asset(release_names('PyInstaller', 'v4.0.1')[1],
+                       asset_id=64),
+            ],
+        },
+        _release('gui', 'v4.0.0', release_id=65, asset_id=66),
+    ]
+
+    result = find_updates(releases, local, False)
+
+    assert {component: item.version
+            for component, item in result.items()} == {
+        'gui': 'v4.0.0', 'cli': 'v4.0.1'}
+
+
+def test_find_updates_rejects_component_prefix_mismatch():
+    """带另一组件前缀的 tag 只贡献本组件，不串到另一组件。"""
+    shared_assets = [
+        _asset(release_names('PyInstaller', 'v4.0.1')[0], asset_id=74),
+        _asset(release_names('PyInstaller', 'v4.0.1')[1], asset_id=75),
+    ]
+    gui_tagged = [{
+        'id': 76,
+        'tag_name': 'gui-v4.0.1',
+        'prerelease': False,
+        'assets': shared_assets,
+    }]
+    cli_tagged = [{
+        'id': 77,
+        'tag_name': 'cli-v4.0.1',
+        'prerelease': False,
+        'assets': shared_assets,
+    }]
+
+    gui_result = find_updates(gui_tagged, _local_versions(), False)
+    cli_result = find_updates(cli_tagged, _local_versions(), False)
+
+    assert {component: item.version
+            for component, item in gui_result.items()} == {'gui': 'v4.0.1'}
+    assert {component: item.version
+            for component, item in cli_result.items()} == {'cli': 'v4.0.1'}
+
+
+def test_unified_tag_prerelease_filtered():
+    """统一预发布 tag 受 allow_prerelease 渠道开关控制。"""
+    release = {
+        'id': 80,
+        'tag_name': 'v4.0.1-rc.1',
+        'prerelease': False,
+        'assets': [
+            _asset(release_names('PyInstaller', 'v4.0.1-rc.1')[0],
+                   asset_id=81),
+            _asset(release_names('PyInstaller', 'v4.0.1-rc.1')[1],
+                   asset_id=82),
+        ],
+    }
+
+    assert find_updates([release], _local_versions(), False) == {}
+
+    result = find_updates([release], _local_versions(), True)
+
+    assert {component: item.version
+            for component, item in result.items()} == {
+        'gui': 'v4.0.1-rc.1', 'cli': 'v4.0.1-rc.1'}
+
+
 class _FakeReleaseResponse:
     """发布接口响应替身。"""
 

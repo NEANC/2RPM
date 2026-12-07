@@ -189,16 +189,26 @@ def _collect_candidates(releases, component, tool, architecture, local_version,
 def _version_from_tag(tag, prefix):
     """从发布 tag 提取受支持的版本；非法格式返回 None。
 
+    支持本组件前缀（如 gui-v4.0.1）与统一版本标签（如 v4.0.1）；
+    带另一组件前缀的 tag 不贡献本组件。
+
     Args:
-        tag: 发布 tag，例如 gui-v4.0.1。
+        tag: 发布 tag，例如 gui-v4.0.1 或 v4.0.1。
         prefix: 组件 tag 前缀，例如 gui-。
 
     Returns:
         str | None: 形如 v4.0.1 的版本；不匹配时为 None。
     """
-    if not tag.lower().startswith(prefix):
+    lowered = tag.lower()
+    for other in TAG_PREFIXES.values():
+        if other != prefix and lowered.startswith(other):
+            return None
+    if lowered.startswith(prefix):
+        version = tag[len(prefix):]
+    elif lowered.startswith('v'):
+        version = tag
+    else:
         return None
-    version = tag[len(prefix):]
     if VERSION_PATTERN.match(version) is None:
         return None
     return 'v' + version[1:]
