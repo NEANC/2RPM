@@ -157,7 +157,7 @@ jobs:
 
       - name: Build GUI executable with Nuitka
         run: |
-          .\.venv-build\Scripts\python.exe -m nuitka --onefile --assume-yes-for-downloads --windows-console-mode=disable --include-data-dir=frontend/dist=frontend/dist --include-data-files=modules/webgui/update_helper.ps1=modules/webgui/update_helper.ps1 --include-package=webview --include-package=onepush --include-package=ruamel.yaml --include-plugin-directory=modules --nofollow-import-to=tkinter --nofollow-import-to=PyQt5 --nofollow-import-to=PyQt6 --nofollow-import-to=PySide2 --nofollow-import-to=PySide6 --nofollow-import-to=*.tests --nofollow-import-to=*.pytest --output-dir=build-nuitka --output-filename=2RPM-GUI.exe --msvc=latest --lto=yes --onefile-no-compression 2RPM_gui.py
+          .\.venv-build\Scripts\python.exe -m nuitka --onefile --assume-yes-for-downloads --windows-console-mode=disable --include-data-dir=frontend/dist=frontend/dist --include-package=webview --include-package=onepush --include-package=ruamel.yaml --include-plugin-directory=modules --nofollow-import-to=tkinter --nofollow-import-to=PyQt5 --nofollow-import-to=PyQt6 --nofollow-import-to=PySide2 --nofollow-import-to=PySide6 --nofollow-import-to=*.tests --nofollow-import-to=*.pytest --output-dir=build-nuitka --output-filename=2RPM-GUI.exe --msvc=latest --lto=yes --onefile-no-compression 2RPM_gui.py
 
       - name: Embed GUI Nuitka identity
         env:

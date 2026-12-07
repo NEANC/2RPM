@@ -16,12 +16,11 @@ from pathlib import Path
 
 import pytest
 
-from modules.webgui import update_install as legacy_install
 from modules.webgui.build_identity import BuildIdentity
 from modules.webgui.self_updater import install
 from modules.webgui.self_updater import ps1_fragments
 from modules.webgui.self_updater import self_utils
-from modules.webgui.update_catalog import Candidate
+from modules.webgui.self_updater.catalog import Candidate
 from tests.webgui.legacy_helper_fixture import LEGACY_HELPER_TEXT
 
 
@@ -833,18 +832,12 @@ def test_install_helper_state_replace_uses_bounded_retry():
     assert 'Move-WithRetry $temporary $script:StatePath 2' in text
 
 
-def test_prepare_install_ignores_legacy_helper_path(
-        fake_exe, tmp_path, monkeypatch):
-    def explode():
-        raise AssertionError('新事务不得读取静态 Helper')
-
-    monkeypatch.setattr(legacy_install, 'helper_source_path', explode)
-
-    sandbox = _make_sandbox(fake_exe, tmp_path, monkeypatch, ('cli',))
-
-    helper = sandbox.transaction / 'update_helper.ps1'
-    assert helper.read_bytes() == ps1_fragments.render_install_helper()
+def test_prepare_install_does_not_read_static_helper():
+    """仓库不再提供静态 Helper，新包也不暴露模板路径访问器。"""
     assert not hasattr(install, 'helper_source_path')
+    assert not (
+        Path(__file__).resolve().parents[2]
+        / 'modules' / 'webgui' / 'update_helper.ps1').exists()
 
 
 def test_prepare_install_writes_generated_helper(fake_exe, tmp_path, monkeypatch):

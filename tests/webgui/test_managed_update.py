@@ -13,7 +13,6 @@ import pytest
 import requests
 
 from modules import cli_update_verify
-from modules.webgui import update_service
 from modules.webgui.build_identity import BuildIdentity
 from modules.webgui.build_identity import release_names
 from modules.webgui.download import DownloadError
@@ -24,8 +23,6 @@ from modules.webgui.self_updater.catalog import Candidate
 from modules.webgui.self_updater.catalog import UpdateCatalogError
 from modules.webgui.self_updater.catalog import fetch_releases
 from modules.webgui.self_updater.catalog import find_updates
-from modules.webgui.update_service import UpdateDownloadError
-from modules.webgui.update_service import download_candidate
 
 _DIGEST = 'sha256:' + 'a' * 64
 _URL = 'https://example.test/download/asset.exe'
@@ -505,73 +502,6 @@ class _StubManager:
         return self.result
 
 
-def _install_stub_download(monkeypatch, download):
-    """把 update_service 的 download_file 替换为固定的替身。"""
-    monkeypatch.setattr(update_service, 'download_file', download)
-
-
-class _StubDownload:
-    """download_file 替身，写出预设内容、记录调用并可按需抛错。"""
-
-    def __init__(self, *, payload=None, error=None):
-        self.payload = payload
-        self.error = error
-        self.calls = []
-
-    def __call__(self, url, destination, *, on_progress=None):
-        """记录一次下载调用并返回预设路径。"""
-        target = Path(destination)
-        self.calls.append({
-            'url': url,
-            'destination': target,
-            'on_progress': on_progress,
-        })
-        if self.payload is not None:
-            target.write_bytes(self.payload)
-        if self.error is not None:
-            raise self.error
-        return target
-
-
-def test_download_candidate_raises_on_download_failure(tmp_path, monkeypatch):
-    """下载器失败时抛错，保留已下载文件以支持续传。"""
-    download = _StubDownload(payload=b'partial', error=DownloadError('boom'))
-    _install_stub_download(monkeypatch, download)
-    destination = tmp_path / 'gui.exe'
-    callback = lambda completed, total: None
-
-    with pytest.raises(UpdateDownloadError):
-        download_candidate(
-            _candidate(), destination, on_progress=callback)
-
-    assert destination.read_bytes() == b'partial'
-    assert download.calls[0]['on_progress'] is callback
-
-
-def test_download_candidate_rejects_digest_mismatch(tmp_path, monkeypatch):
-    """文件大小正确但摘要不符时抛错并删除坏文件。"""
-    download = _StubDownload(payload=b'\x00' * 8)
-    _install_stub_download(monkeypatch, download)
-    destination = tmp_path / 'gui.exe'
-
-    with pytest.raises(UpdateDownloadError):
-        download_candidate(_candidate(size=8, sha256='1' * 64), destination)
-
-    assert not destination.exists()
-
-
-def test_download_candidate_rejects_size_mismatch(tmp_path, monkeypatch):
-    """写出字节数与候选大小不符时抛错并删除坏文件。"""
-    download = _StubDownload(payload=b'\x00' * 3)
-    _install_stub_download(monkeypatch, download)
-    destination = tmp_path / 'gui.exe'
-
-    with pytest.raises(UpdateDownloadError):
-        download_candidate(_candidate(size=8), destination)
-
-    assert not destination.exists()
-
-
 _PAYLOAD = b'2RPM'
 
 
@@ -580,50 +510,6 @@ def _matching_candidate():
     return _candidate(
         size=len(_PAYLOAD),
         sha256=hashlib.sha256(_PAYLOAD).hexdigest())
-
-
-@pytest.mark.parametrize('identity', [
-    None,
-    BuildIdentity('v9.9.9', 'PyInstaller', 'AMD64', 'c' * 40),
-    BuildIdentity('v4.0.1', 'Nuitka', 'AMD64', 'c' * 40),
-    BuildIdentity('v4.0.1', 'PyInstaller', 'ARM64', 'c' * 40),
-    BuildIdentity('v4.0.1', 'PyInstaller', 'AMD64', 'c' * 40, 'Other', 'gui'),
-    BuildIdentity('v4.0.1', 'PyInstaller', 'AMD64', 'c' * 40, '2RPM', 'cli'),
-    BuildIdentity('v4.0.1', 'PyInstaller', 'AMD64', 'c' * 40),
-], ids=['missing-identity', 'version-mismatch', 'tool-mismatch',
-        'architecture-mismatch', 'product-mismatch', 'component-mismatch',
-        'legacy-identity'])
-def test_download_candidate_rejects_identity(tmp_path, monkeypatch, identity):
-    """身份缺失或 version/tool/architecture 不符时抛错并删除文件。"""
-    download = _StubDownload(payload=_PAYLOAD)
-    _install_stub_download(monkeypatch, download)
-    monkeypatch.setattr(
-        self_utils, 'read_identity_resource', lambda path: identity)
-    destination = tmp_path / 'gui.exe'
-
-    with pytest.raises(UpdateDownloadError):
-        download_candidate(_matching_candidate(), destination)
-
-    assert not destination.exists()
-
-
-def test_download_candidate_returns_verified_path(tmp_path, monkeypatch):
-    """大小、摘要与身份均通过时返回下载路径并透传回调。"""
-    download = _StubDownload(payload=_PAYLOAD)
-    _install_stub_download(monkeypatch, download)
-    monkeypatch.setattr(
-        self_utils, 'read_identity_resource',
-        lambda path: BuildIdentity(
-            'v4.0.1', 'PyInstaller', 'AMD64', 'c' * 40, '2RPM', 'gui'))
-    destination = tmp_path / 'gui.exe'
-    callback = lambda completed, total: None
-
-    result = download_candidate(
-        _matching_candidate(), destination, on_progress=callback)
-
-    assert result == destination
-    assert destination.read_bytes() == _PAYLOAD
-    assert download.calls[0]['on_progress'] is callback
 
 
 def test_self_updater_default_download_verifies_candidate(tmp_path,

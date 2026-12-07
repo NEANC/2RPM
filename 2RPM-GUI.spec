@@ -15,8 +15,6 @@ analysis = Analysis(
     binaries=[],
     datas=[
         (str(ROOT / 'frontend' / 'dist'), 'frontend/dist'),
-        (str(ROOT / 'modules' / 'webgui' / 'update_helper.ps1'),
-         'modules/webgui'),
     ],
     hiddenimports=[
         'webview',

@@ -85,8 +85,6 @@ def test_spec_collects_only_host_entry_and_dist():
     assert args[0] == ['2RPM_gui.py']
     assert kwargs['datas'] == [
         (str(DIST), 'frontend/dist'),
-        (str(ROOT / 'modules' / 'webgui' / 'update_helper.ps1'),
-         'modules/webgui'),
     ]
 
 
