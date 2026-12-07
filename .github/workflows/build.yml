@@ -20,6 +20,8 @@ jobs:
     outputs:
       ref_name: ${{ github.ref_name }}
       tag: ${{ steps.set_tag.outputs.tag }}
+      version: ${{ steps.set_tag.outputs.tag }}
+      source_sha: ${{ github.sha }}
       prerelease: ${{ steps.set_pre.outputs.prerelease }}
     steps:
       # 检查代码库
@@ -50,86 +52,6 @@ jobs:
           else
             echo "prerelease=true" | tee -a $GITHUB_OUTPUT
           fi
-
-      # 自动生成变更日志
-      - name: Generate Changelog
-        id: generate_changelog
-        run: |
-          echo "=== Generating Changelog ==="
-          current_tag="${{ steps.set_tag.outputs.tag }}"
-          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
-            # 查找基准版本
-            if [[ "${{ steps.set_pre.outputs.prerelease }}" == "false" ]]; then
-              # 正式版：回追到上一个稳定版 (vX.Y.Z)，包含所有 pre-release 的变更
-              previous_base=$(git tag --sort=-creatordate | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | grep -v "^${current_tag}$" | head -1 || echo "")
-            fi
-            if [[ -z "${previous_base:-}" ]]; then
-              # pre-release 或找不到稳定版：增量（距上一个任意 tag）
-              previous_base=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || echo "")
-            fi
-            if [[ -n "$previous_base" ]]; then
-              echo "Generating changelog from $previous_base to $current_tag"
-              # 获取非合并提交列表
-              git log --oneline --no-merges "$previous_base..HEAD" > raw_commits.txt
-
-              # 收集被 revert 的原始提交 SHA，同时过滤 revert 提交本身
-              > filtered_commits.txt
-              while IFS= read -r line; do
-                sha=$(echo "$line" | cut -d' ' -f1)
-                # 检查是否为 revert 提交
-                if git log -1 --format="%s" "$sha" | grep -qi "^Revert "; then
-                  # 解析 revert 消息中的原始提交 SHA
-                  reverted=$(git log -1 --format="%B" "$sha" | grep -oP 'This reverts commit \K[a-f0-9]+' | head -1)
-                  if [[ -n "$reverted" ]]; then
-                    echo "$reverted" >> reverted_shas.txt
-                  fi
-                  # 跳过该 revert 提交
-                  continue
-                fi
-                # 检查是否为被 revert 的原始提交
-                if [[ -f reverted_shas.txt ]] && grep -q "^$sha$" reverted_shas.txt 2>/dev/null; then
-                  continue
-                fi
-                echo "$line" >> filtered_commits.txt
-              done < raw_commits.txt
-
-              total_commits=$(wc -l < filtered_commits.txt)
-              # 正式版取前15个，pre-release 取前8个
-              if [[ "${{ steps.set_pre.outputs.prerelease }}" == "false" ]]; then
-                head -15 filtered_commits.txt > CHANGELOG.md
-                # 正式版无论数量都放置 Full Changelog 链接
-                echo "" >> CHANGELOG.md
-                echo "**Full Changelog**: https://github.com/${{ github.repository }}/compare/$previous_base...$current_tag" >> CHANGELOG.md
-              else
-                head -8 filtered_commits.txt > CHANGELOG.md
-                if [[ $total_commits -gt 8 ]]; then
-                  echo "" >> CHANGELOG.md
-                  echo "**Full Changelog**: https://github.com/${{ github.repository }}/compare/$previous_base...$current_tag" >> CHANGELOG.md
-                fi
-              fi
-              rm -f reverted_shas.txt raw_commits.txt filtered_commits.txt
-            else
-              echo "First release, no previous tag found"
-              # 首次发布，只取前8个非合并提交
-              git log --oneline --no-merges | head -8 > CHANGELOG.md
-            fi
-            # Add header
-            echo "## What's Changed" > temp_changelog.md
-            echo "" >> temp_changelog.md
-            cat CHANGELOG.md >> temp_changelog.md
-            mv temp_changelog.md CHANGELOG.md
-          else
-            echo "Skipping changelog for development build"
-          fi
-
-      # 上传变更日志
-      - name: Upload Changelog
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: actions/upload-artifact@v7
-        with:
-          name: changelog
-          path: CHANGELOG.md
-          retention-days: 1
 
   # Nuitka 构建
   build-nuitka:
@@ -381,51 +303,23 @@ jobs:
           path: dist/2RPM.exe
           retention-days: 1
 
-  # 发布步骤
+  # GUI 构建：由被调用工作流自行检测变更，手动运行强制构建
+  build-gui:
+    name: Build GUI
+    needs: meta
+    uses: ./.github/workflows/build-webgui.yml
+    with:
+      version: ${{ needs.meta.outputs.version }}
+      source_sha: ${{ needs.meta.outputs.source_sha }}
+
+  # 发布步骤：仅 tag push 触发
   release:
     name: Publish Release
-    needs: [meta, build-nuitka, build-pyinstaller]
-    runs-on: ubuntu-latest
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    steps:
-      # 下载所有构建产物
-      - name: Download artifacts from GitHub
-        uses: actions/download-artifact@v7
-        with:
-          path: assets
-
-      # 整理和清理文件
-      - name: Clean up files
-        run: |
-          # 检查并创建必要的目录
-          mkdir -p release
-
-          # 移动和重命名 Nuitka 构建产物
-          if [ -d "assets/2RPM-Nuitka-${{ needs.meta.outputs.tag }}" ]; then
-            cp -f "assets/2RPM-Nuitka-${{ needs.meta.outputs.tag }}/2RPM.exe" "release/2RPM-Nuitka-${{ needs.meta.outputs.tag }}.exe"
-          fi
-
-          # 移动和重命名 PyInstaller 构建产物
-          if [ -d "assets/2RPM-PyInstaller-${{ needs.meta.outputs.tag }}" ]; then
-            cp -f "assets/2RPM-PyInstaller-${{ needs.meta.outputs.tag }}/2RPM.exe" "release/2RPM-PyInstaller-${{ needs.meta.outputs.tag }}.exe"
-          fi
-
-          # 复制变更日志
-          if [ -f "assets/changelog/CHANGELOG.md" ]; then
-            cp -f "assets/changelog/CHANGELOG.md" "release/CHANGELOG.md"
-          fi
-
-          # 清理临时目录
-          rm -rf assets
-        shell: bash
-
-      # 发布 Release
-      - name: Publish release to GitHub
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ needs.meta.outputs.tag }}
-          name: ${{ needs.meta.outputs.tag }}
-          body_path: release/CHANGELOG.md
-          files: |
-            release/*.exe
-          prerelease: ${{ needs.meta.outputs.prerelease != 'false' }}
+    needs: [meta, build-nuitka, build-pyinstaller, build-gui]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    uses: ./.github/workflows/releases.yml
+    with:
+      tag: ${{ needs.meta.outputs.tag }}
+      prerelease: ${{ needs.meta.outputs.prerelease }}
+      version: ${{ needs.meta.outputs.version }}
+      gui_built: ${{ needs.build-gui.outputs.built }}
