@@ -11,6 +11,7 @@ import threading
 from ctypes import wintypes
 from pathlib import Path
 
+from modules.webgui import runtime
 from modules.webgui import worker_protocol
 from modules.webgui.contracts import PROTOCOL_VERSION
 from modules.webgui.test_service import TestResult
@@ -158,7 +159,7 @@ def _default_command():
     Returns:
         list[str]: 可执行文件与可选脚本路径。
     """
-    if getattr(sys, 'frozen', False):
+    if runtime.is_frozen():
         return [sys.executable]
     return [sys.executable, str(ROOT / '2RPM_gui.py')]
 
@@ -169,7 +170,7 @@ def _default_cwd():
     Returns:
         Path: worker 的固定工作目录。
     """
-    if getattr(sys, 'frozen', False):
+    if runtime.is_frozen():
         return Path(sys.executable).parent
     return ROOT
 

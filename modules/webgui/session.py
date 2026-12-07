@@ -19,6 +19,7 @@ from modules.monitor_target import resolve_monitor_target
 from modules.utils import get_program_directory
 from modules.webgui import fields
 from modules.webgui import page_commands
+from modules.webgui import runtime
 from modules.webgui import target_order
 from modules.webgui import update_install
 from modules.webgui.contracts import ACTION_NAMES
@@ -1245,7 +1246,7 @@ class Session:
         Returns:
             Path: 安装根目录。
         """
-        if getattr(sys, 'frozen', False):
+        if runtime.is_frozen():
             return Path(sys.executable).parent
         return self._program_dir
 

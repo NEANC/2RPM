@@ -10,6 +10,7 @@ import tempfile
 import threading
 from pathlib import Path
 
+from modules.webgui import runtime
 from modules.webgui.build_identity import current_identity
 from modules.webgui.build_identity import read_identity_resource
 from modules.webgui.update_catalog import KNOWN_TOOLS
@@ -80,7 +81,7 @@ def _default_local_versions():
         dict[str, dict]: 组件到 version/tool/architecture 的映射。
     """
     local = {}
-    frozen = bool(getattr(sys, 'frozen', False))
+    frozen = runtime.is_frozen()
     identity = current_identity(frozen=frozen)
     if identity is not None and identity.tool in KNOWN_TOOLS:
         local['gui'] = {

@@ -308,6 +308,29 @@ def test_find_updates_unified_release_both_components():
         'gui': 'v4.0.1', 'cli': 'v4.0.1'}
 
 
+def test_find_updates_unified_release_gui_nuitka():
+    """统一发布同时含两种 GUI 资产时，Nuitka 本地工具选中 Nuitka 资产。"""
+    release = {
+        'id': 70,
+        'tag_name': 'v4.0.1',
+        'prerelease': False,
+        'assets': [
+            _asset(release_names('PyInstaller', 'v4.0.1')[0], asset_id=71),
+            _asset(release_names('Nuitka', 'v4.0.1')[0], asset_id=72),
+        ],
+    }
+    local = {
+        'gui': {'version': 'v4.0.0', 'tool': 'Nuitka',
+                'architecture': 'AMD64'},
+    }
+
+    result = find_updates([release], local, False)
+
+    assert result['gui'].asset_name == release_names('Nuitka', 'v4.0.1')[0]
+    assert result['gui'].tool == 'Nuitka'
+    assert result['gui'].version == 'v4.0.1'
+
+
 def test_find_updates_unified_release_cli_only_falls_back():
     """统一发布缺 GUI 资产时，GUI 回退到更旧的历史发布。"""
     local = {

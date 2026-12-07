@@ -109,6 +109,33 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      - name: Write GUI Nuitka identity
+        env:
+          WEBGUI_VERSION: ${{ inputs.version }}
+          WEBGUI_COMMIT: ${{ inputs.source_sha || github.sha }}
+        run: .\.venv-build\Scripts\python.exe tools/build_webgui.py --component gui --tool Nuitka --version "$env:WEBGUI_VERSION" --commit "$env:WEBGUI_COMMIT"
+
+      - name: Install Nuitka
+        run: .\.venv-build\Scripts\python.exe -m pip install nuitka ordered-set zstandard
+
+      - name: Build GUI executable with Nuitka
+        run: |
+          .\.venv-build\Scripts\python.exe -m nuitka --onefile --assume-yes-for-downloads --windows-console-mode=disable --include-data-dir=frontend/dist=frontend/dist --include-data-files=modules/webgui/update_helper.ps1=modules/webgui/update_helper.ps1 --include-package=webview --include-package=onepush --include-package=ruamel.yaml --include-plugin-directory=modules --nofollow-import-to=tkinter --nofollow-import-to=PyQt5 --nofollow-import-to=PyQt6 --nofollow-import-to=PySide2 --nofollow-import-to=PySide6 --nofollow-import-to=*.tests --nofollow-import-to=*.pytest --output-dir=build-nuitka --output-filename=2RPM-GUI.exe --msvc=latest --lto=yes --onefile-no-compression 2RPM_gui.py
+
+      - name: Embed GUI Nuitka identity
+        env:
+          WEBGUI_VERSION: ${{ inputs.version }}
+          WEBGUI_COMMIT: ${{ inputs.source_sha || github.sha }}
+        run: .\.venv-build\Scripts\python.exe tools/build_webgui.py --component gui --tool Nuitka --version "$env:WEBGUI_VERSION" --commit "$env:WEBGUI_COMMIT" --embed-exe build-nuitka/2RPM-GUI.exe
+
+      - name: Upload Nuitka GUI artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: 2rpm-nuitka-gui
+          path: build-nuitka/2RPM-GUI.exe
+          if-no-files-found: error
+          retention-days: 1
+
       - name: Mark built
         id: mark
         run: echo "built=true" >> "$env:GITHUB_OUTPUT"

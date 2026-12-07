@@ -6,7 +6,6 @@ import base64
 import mimetypes
 import re
 import secrets
-import sys
 import threading
 import webbrowser
 from http.server import BaseHTTPRequestHandler
@@ -15,7 +14,7 @@ from pathlib import Path
 from urllib.parse import unquote
 from urllib.parse import urlsplit
 
-from modules.utils import get_program_directory
+from modules.webgui import runtime
 
 _PREVIEW_ID = re.compile(r'^[0-9a-f]{16}$')
 
@@ -32,14 +31,12 @@ _EXTERNAL_SCHEMES = frozenset({'http', 'https'})
 
 
 def default_dist_root():
-    """返回静态前端目录：打包后位于解包目录，源码运行时位于程序目录。
+    """返回静态前端目录：打包后位于数据根，源码运行时位于仓库根。
 
     Returns:
         Path: ``frontend/dist`` 的绝对路径。
     """
-    bundle = getattr(sys, '_MEIPASS', None)
-    base = Path(bundle) if bundle else Path(get_program_directory())
-    return base / 'frontend' / 'dist'
+    return runtime.bundle_root() / 'frontend' / 'dist'
 
 
 def _not_found(handler):

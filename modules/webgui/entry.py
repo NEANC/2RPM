@@ -24,6 +24,7 @@ from modules.config_document import new_document
 from modules.config_document import normalize_config_path
 from modules.config_document import read_document
 from modules.utils import get_program_directory
+from modules.webgui import runtime
 from modules.webgui import update_install
 from modules.webgui.bridge import Bridge
 from modules.webgui.dispatcher import Dispatcher
@@ -110,7 +111,7 @@ def _install_root():
     Returns:
         Path: 冻结时取当前 EXE 目录，源码取程序目录。
     """
-    if getattr(sys, 'frozen', False):
+    if runtime.is_frozen():
         return Path(sys.executable).parent
     return Path(get_program_directory())
 
@@ -212,7 +213,7 @@ def _stream_probe_payload():
     return {
         'stdout': sys.stdout is not None,
         'stderr': sys.stderr is not None,
-        'frozen': bool(getattr(sys, 'frozen', False)),
+        'frozen': runtime.is_frozen(),
     }
 
 
@@ -240,11 +241,7 @@ def _frontend_entry_readable():
     Returns:
         bool: 入口文件存在且可读取时为 True。
     """
-    if getattr(sys, 'frozen', False):
-        base = Path(sys._MEIPASS)
-    else:
-        base = Path(__file__).resolve().parents[2]
-    entry_path = base / 'frontend' / 'dist' / 'index.html'
+    entry_path = runtime.bundle_root() / 'frontend' / 'dist' / 'index.html'
     try:
         if not entry_path.is_file():
             return False

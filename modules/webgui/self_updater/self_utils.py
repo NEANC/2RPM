@@ -10,6 +10,8 @@ import sys
 from pathlib import Path
 from typing import Optional, Tuple
 
+from modules.webgui import runtime
+
 
 def calculate_sha256(file_path: Path) -> str:
     """计算文件的 SHA256 哈希值"""
@@ -28,8 +30,8 @@ def detect_package_type() -> Tuple[bool, str]:
         (是否为打包后程序, 打包方式名称)
     """
     is_py_script = Path(sys.argv[0]).suffix.lower() == '.py'
-    is_pyinstaller = getattr(sys, 'frozen', False) or hasattr(sys, '_MEIPASS')
-    is_nuitka = hasattr(sys, '__compiled__')
+    is_pyinstaller = runtime.is_pyinstaller()
+    is_nuitka = runtime.is_nuitka()
 
     is_bundled = (not is_py_script) or is_pyinstaller or is_nuitka
 

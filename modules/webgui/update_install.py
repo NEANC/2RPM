@@ -10,12 +10,12 @@ import secrets
 import shutil
 import stat
 import subprocess
-import sys
 import time
 from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
 
+from modules.webgui import runtime
 from modules.webgui.self_updater.self_utils import calculate_sha256
 from modules.webgui.update_catalog import Candidate
 
@@ -107,16 +107,12 @@ class InstallPlan:
 
 
 def helper_source_path():
-    """返回可信 Helper 模板位置，兼容源码与冻结布局。
+    """返回可信 Helper 模板位置，兼容源码与打包布局。
 
     Returns:
-        Path: 仓库内或 ``sys._MEIPASS`` 下的 Helper 脚本路径。
+        Path: 仓库内或打包数据根下的 Helper 脚本路径。
     """
-    if getattr(sys, 'frozen', False):
-        base = Path(sys._MEIPASS)
-    else:
-        base = Path(__file__).resolve().parents[2]
-    return base / 'modules' / 'webgui' / HELPER_NAME
+    return runtime.bundle_root() / 'modules' / 'webgui' / HELPER_NAME
 
 
 def _process_creation_epoch(pid):

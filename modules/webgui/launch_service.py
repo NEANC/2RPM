@@ -18,6 +18,7 @@ from modules.config_document import normalize_config_path
 from modules.config_document import patch_document
 from modules.config_document import read_document
 from modules.config_rules import analyze_config
+from modules.webgui import runtime
 from modules.webgui.build_identity import current_identity
 from modules.webgui.contracts import STATUS_ERROR
 from modules.webgui.contracts import STATUS_OK
@@ -176,7 +177,7 @@ class LaunchService:
         self._session = session
         self._identity_provider = identity_provider or (
             lambda: current_identity(
-                frozen=bool(getattr(sys, 'frozen', False)),
+                frozen=runtime.is_frozen(),
                 executable=Path(sys.executable)))
         self._resolver = resolver or resolve_cli_command
         self._process_launcher = process_launcher or launch_cli
@@ -509,7 +510,7 @@ class LaunchService:
             return self._error(request_id, 'no_document')
         try:
             command = self._resolver(
-                Path(sys.executable), bool(getattr(sys, 'frozen', False)),
+                Path(sys.executable), runtime.is_frozen(),
                 Path(session.program_dir), identity,
                 resource_reader=self._resource_reader)
         except CliLocationError:
@@ -519,7 +520,7 @@ class LaunchService:
             self._clear()
             return self._error(request_id, 'launch_failed')
         environment = None
-        if getattr(sys, 'frozen', False) and identity.tool == 'PyInstaller':
+        if runtime.is_pyinstaller() and identity.tool == 'PyInstaller':
             environment = {**os.environ, 'PYINSTALLER_RESET_ENVIRONMENT': '1'}
         try:
             result = self._process_launcher(
