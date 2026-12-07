@@ -23,6 +23,8 @@ from desktop_support import restricted_env
 from desktop_support import terminate
 from desktop_support import wait_exit
 from desktop_support import wait_for_window
+from desktop_support import visible_windows
+from desktop_support import window_owner
 from modules.config import _make_write_yaml
 from modules.config import get_default_config
 from modules.webgui import update_install
@@ -321,13 +323,18 @@ def test_frozen_cli_only_update_replaces_target(
     old_gui_sha = _sha256(old_gui)
     old_cli_sha = _sha256(old_cli)
 
+    gui_process = None
     helper = None
     try:
+        gui_process, hwnd = _launch_old_gui(old_gui, tmp_path)
+        owner = psutil.Process(window_owner(hwnd))
+        created_at = owner.create_time()
+        initiator = _initiator_of(owner)
         downloaded = _download(tmp_path, 'cli', cli_exe)
         candidate = _candidate('cli', cli_exe)
         plan = _make_plan(
             monkeypatch, root,
-            ((candidate, old_cli, downloaded),), (DEAD_PID, '0'))
+            ((candidate, old_cli, downloaded),), initiator)
 
         helper = update_install.start_install(plan)
         assert update_install.wait_for_terminal(
@@ -343,13 +350,20 @@ def test_frozen_cli_only_update_replaces_target(
                       if item.candidate.component == 'cli')
         assert _sha256(member.backup) == old_cli_sha
         assert _sha256(old_gui) == old_gui_sha, 'CLI 单独更新改动了 GUI'
-        assert _no_gui_process(old_gui), 'CLI 单独更新启动了 GUI'
+        assert gui_process.poll() is None, 'CLI 单独更新关闭了 GUI'
+        assert owner.is_running() and owner.create_time() == created_at
+        assert window_owner(hwnd) == initiator[0], 'GUI 窗口所属 PID 改变'
+        assert any(handle == hwnd for handle, _ in visible_windows(owner.pid))
+        record_metric('frozen_cli_only_gui_survived', {
+            'pid': owner.pid, 'created_at': created_at, 'hwnd': hwnd})
         assert _sha256(business) == business_digest, '业务 YAML 被改动'
         assert _run_verify(old_cli, candidate.sha256, candidate.version) == 0
     finally:
         if helper is not None and helper.poll() is None:
             helper.kill()
             helper.wait(timeout=10)
+        if gui_process is not None:
+            terminate(gui_process)
 
 
 def test_frozen_joint_update_replaces_both_targets(
