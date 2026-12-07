@@ -16,7 +16,10 @@ from pathlib import Path
 
 import pytest
 
-from modules.webgui import update_install
+from modules.webgui.build_identity import BuildIdentity
+from modules.webgui.self_updater import install
+from modules.webgui.self_updater import ps1_fragments
+from modules.webgui.self_updater import self_utils
 from modules.webgui.update_catalog import Candidate
 
 
@@ -48,6 +51,13 @@ class FakeExe
 
     static int Main(string[] args)
     {
+        string echoOut = Environment.GetEnvironmentVariable("FAKE_ECHO_OUT");
+        if (!string.IsNullOrEmpty(echoOut))
+        {
+            File.WriteAllText(echoOut, string.Join("\n", args),
+                              new UTF8Encoding(false));
+            return 0;
+        }
         if (args.Length > 0 && args[0] == "--self-update-verify")
         {
             string expectedSha = null;
@@ -251,7 +261,7 @@ class Sandbox:
     def transaction(self):
         """返回本计划的事务目录。"""
         return (
-            self.plan.install_root / update_install.TRANSACTION_DIR_NAME /
+            self.plan.install_root / install.TRANSACTION_DIR_NAME /
             self.plan.plan_id)
 
     def member(self, component):
@@ -305,7 +315,7 @@ def _make_sandbox(fake_exe, tmp_path, monkeypatch, components, *,
     targets = {}
     inputs = []
     for component in components:
-        target = install_root / update_install.STABLE_NAMES[component]
+        target = install_root / install.STABLE_NAMES[component]
         target.write_bytes(fake_exe('v4.0.0').read_bytes())
         new_version = versions.get(component, 'v4.0.1')
         downloaded = downloads / f'{component}.exe'
@@ -316,13 +326,55 @@ def _make_sandbox(fake_exe, tmp_path, monkeypatch, components, *,
         targets[component] = target
         inputs.append((_candidate(component, new_version, downloaded),
                        target, downloaded))
+    identities = {
+        component: BuildIdentity(
+            version=versions.get(component, 'v4.0.1'),
+            tool='PyInstaller',
+            architecture='AMD64',
+            commit='test',
+            product='2RPM',
+            component=component)
+        for component in components
+    }
+
+    def read_identity(path):
+        name = Path(path).name
+        key = 'gui' if name.endswith('2RPM-GUI.exe') else 'cli'
+        return identities.get(key)
+
     monkeypatch.setattr(
-        update_install, '_initiator_identity', lambda: initiator)
-    monkeypatch.setattr(update_install, 'GUI_WAIT_SECONDS', wait_seconds)
-    plan = update_install.prepare_install(
+        self_utils, 'read_identity_resource', read_identity, raising=False)
+    monkeypatch.setattr(
+        install, '_initiator_identity', lambda: initiator)
+    monkeypatch.setattr(install, 'GUI_WAIT_SECONDS', wait_seconds)
+    plan = install.prepare_install(
         tuple(inputs), restart_gui=restart_gui,
         config_path=config_path or (tmp_path / 'config.yaml'))
     return Sandbox(plan, targets, downloads)
+
+
+def _install_legacy_helper(sandbox):
+    """把静态旧 Helper 放回事务并同步计划摘要，模拟旧事务。
+
+    Args:
+        sandbox: 已生成计划的沙盒。
+
+    Returns:
+        tuple[Path, bytes]: 事务内旧 Helper 路径与原始字节。
+    """
+    data = HELPER.read_bytes()
+    helper = sandbox.transaction / 'update_helper.ps1'
+    helper.write_bytes(data)
+    plan_path = sandbox.transaction / 'plan.json'
+    payload = json.loads(plan_path.read_text(encoding='utf-8'))
+    payload['helper_sha256'] = hashlib.sha256(data).hexdigest()
+    raw = json.dumps(
+        payload, ensure_ascii=False, sort_keys=True,
+        separators=(',', ':')).encode('utf-8')
+    plan_path.write_bytes(raw)
+    (sandbox.transaction / 'plan.sha256').write_text(
+        hashlib.sha256(raw).hexdigest(), encoding='ascii')
+    return helper, data
 
 
 def _run_helper(sandbox):
@@ -334,7 +386,7 @@ def _run_helper(sandbox):
     Returns:
         int: Helper 退出码。
     """
-    process = update_install.start_install(sandbox.plan)
+    process = install.start_install(sandbox.plan)
     return process.wait(timeout=90)
 
 
@@ -482,7 +534,7 @@ def test_external_process_is_not_killed(fake_exe, tmp_path, monkeypatch):
 def test_gui_wait_timeout_cancels(fake_exe, tmp_path, monkeypatch):
     initiator = (
         os.getpid(),
-        str(update_install._process_creation_epoch(os.getpid())))
+        str(install._process_creation_epoch(os.getpid())))
     sandbox = _make_sandbox(
         fake_exe, tmp_path, monkeypatch, ('gui',),
         initiator=initiator, wait_seconds=1)
@@ -587,8 +639,8 @@ def test_start_install_rejects_tampered_helper(
     sandbox = _make_sandbox(fake_exe, tmp_path, monkeypatch, ('cli',))
     (sandbox.transaction / 'update_helper.ps1').write_bytes(b'# tampered\r\n')
 
-    with pytest.raises(update_install.UpdateInstallError):
-        update_install.start_install(sandbox.plan)
+    with pytest.raises(install.UpdateInstallError):
+        install.start_install(sandbox.plan)
 
 
 def test_start_install_rejects_tampered_plan(fake_exe, tmp_path, monkeypatch):
@@ -597,8 +649,41 @@ def test_start_install_rejects_tampered_plan(fake_exe, tmp_path, monkeypatch):
     plan_path.write_bytes(plan_path.read_bytes().replace(
         b'"schema":1', b'"schema":2'))
 
-    with pytest.raises(update_install.UpdateInstallError):
-        update_install.start_install(sandbox.plan)
+    with pytest.raises(install.UpdateInstallError):
+        install.start_install(sandbox.plan)
+
+
+def test_start_install_runs_legacy_helper_without_overwrite(
+        fake_exe, tmp_path, monkeypatch):
+    sandbox = _make_sandbox(fake_exe, tmp_path, monkeypatch, ('cli',))
+    helper, legacy = _install_legacy_helper(sandbox)
+    old = _sha256(sandbox.targets['cli'])
+
+    code = _run_helper(sandbox)
+
+    assert code == 0
+    assert sandbox.phase() == 'committed'
+    assert helper.read_bytes() == legacy
+    assert _sha256(sandbox.targets['cli']) == sandbox.member(
+        'cli').candidate.sha256
+    assert _sha256(sandbox.member('cli').backup) == old
+
+
+def test_request_recovery_runs_legacy_helper_without_overwrite(
+        fake_exe, tmp_path, monkeypatch):
+    sandbox = _make_sandbox(fake_exe, tmp_path, monkeypatch, ('cli',))
+    helper, legacy = _install_legacy_helper(sandbox)
+    old, _new = _seed_recovery_boundary(sandbox, 'partial')
+    root = sandbox.plan.install_root
+
+    assert install.inspect_installation(root)['status'] == 'recoverable'
+    process = install.request_recovery(root, sandbox.plan.plan_id)
+    assert process.wait(timeout=60) == 0
+
+    assert sandbox.phase() == 'rolled_back'
+    assert helper.read_bytes() == legacy
+    assert sandbox.targets['cli'].read_bytes() == old['cli']
+    assert sandbox.member('cli').backup.read_bytes() == old['cli']
 
 
 def _raw_inputs(fake_exe, tmp_path, component, *, target_name=None,
@@ -619,7 +704,7 @@ def _raw_inputs(fake_exe, tmp_path, component, *, target_name=None,
     install_root = target_dir or (tmp_path / 'install')
     if not install_root.exists():
         install_root.mkdir(parents=True, exist_ok=True)
-    target = install_root / (target_name or update_install.STABLE_NAMES[
+    target = install_root / (target_name or install.STABLE_NAMES[
         component])
     target.write_bytes(fake_exe('v4.0.0').read_bytes())
     downloads = tmp_path / 'downloads'
@@ -640,7 +725,7 @@ def _raw_inputs(fake_exe, tmp_path, component, *, target_name=None,
 
 def test_prepare_install_rejects_invalid_inputs(
         fake_exe, tmp_path, monkeypatch):
-    monkeypatch.setattr(update_install, '_initiator_identity',
+    monkeypatch.setattr(install, '_initiator_identity',
                         lambda: (DEAD_PID, '0'))
     good = _raw_inputs(fake_exe, tmp_path, 'cli')
     other = _raw_inputs(
@@ -658,8 +743,8 @@ def test_prepare_install_rejects_invalid_inputs(
         (missing,),
     )
     for inputs in cases:
-        with pytest.raises(update_install.UpdateInstallError):
-            update_install.prepare_install(
+        with pytest.raises(install.UpdateInstallError):
+            install.prepare_install(
                 inputs, restart_gui=False, config_path=None)
 
 
@@ -673,7 +758,7 @@ def test_prepare_install_rejects_reparse_ancestor(
         make_junction(link, actual)
     except Exception as exc:
         pytest.skip(f'无法创建 junction：{exc}')
-    monkeypatch.setattr(update_install, '_initiator_identity',
+    monkeypatch.setattr(install, '_initiator_identity',
                         lambda: (DEAD_PID, '0'))
     try:
         inputs = _raw_inputs(
@@ -681,8 +766,8 @@ def test_prepare_install_rejects_reparse_ancestor(
     except OSError as exc:
         pytest.skip(f'junction 目标不可写：{exc}')
     try:
-        with pytest.raises(update_install.UpdateInstallError):
-            update_install.prepare_install(
+        with pytest.raises(install.UpdateInstallError):
+            install.prepare_install(
                 (inputs,), restart_gui=False, config_path=None)
     finally:
         try:
@@ -693,37 +778,100 @@ def test_prepare_install_rejects_reparse_ancestor(
 
 def test_wait_for_ready_reads_only_state(tmp_path):
     plan_id = 'a' * 32
-    state = tmp_path / update_install.TRANSACTION_DIR_NAME / plan_id / (
+    state = tmp_path / install.TRANSACTION_DIR_NAME / plan_id / (
         'state.ini')
     state.parent.mkdir(parents=True)
     state.write_text(
         f'[State]\ntransaction_id = {plan_id}\nphase = prepared\n',
         encoding='utf-8')
-    assert update_install.wait_for_ready(
+    assert install.wait_for_ready(
         tmp_path, plan_id, timeout=0.2, interval=0.05) is False
 
     state.write_text(
         f'[State]\ntransaction_id = {plan_id}\nphase = ready\n',
         encoding='utf-8')
-    assert update_install.wait_for_ready(
+    assert install.wait_for_ready(
         tmp_path, plan_id, timeout=0.2) is True
 
     state.write_bytes(b'\xff\xfe\x00broken')
-    assert update_install.wait_for_ready(
+    assert install.wait_for_ready(
         tmp_path, plan_id, timeout=0.2) is False
 
 
 def test_production_install_is_disabled():
-    assert update_install.PRODUCTION_INSTALL_ENABLED is False
+    assert install.PRODUCTION_INSTALL_ENABLED is False
 
 
-def test_helper_script_is_utf8_bom_crlf():
-    data = HELPER.read_bytes()
+def test_generated_helper_is_deterministic_bom_crlf():
+    first = ps1_fragments.render_install_helper()
+    second = ps1_fragments.render_install_helper()
 
-    assert data.startswith(b'\xef\xbb\xbf')
-    assert b'\r\n' in data
-    assert b'\n' not in data.replace(b'\r\n', b'')
-    assert 'function ' in data[3:].decode('utf-8')
+    assert first == second
+    assert first.startswith(b'\xef\xbb\xbf')
+    assert b'\r\n' in first
+    assert b'\n' not in first.replace(b'\r\n', b'')
+    assert 'function ' in first[3:].decode('utf-8')
+    assert first != HELPER.read_bytes()
+
+
+def test_new_install_does_not_depend_on_static_template():
+    assert not hasattr(install, 'helper_source_path')
+    assert install.render_install_helper() == ps1_fragments.render_install_helper()
+
+
+def test_prepare_install_writes_generated_helper(fake_exe, tmp_path, monkeypatch):
+    sandbox = _make_sandbox(fake_exe, tmp_path, monkeypatch, ('cli',))
+
+    helper = sandbox.transaction / 'update_helper.ps1'
+
+    assert helper.read_bytes() == ps1_fragments.render_install_helper()
+    text = (sandbox.transaction / 'plan.json').read_text(encoding='utf-8')
+    assert _sha256(helper) == json.loads(text)['helper_sha256']
+
+
+def test_windows_argument_encoding_roundtrip(fake_exe, tmp_path):
+    values = [
+        '中文 参数', 'plain', 'quo"te', 'tail\\',
+        'C:\\dir with space\\', '',
+    ]
+    exe = fake_exe('v4.0.0')
+    values_path = tmp_path / 'values.json'
+    values_path.write_text(
+        json.dumps(values, ensure_ascii=False), encoding='utf-8')
+    out_path = tmp_path / 'echo.txt'
+    script_path = tmp_path / 'encode_args.ps1'
+    script_path.write_text(
+        "param(\n"
+        "    [string]$ExePath,\n"
+        "    [string]$OutPath,\n"
+        "    [string]$ValuesPath\n"
+        ")\n"
+        + ps1_fragments.generate_helper_argument_functions_ps1() + "\n"
+        "$raw = Get-Content -LiteralPath $ValuesPath -Raw -Encoding UTF8\n"
+        "$values = ConvertFrom-Json -InputObject $raw\n"
+        "$encoded = @($values | ForEach-Object { "
+        "ConvertTo-WindowsCommandLineArg ([string]$_) })\n"
+        "$psi = New-Object System.Diagnostics.ProcessStartInfo\n"
+        "$psi.FileName = $ExePath\n"
+        "$psi.UseShellExecute = $false\n"
+        "$psi.CreateNoWindow = $true\n"
+        "$psi.Arguments = ($encoded -join ' ')\n"
+        "$psi.EnvironmentVariables['FAKE_ECHO_OUT'] = $OutPath\n"
+        "$process = [System.Diagnostics.Process]::Start($psi)\n"
+        "if ($null -eq $process) { exit 3 }\n"
+        "$process.WaitForExit()\n"
+        "exit $process.ExitCode\n",
+        encoding='utf-8')
+
+    result = subprocess.run(
+        [str(POWERSHELL), '-NoProfile', '-NonInteractive',
+         '-ExecutionPolicy', 'Bypass', '-File', str(script_path),
+         '-ExePath', str(exe), '-OutPath', str(out_path),
+         '-ValuesPath', str(values_path)],
+        capture_output=True, timeout=60)
+
+    assert result.returncode == 0, result.stderr.decode('utf-8', 'replace')
+    assert out_path.read_text(encoding='utf-8').split('\n') == values
 
 
 def test_replace_digest_mismatch_restores_intent(
@@ -731,12 +879,12 @@ def test_replace_digest_mismatch_restores_intent(
     initiator = subprocess.Popen(
         [sys.executable, '-c', 'import time; time.sleep(120)'])
     try:
-        epoch = update_install._process_creation_epoch(initiator.pid)
+        epoch = install._process_creation_epoch(initiator.pid)
         sandbox = _make_sandbox(
             fake_exe, tmp_path, monkeypatch, ('gui', 'cli'),
             initiator=(initiator.pid, str(epoch)), wait_seconds=30)
         old = {name: _sha256(path) for name, path in sandbox.targets.items()}
-        process = update_install.start_install(sandbox.plan)
+        process = install.start_install(sandbox.plan)
         _wait_phase(sandbox, 'ready', timeout=60, process=process)
         sandbox.member('cli').staged.write_bytes(b'corrupted-after-ready')
         initiator.terminate()
@@ -765,9 +913,9 @@ def test_start_install_uses_fixed_arguments(fake_exe, tmp_path, monkeypatch):
         captured['kwargs'] = kwargs
         return _DummyProcess()
 
-    monkeypatch.setattr(update_install.subprocess, 'Popen', fake_popen)
+    monkeypatch.setattr(install.subprocess, 'Popen', fake_popen)
 
-    process = update_install.start_install(sandbox.plan)
+    process = install.start_install(sandbox.plan)
 
     assert isinstance(process, _DummyProcess)
     arguments = captured['arguments']
@@ -787,7 +935,7 @@ def test_start_install_uses_fixed_arguments(fake_exe, tmp_path, monkeypatch):
 
 def test_wait_for_ready_stops_when_process_exited(tmp_path):
     plan_id = 'b' * 32
-    state = tmp_path / update_install.TRANSACTION_DIR_NAME / plan_id / (
+    state = tmp_path / install.TRANSACTION_DIR_NAME / plan_id / (
         'state.ini')
     state.parent.mkdir(parents=True)
     state.write_text(
@@ -795,7 +943,7 @@ def test_wait_for_ready_stops_when_process_exited(tmp_path):
         encoding='utf-8')
     started = time.monotonic()
 
-    assert update_install.wait_for_ready(
+    assert install.wait_for_ready(
         tmp_path, plan_id, timeout=5.0,
         process=_ExitedProcess()) is False
     assert time.monotonic() - started < 2.0
@@ -803,26 +951,26 @@ def test_wait_for_ready_stops_when_process_exited(tmp_path):
     state.write_text(
         '[State]\ntransaction_id = ' + 'c' * 32 + '\nphase = ready\n',
         encoding='utf-8')
-    assert update_install.wait_for_ready(
+    assert install.wait_for_ready(
         tmp_path, plan_id, timeout=0.2) is False
 
 
 def test_wait_for_terminal_reads_terminal_and_exit(tmp_path):
     plan_id = 'd' * 32
-    state = tmp_path / update_install.TRANSACTION_DIR_NAME / plan_id / (
+    state = tmp_path / install.TRANSACTION_DIR_NAME / plan_id / (
         'state.ini')
     state.parent.mkdir(parents=True)
     state.write_text(
         f'[State]\ntransaction_id = {plan_id}\nphase = committed\n',
         encoding='utf-8')
-    assert update_install.wait_for_terminal(
+    assert install.wait_for_terminal(
         tmp_path, plan_id, timeout=0.2) == 'committed'
 
     state.write_text(
         f'[State]\ntransaction_id = {plan_id}\nphase = prepared\n',
         encoding='utf-8')
     started = time.monotonic()
-    assert update_install.wait_for_terminal(
+    assert install.wait_for_terminal(
         tmp_path, plan_id, timeout=5.0,
         process=_ExitedProcess()) is None
     assert time.monotonic() - started < 2.0
@@ -830,7 +978,7 @@ def test_wait_for_terminal_reads_terminal_and_exit(tmp_path):
     state.write_text(
         '[State]\ntransaction_id = ' + 'e' * 32 + '\nphase = committed\n',
         encoding='utf-8')
-    assert update_install.wait_for_terminal(
+    assert install.wait_for_terminal(
         tmp_path, plan_id, timeout=0.2) is None
 
 
@@ -853,7 +1001,7 @@ class _StateWritingProcess:
 
 def test_wait_after_process_exit_rereads_state(tmp_path):
     plan_id = 'f' * 32
-    state = tmp_path / update_install.TRANSACTION_DIR_NAME / plan_id / (
+    state = tmp_path / install.TRANSACTION_DIR_NAME / plan_id / (
         'state.ini')
     state.parent.mkdir(parents=True)
     state.write_text(
@@ -865,7 +1013,7 @@ def test_wait_after_process_exit_rereads_state(tmp_path):
             f'[State]\ntransaction_id = {plan_id}\nphase = ready\n',
             encoding='utf-8')
 
-    assert update_install.wait_for_ready(
+    assert install.wait_for_ready(
         tmp_path, plan_id, timeout=0.5, interval=0.01,
         process=_StateWritingProcess(mark_ready)) is True
 
@@ -879,7 +1027,7 @@ def test_wait_after_process_exit_rereads_state(tmp_path):
             'helper_pid = 1234\n',
             encoding='utf-8')
 
-    assert update_install.wait_for_terminal(
+    assert install.wait_for_terminal(
         tmp_path, plan_id, timeout=0.5, interval=0.01,
         process=_StateWritingProcess(mark_committed)) == 'committed'
 
@@ -1036,7 +1184,7 @@ def _hold_install_lock(install_root):
     Returns:
         int: 需要随后关闭的文件句柄。
     """
-    lock_path = Path(install_root) / update_install.TRANSACTION_DIR_NAME / (
+    lock_path = Path(install_root) / install.TRANSACTION_DIR_NAME / (
         'install.lock')
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     lock_path.touch(exist_ok=True)
@@ -1065,7 +1213,7 @@ def _install_lock_is_free(install_root):
     Returns:
         bool: 可独占打开时为 True；锁被占用或不存在时为 False。
     """
-    lock_path = Path(install_root) / update_install.TRANSACTION_DIR_NAME / (
+    lock_path = Path(install_root) / install.TRANSACTION_DIR_NAME / (
         'install.lock')
     if not lock_path.is_file():
         return True
@@ -1088,7 +1236,7 @@ def test_duplicate_state_blocks_python_and_helper(
     state.write_text(state.read_text(encoding='utf-8') + duplicate + '\n',
                      encoding='utf-8')
     before = sandbox.targets['cli'].read_bytes()
-    report = update_install.inspect_installation(sandbox.plan.install_root)
+    report = install.inspect_installation(sandbox.plan.install_root)
     result = _invoke_helper(
         sandbox, '-Mode', 'Recover', '-TransactionId', sandbox.plan.plan_id)
     assert (report['status'], result.returncode) == ('blocked', 16)
@@ -1101,7 +1249,7 @@ def test_duplicate_state_blocks_python_and_helper(
 def test_terminal_wait_ignores_previous_recovery_result(
         tmp_path, monkeypatch, exit_code, new_pid, expected):
     plan_id = 'a' * 32
-    state = tmp_path / update_install.TRANSACTION_DIR_NAME / plan_id / 'state.ini'
+    state = tmp_path / install.TRANSACTION_DIR_NAME / plan_id / 'state.ini'
     state.parent.mkdir(parents=True)
     state.write_text(
         f'transaction_id={plan_id}\nhelper_pid=9999\nphase=recovery_required\n',
@@ -1122,15 +1270,15 @@ def test_terminal_wait_ignores_previous_recovery_result(
             encoding='utf-8')
         finished = True
 
-    monkeypatch.setattr(update_install.time, 'sleep', finish)
-    result = update_install.wait_for_terminal(
+    monkeypatch.setattr(install.time, 'sleep', finish)
+    result = install.wait_for_terminal(
         tmp_path, plan_id, process=Process(), timeout=1)
     assert finished
     assert result == expected
 
 
 def test_inspect_installation_clear_without_transactions(tmp_path):
-    report = update_install.inspect_installation(tmp_path)
+    report = install.inspect_installation(tmp_path)
 
     assert report['status'] == 'clear'
     assert report['transaction_id'] is None
@@ -1138,12 +1286,12 @@ def test_inspect_installation_clear_without_transactions(tmp_path):
 
 
 def test_inspect_installation_blocks_illegal_entries(tmp_path):
-    transaction_root = tmp_path / update_install.TRANSACTION_DIR_NAME
+    transaction_root = tmp_path / install.TRANSACTION_DIR_NAME
     transaction_root.mkdir()
     (transaction_root / 'misc.txt').write_text('x', encoding='utf-8')
     (transaction_root / 'not-a-transaction').mkdir()
 
-    report = update_install.inspect_installation(tmp_path)
+    report = install.inspect_installation(tmp_path)
 
     assert report['status'] == 'blocked'
 
@@ -1154,7 +1302,7 @@ def test_inspect_installation_blocks_corrupt_plan(
     plan_path = sandbox.transaction / 'plan.json'
     plan_path.write_bytes(plan_path.read_bytes() + b' ')
 
-    report = update_install.inspect_installation(sandbox.plan.install_root)
+    report = install.inspect_installation(sandbox.plan.install_root)
 
     assert report['status'] == 'blocked'
     assert report['transaction_id'] == sandbox.plan.plan_id
@@ -1162,10 +1310,10 @@ def test_inspect_installation_blocks_corrupt_plan(
 
 def test_inspect_installation_clear_keeps_empty_transaction_root(tmp_path):
     """空事务根视为 clear，且只读探测不留下锁文件。"""
-    transaction_root = tmp_path / update_install.TRANSACTION_DIR_NAME
+    transaction_root = tmp_path / install.TRANSACTION_DIR_NAME
     transaction_root.mkdir()
 
-    report = update_install.inspect_installation(tmp_path)
+    report = install.inspect_installation(tmp_path)
 
     assert report['status'] == 'clear'
     assert list(transaction_root.iterdir()) == []
@@ -1173,10 +1321,10 @@ def test_inspect_installation_clear_keeps_empty_transaction_root(tmp_path):
 
 def test_inspect_installation_blocks_transaction_root_file(tmp_path):
     """事务根不是目录时不得当作 clear。"""
-    (tmp_path / update_install.TRANSACTION_DIR_NAME).write_text(
+    (tmp_path / install.TRANSACTION_DIR_NAME).write_text(
         'x', encoding='utf-8')
 
-    assert update_install.inspect_installation(tmp_path)['status'] == 'blocked'
+    assert install.inspect_installation(tmp_path)['status'] == 'blocked'
 
 
 def test_inspect_installation_blocks_transaction_without_state(
@@ -1184,7 +1332,7 @@ def test_inspect_installation_blocks_transaction_without_state(
     """缺少 state.ini 的事务无法解析，归为 blocked。"""
     sandbox = _make_sandbox(fake_exe, tmp_path, monkeypatch, ('cli',))
 
-    report = update_install.inspect_installation(sandbox.plan.install_root)
+    report = install.inspect_installation(sandbox.plan.install_root)
 
     assert report['status'] == 'blocked'
     assert report['transaction_id'] == sandbox.plan.plan_id
@@ -1206,7 +1354,7 @@ def test_inspect_installation_blocks_reparse_target(
     except (OSError, NotImplementedError) as exc:
         pytest.skip(f'无法创建符号链接：{exc}')
 
-    report = update_install.inspect_installation(sandbox.plan.install_root)
+    report = install.inspect_installation(sandbox.plan.install_root)
 
     assert report['status'] == 'blocked'
 
@@ -1225,17 +1373,17 @@ def test_inspect_installation_allows_clean_junction_ancestor(tmp_path):
     except OSError as exc:
         pytest.skip(f'junction 不可用：{exc}')
     try:
-        assert update_install.inspect_installation(
+        assert install.inspect_installation(
             install_root)['status'] == 'clear'
 
         real_root = tmp_path / 'real-install'
         real_root.mkdir()
         target_dir = tmp_path / 'transaction-target'
         target_dir.mkdir()
-        transaction_root = real_root / update_install.TRANSACTION_DIR_NAME
+        transaction_root = real_root / install.TRANSACTION_DIR_NAME
         make_junction(transaction_root, target_dir)
         try:
-            assert update_install.inspect_installation(
+            assert install.inspect_installation(
                 real_root)['status'] == 'blocked'
         finally:
             os.rmdir(transaction_root)
@@ -1255,13 +1403,13 @@ def test_inspect_installation_active_when_lock_held_for_terminal_transaction(
     root = sandbox.plan.install_root
     handle = _hold_install_lock(root)
     try:
-        report = update_install.inspect_installation(root)
+        report = install.inspect_installation(root)
         assert report['status'] == 'active'
         assert report['transaction_id'] == sandbox.plan.plan_id
     finally:
         _release_install_lock(handle)
 
-    assert update_install.inspect_installation(root)['status'] == 'clear'
+    assert install.inspect_installation(root)['status'] == 'clear'
 
 
 @pytest.mark.parametrize(
@@ -1272,7 +1420,7 @@ def test_recovery_persistent_state_boundaries(
     old, new = _seed_recovery_boundary(sandbox, boundary)
     root = sandbox.plan.install_root
 
-    report = update_install.inspect_installation(root)
+    report = install.inspect_installation(root)
 
     if boundary == 'committed':
         assert report['status'] == 'clear'
@@ -1286,7 +1434,7 @@ def test_recovery_persistent_state_boundaries(
         assert report['status'] == 'recoverable'
         assert report['transaction_id'] == sandbox.plan.plan_id
         assert '--recover-transaction' in report['message']
-        process = update_install.request_recovery(root, sandbox.plan.plan_id)
+        process = install.request_recovery(root, sandbox.plan.plan_id)
         assert process.wait(timeout=60) == 0
         assert sandbox.phase() == 'rolled_back'
         for name, target in sandbox.targets.items():
@@ -1311,10 +1459,10 @@ def test_recovery_blocked_by_corrupted_backup(fake_exe, tmp_path, monkeypatch):
     })
     root = sandbox.plan.install_root
 
-    report = update_install.inspect_installation(root)
+    report = install.inspect_installation(root)
     assert report['status'] == 'blocked'
-    with pytest.raises(update_install.UpdateInstallError):
-        update_install.request_recovery(root, sandbox.plan.plan_id)
+    with pytest.raises(install.UpdateInstallError):
+        install.request_recovery(root, sandbox.plan.plan_id)
 
     result = _invoke_helper(
         sandbox, '-Mode', 'Recover', '-TransactionId', sandbox.plan.plan_id)
@@ -1332,7 +1480,7 @@ def test_recovery_blocked_by_corrupted_state(fake_exe, tmp_path, monkeypatch):
     state_path = sandbox.transaction / 'state.ini'
     state_path.write_bytes(b'\xff\xfe\x00broken')
 
-    report = update_install.inspect_installation(sandbox.plan.install_root)
+    report = install.inspect_installation(sandbox.plan.install_root)
     assert report['status'] == 'blocked'
     assert report['status'] != 'clear'
 
@@ -1354,11 +1502,11 @@ def test_recovery_refused_while_writer_holds_lock(
     root = sandbox.plan.install_root
     handle = _hold_install_lock(root)
     try:
-        report = update_install.inspect_installation(root)
+        report = install.inspect_installation(root)
         assert report['status'] == 'active'
 
-        with pytest.raises(update_install.UpdateInstallError):
-            update_install.request_recovery(root, sandbox.plan.plan_id)
+        with pytest.raises(install.UpdateInstallError):
+            install.request_recovery(root, sandbox.plan.plan_id)
 
         result = _invoke_helper(
             sandbox, '-Mode', 'Recover', '-TransactionId',

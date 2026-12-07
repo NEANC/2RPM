@@ -27,7 +27,7 @@ from desktop_support import visible_windows
 from desktop_support import window_owner
 from modules.config import _make_write_yaml
 from modules.config import get_default_config
-from modules.webgui import update_install
+from modules.webgui.self_updater import install as update_install
 from modules.webgui.build_identity import read_identity_resource
 from modules.webgui.update_catalog import Candidate
 

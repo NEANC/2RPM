@@ -12,7 +12,9 @@ import pytest
 
 from modules.config_document import new_document
 from modules.webgui import update_install
+from modules.webgui.build_identity import BuildIdentity
 from modules.webgui.build_identity import release_names
+from modules.webgui.self_updater import self_utils
 from modules.webgui.contracts import DocumentKey
 from modules.webgui.contracts import document_key_to_dict
 from modules.webgui.dispatcher import Dispatcher
@@ -1141,6 +1143,11 @@ def test_start_install_failure_removes_transaction(updater, monkeypatch):
 
     monkeypatch.setattr(update_install, 'prepare_install', prepare)
     monkeypatch.setattr(update_install, 'start_install', fail)
+    monkeypatch.setattr(
+        self_utils, 'read_identity_resource',
+        lambda path: BuildIdentity(
+            'v4.0.1', 'PyInstaller', 'AMD64', 'test', '2RPM', 'cli'),
+        raising=False)
     updater.find.result = {'cli': _download_candidate('cli')}
     reply = updater.action('check_updates')
     assert reply.status == 'ok'

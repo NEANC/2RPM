@@ -10,7 +10,7 @@ from desktop_support import post_close
 from desktop_support import restricted_env
 from desktop_support import terminate
 from desktop_support import wait_for_window
-from modules.webgui import update_install
+from modules.webgui.self_updater import install as update_install
 
 
 def test_frozen_gui_recovers_partial_joint_update(
