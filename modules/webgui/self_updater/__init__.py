@@ -6,9 +6,6 @@
 from .self_updater import SelfUpdater
 from .self_utils import (
     calculate_sha256,
-    detect_package_type,
-    get_exe_path,
-    is_build_tag,
     is_prerelease,
     version_newer_than,
     version_to_tuple,
@@ -17,9 +14,6 @@ from .self_utils import (
 __all__ = [
     "SelfUpdater",
     "calculate_sha256",
-    "detect_package_type",
-    "get_exe_path",
-    "is_build_tag",
     "is_prerelease",
     "version_newer_than",
     "version_to_tuple",

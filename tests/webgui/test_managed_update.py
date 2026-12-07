@@ -614,10 +614,14 @@ def test_validate_candidate_file_accepts_matching_staging_copy(tmp_path,
     (len(_PAYLOAD), '0' * 64),
 ], ids=['size-mismatch', 'digest-mismatch'])
 def test_validate_candidate_file_rejects_size_or_digest_and_deletes(
-        tmp_path, size, sha256):
+        tmp_path, monkeypatch, size, sha256):
     """大小或摘要与候选不符时抛错并删除真实暂存副本。"""
     target = tmp_path / 'staged.exe'
     target.write_bytes(_PAYLOAD)
+    monkeypatch.setattr(
+        self_utils, 'read_identity_resource',
+        lambda path: BuildIdentity(
+            'v4.0.1', 'PyInstaller', 'AMD64', 'c' * 40, '2RPM', 'gui'))
     candidate = _candidate(size=size, sha256=sha256)
 
     with pytest.raises(ValueError):

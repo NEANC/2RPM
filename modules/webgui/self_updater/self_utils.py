@@ -1,16 +1,13 @@
 #!/usr/bin/env python3
 # -_- coding: utf-8 -_-
 
-"""自更新模块工具函数：版本比较、SHA256 计算、打包检测等。"""
+"""自更新模块工具函数：版本比较与 SHA256 计算。"""
 
 import hashlib
 import re
-import sys
 
 from pathlib import Path
-from typing import Optional, Tuple
-
-from modules.webgui import runtime
+from typing import Tuple
 
 from ..build_identity import read_identity_resource
 
@@ -76,29 +73,6 @@ def validate_candidate_file(candidate, path: Path) -> Path:
     return target
 
 
-def detect_package_type() -> Tuple[bool, str]:
-    """
-    检测当前运行环境是否为打包后的可执行文件
-
-    Returns:
-        (是否为打包后程序, 打包方式名称)
-    """
-    is_py_script = Path(sys.argv[0]).suffix.lower() == '.py'
-    is_pyinstaller = runtime.is_pyinstaller()
-    is_nuitka = runtime.is_nuitka()
-
-    is_bundled = (not is_py_script) or is_pyinstaller or is_nuitka
-
-    if is_pyinstaller:
-        package_type = "PyInstaller"
-    elif is_nuitka:
-        package_type = "Nuitka"
-    else:
-        package_type = "Nuitka"
-
-    return is_bundled, package_type
-
-
 def version_to_tuple(v: str) -> Tuple[int, ...]:
     """将版本号字符串转换为元组用于比较，兼容 vX.Y.Z 和 vX.Y.Z-prerelease.N"""
     try:
@@ -111,11 +85,6 @@ def version_to_tuple(v: str) -> Tuple[int, ...]:
 def is_prerelease(v: str) -> bool:
     """检查版本号是否为预发布版本"""
     return bool(re.search(r'-(alpha|beta|rc)', v, re.IGNORECASE))
-
-
-def is_build_tag(v: str) -> bool:
-    """检查版本号是否为构建版本（如 v0.0.1-build.gXXXXXX）"""
-    return bool(re.search(r'-build\b', v))
 
 
 def prerelease_weight(v: str) -> Tuple[int, int]:
@@ -156,13 +125,3 @@ def version_newer_than(current: str, latest: str) -> bool:
     if cur_pre and lat_pre:
         return prerelease_weight(latest) > prerelease_weight(current)
     return False
-
-
-def get_exe_path() -> Path:
-    """
-    获取当前可执行文件的真实路径
-
-    打包模式下 sys.argv[0] 指向用户双击的真实 exe；
-    源码模式下指向 .py 脚本本身。
-    """
-    return Path(sys.argv[0]).resolve()

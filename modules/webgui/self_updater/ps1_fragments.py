@@ -9,17 +9,6 @@ import textwrap
 def generate_common_base_functions_ps1() -> str:
     """生成 Helper 与 Update 共享的基础 PowerShell 函数片段。"""
     return textwrap.dedent(r"""
-        function Normalize-IniValue($value) {
-            if ($null -eq $value) { return "" }
-            return ([string]$value) -replace "(`r`n|`n|`r)", " "
-        }
-
-        function Assert-NotEmpty($name, $value) {
-            if ([string]::IsNullOrWhiteSpace($value)) {
-                throw "missing required ini value: $name"
-            }
-        }
-
         function Write-Log($level, $message) {
             try {
                 $line = "{0} -> {1} | {2} | {3}" -f $scriptTag, (Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff'), $level, $message
@@ -29,8 +18,8 @@ def generate_common_base_functions_ps1() -> str:
     """)
 
 
-def generate_common_state_functions_ps1() -> str:
-    """生成 Helper 与 Update 共享的 INI 状态读写 PowerShell 函数片段。"""
+def generate_read_ini_value_ps1() -> str:
+    """生成事务状态只读函数片段。"""
     return textwrap.dedent(r"""
         function Read-IniValue($section, $key) {
             try {
@@ -44,70 +33,6 @@ def generate_common_state_functions_ps1() -> str:
                 }
             } catch {}
             return ""
-        }
-
-        function Write-IniValue($section, $key, $value) {
-            try {
-                $value = Normalize-IniValue $value
-                $lines = @(Get-Content -LiteralPath $stateFile -Encoding UTF8 -ErrorAction Stop)
-
-                $out = New-Object System.Collections.Generic.List[string]
-                $inSection = $false
-                $sectionFound = $false
-                $keyWritten = $false
-                $keyEsc = [regex]::Escape($key)
-
-                foreach ($line in $lines) {
-                    if ($line -match '^\s*\[(.+?)\]\s*$') {
-                        if ($inSection -and -not $keyWritten) {
-                            $out.Add("$key = $value")
-                            $keyWritten = $true
-                        }
-                        $inSection = ($matches[1] -eq $section)
-                        if ($inSection) { $sectionFound = $true }
-                        $out.Add($line)
-                        continue
-                    }
-
-                    if ($inSection -and -not $keyWritten -and $line -match "^\s*$keyEsc\s*=") {
-                        $out.Add("$key = $value")
-                        $keyWritten = $true
-                        continue
-                    }
-
-                    $out.Add($line)
-                }
-
-                if (-not $sectionFound) {
-                    if ($out.Count -gt 0 -and $out[-1].Trim() -ne '') { $out.Add("") }
-                    $out.Add("[$section]")
-                    $out.Add("$key = $value")
-                } elseif ($inSection -and -not $keyWritten) {
-                    $out.Add("$key = $value")
-                }
-
-                $tmp = "$stateFile.tmp"
-                [System.IO.File]::WriteAllLines($tmp, [string[]]$out.ToArray())
-                Move-Item -LiteralPath $tmp -Destination $stateFile -Force
-            } catch {
-                Write-Log "ERROR" "Write-IniValue failed: $($_.Exception.Message)"
-                throw "Write-IniValue failed: $($_.Exception.Message)"
-            }
-        }
-
-        function Set-UpdateStatus($state, $step, $message, $progress, $level) {
-            $message = Normalize-IniValue $message
-            if ($state) { Write-IniValue "State" "state" $state }
-            if ($step) { Write-IniValue "State" "current_step" $step }
-            if ($null -ne $progress) { Write-IniValue "State" "progress" "$progress" }
-            if ($level) { Write-IniValue "State" "level" $level }
-            Write-IniValue "State" "message" $message
-            Write-IniValue "State" "updated_at" (Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff')
-            if ($level -eq "ERROR") { Write-IniValue "State" "last_error" $message }
-            Write-Log $level $message
-            try {
-                Write-Host ("[{0}] [{1}] {2} - {3}" -f (Get-Date -Format "HH:mm:ss"), $level, $step, $message)
-            } catch {}
         }
     """)
 
@@ -820,7 +745,7 @@ def generate_install_helper_ps1() -> str:
     fragments = (
         generate_install_helper_prelude_ps1(),
         generate_common_base_functions_ps1(),
-        generate_common_state_functions_ps1(),
+        generate_read_ini_value_ps1(),
         generate_helper_argument_functions_ps1(),
         generate_sha256_function_ps1(),
         generate_move_with_retry_ps1(),

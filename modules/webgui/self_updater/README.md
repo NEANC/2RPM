@@ -8,7 +8,7 @@
 self_updater/
 ├── __init__.py        # 包入口，导出 SelfUpdater 与常用工具函数
 ├── self_config.py     # 安装模型 InstallMember/InstallPlan 与事务常量
-├── self_utils.py      # 版本比较、SHA256、候选副本校验、打包检测
+├── self_utils.py      # 版本比较、SHA256、候选副本校验
 ├── catalog.py         # 发布候选拉取与筛选（Candidate、fetch_releases、find_updates）
 ├── self_updater.py    # 更新状态机 SelfUpdater 与事件类型
 ├── install.py         # 安装事务：准备、启动、等待、巡检与独立恢复
@@ -91,7 +91,7 @@ self_updater/
 | `prepare_install(inputs, *, restart_gui, config_path)` | 校验输入并在安装卷事务目录生成冻结计划，不修改目标文件。 |
 | `start_install(plan)` | 重读并校验事务后以 PowerShell 5.1 启动 Install 模式 Helper，返回未等待的进程。 |
 | `wait_for_ready(install_root, plan_id, *, timeout=30.0, interval=0.05, process=None)` | 等待事务进入可替换阶段。 |
-| `wait_for_terminal(install_root, plan_id, *, process=None, timeout=300.0, interval=0.05)` | 等待事务终态。 |
+| `wait_for_terminal(install_root, plan_id, *, process=None, timeout=300.0, interval=0.1)` | 等待事务终态。 |
 | `discard_transaction(install_root, plan_id)` | 丢弃未提交的事务目录。 |
 | `inspect_installation(root)` | 只读扫描遗留事务，返回 `clear`、`active`、`recoverable` 或 `blocked`。 |
 | `request_recovery(root, transaction_id)` | 确认可恢复后启动独立 Recover Helper。 |
@@ -106,8 +106,8 @@ self_updater/
 
 | 函数 | 说明 |
 | ---- | ---- |
-| `generate_common_base_functions_ps1()` | 通用基础函数。 |
-| `generate_common_state_functions_ps1()` | 事务状态读写函数。 |
+| `generate_common_base_functions_ps1()` | 通用日志函数。 |
+| `generate_read_ini_value_ps1()` | 事务状态只读函数。 |
 | `generate_move_with_retry_ps1()` | 带重试的文件移动。 |
 | `generate_helper_argument_functions_ps1()` | 命令行参数编码。 |
 | `generate_sha256_function_ps1()` | SHA256 计算及多路径回退。 |
@@ -126,13 +126,10 @@ self_updater/
 | ---- | ---- |
 | `calculate_sha256(file_path)` | 计算文件 SHA256。 |
 | `validate_candidate_file(candidate, path)` | 校验暂存副本的大小、摘要与内嵌构建身份；候选信任校验的唯一实现，失败时删除该暂存副本。 |
-| `detect_package_type()` | 检测运行环境（Nuitka / PyInstaller / 源码）。 |
 | `version_to_tuple(v)` | `"v1.2.3"` → `(1, 2, 3)`。 |
 | `prerelease_weight(v)` | 返回预发布权重：alpha < beta < rc。 |
 | `is_prerelease(v)` | 是否为 alpha / beta / rc 版本。 |
-| `is_build_tag(v)` | 是否为构建版本。 |
 | `version_newer_than(current, latest)` | `latest` 是否比 `current` 新。 |
-| `get_exe_path()` | 获取当前 exe 或脚本路径。 |
 
 ## 注意事项
 
