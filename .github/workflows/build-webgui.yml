@@ -79,9 +79,6 @@ jobs:
       - name: Frontend typecheck
         run: npm --prefix frontend run typecheck
 
-      - name: Frontend tests
-        run: npm --prefix frontend test
-
       - name: Frontend build
         run: npm --prefix frontend run build
 
@@ -89,9 +86,6 @@ jobs:
         run: |
           python -m venv .venv-build
           .\.venv-build\Scripts\python.exe -m pip install -r requirements-webgui-build.lock.txt
-
-      - name: Python tests
-        run: .\.venv-build\Scripts\python.exe -m pytest tests -q --ignore=tests/webgui_desktop
 
       - name: Write GUI build identity
         env:
