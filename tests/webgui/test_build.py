@@ -275,6 +275,47 @@ def test_version_resource_round_trip_through_real_pe(tmp_path):
     assert build_identity.read_identity_resource(target) == identity
 
 
+@pytest.mark.parametrize('tool', ('PyInstaller', 'Nuitka'))
+def test_tool_identity_round_trip_through_real_pe(tmp_path, monkeypatch, tool):
+    """验证命令行工具选择及真实 RCDATA 写入和覆盖。"""
+    target = tmp_path / '身份 candidate.exe'
+    shutil.copyfile(sys.executable, target)
+    monkeypatch.setattr(
+        build_webgui, '_run_git',
+        lambda _root, args: _COMMIT if args[0] == 'rev-parse' else '')
+    arguments = [
+        '--root', str(tmp_path), '--component', 'cli',
+        '--version', _VERSION, '--commit', _COMMIT,
+        '--embed-exe', str(target),
+    ]
+    if tool == 'Nuitka':
+        arguments.extend(['--tool', tool])
+    for version in (_VERSION, 'v4.0.1-rc.2'):
+        arguments[arguments.index('--version') + 1] = version
+        assert build_webgui.main(arguments) == 0
+        expected = BuildIdentity(
+            version, tool, platform.machine(), _COMMIT, '2RPM', 'cli')
+        raw = build_identity._read_resource_bytes(target)
+        assert identity_from_json(raw.decode('utf-8')) == expected
+        assert build_identity.read_identity_resource(target) == expected
+        assert build_webgui.load_record(tmp_path, 'cli')['tool'] == tool
+
+
+def test_embed_identity_rejects_non_pe(tmp_path):
+    """非 PE 写入必须报错而不是假成功。"""
+    target = tmp_path / 'invalid.exe'
+    target.write_bytes(b'not a PE')
+    with pytest.raises(build_webgui.BuildError):
+        build_webgui.embed_identity_resource(target, _identity(_VERSION))
+    assert target.read_bytes() == b'not a PE'
+
+
+def test_write_inputs_rejects_unknown_tool(tmp_path):
+    """未知工具不得写入误导性构建记录。"""
+    with pytest.raises(build_webgui.BuildError):
+        build_webgui.write_inputs(tmp_path, _VERSION, _COMMIT, tool='other')
+
+
 def test_read_identity_resource_ignores_non_bytes(monkeypatch, tmp_path):
     monkeypatch.setattr(
         build_identity, '_read_resource_bytes', lambda _path: 'invalid')
@@ -858,6 +899,27 @@ def test_worker_dispatch_precedes_webview():
     assert not any(
         name == 'webview' or name.startswith('webview.')
         for name in _module_level_imports(launcher))
+
+
+def test_nuitka_installs_locked_pefile_before_identity():
+    """Nuitka 显式安装锁定的 PE 构建依赖，不污染 CLI 运行依赖。"""
+    from ruamel.yaml import YAML
+
+    workflow = YAML(typ='safe').load(
+        (ROOT / '.github/workflows/build.yml').read_text(encoding='utf-8'))
+    steps = workflow['jobs']['build-nuitka']['steps']
+    identity_index = next(
+        index for index, step in enumerate(steps)
+        if 'tools/build_webgui.py' in step.get('run', ''))
+    locked = next(
+        line for line in (ROOT / 'requirements-webgui-build.lock.txt')
+        .read_text(encoding='utf-8').splitlines()
+        if line.startswith('pefile=='))
+    assert any(
+        f'python -m pip install {locked}' in step.get('run', '')
+        for step in steps[:identity_index])
+    assert 'pefile' not in (ROOT / 'requirements.txt').read_text(
+        encoding='utf-8').lower()
 
 
 def test_manual_workflow_read_only_artifact():

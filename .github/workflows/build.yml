@@ -179,13 +179,14 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
+          python -m pip install pefile==2024.8.26
 
       # 构建前写入 CLI 组件身份；该 job 已修改 modules/version.py，需显式允许脏树
       - name: Write CLI build identity
         env:
           CLI_VERSION: ${{ needs.meta.outputs.tag }}
           CLI_COMMIT: ${{ github.sha }}
-        run: python tools/build_webgui.py --component cli --version "$env:CLI_VERSION" --commit "$env:CLI_COMMIT" --allow-dirty
+        run: python tools/build_webgui.py --component cli --tool Nuitka --version "$env:CLI_VERSION" --commit "$env:CLI_COMMIT" --allow-dirty
 
       # 安装 UPX 压缩工具
       - name: Setup UPX
@@ -290,6 +291,12 @@ jobs:
             PIL._imagingtk
 
       # 上传 Nuitka 编译的可执行文件
+      - name: Embed and verify Nuitka CLI identity
+        env:
+          CLI_VERSION: ${{ needs.meta.outputs.tag }}
+          CLI_COMMIT: ${{ github.sha }}
+        run: python tools/build_webgui.py --component cli --tool Nuitka --version "$env:CLI_VERSION" --commit "$env:CLI_COMMIT" --allow-dirty --embed-exe build/2RPM.exe
+
       - name: Upload Nuitka artifact
         uses: actions/upload-artifact@v7
         with:

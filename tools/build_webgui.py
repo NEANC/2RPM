@@ -2,25 +2,33 @@
 # -_- coding: utf-8 -_-
 """生成组件构建身份与 PyInstaller 版本资源输入。
 
-脚本只校验完整版本、提交与工作树清洁度，并把组件身份写入
-``build/webgui`` 与 ``build/cli``；它不执行任何打包命令。
+脚本校验完整版本、提交与工作树清洁度，并把组件身份写入
+``build/webgui`` 与 ``build/cli``；可向已构建 PE 嵌入身份，不执行打包。
 """
 
 import argparse
+import ctypes
 import hashlib
 import json
 import platform
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
+
+import pefile
 
 _ROOT = Path(__file__).resolve().parents[1]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from modules.webgui.build_identity import BuildIdentity
+from modules.webgui.build_identity import IDENTITY_RESOURCE_NAME
+from modules.webgui.build_identity import RT_RCDATA
 from modules.webgui.build_identity import identity_to_json
+from modules.webgui.build_identity import read_identity_resource
 
 TOOL = 'PyInstaller'
 PRODUCT = '2RPM'
@@ -275,7 +283,7 @@ def _write_text(path, text):
     path.write_text(text, encoding='utf-8', newline='\n')
 
 
-def _write_component(root, component, version, commit, *, dirty,
+def _write_component(root, component, version, commit, *, dirty, tool,
                      source_digest, frontend_digest):
     """写入单个组件的身份、版本资源与构建记录。
 
@@ -285,6 +293,7 @@ def _write_component(root, component, version, commit, *, dirty,
         version: 完整版本。
         commit: 40 位提交。
         dirty: 工作树是否带未提交变更。
+        tool: 构建工具名称。
         source_digest: 产品源码树摘要。
         frontend_digest: 前端构建资源摘要。
 
@@ -295,10 +304,10 @@ def _write_component(root, component, version, commit, *, dirty,
         OSError: 目录或文件无法写入。
     """
     identity = BuildIdentity(
-        version, TOOL, platform.machine(), commit, PRODUCT, component)
+        version, tool, platform.machine(), commit, PRODUCT, component)
     record = {
         'version': version,
-        'tool': TOOL,
+        'tool': tool,
         'architecture': identity.architecture,
         'commit': commit,
         'product': PRODUCT,
@@ -321,6 +330,7 @@ def _write_component(root, component, version, commit, *, dirty,
 
 
 def write_inputs(root, version, commit, *, component=None, allow_dirty=False,
+                 tool=TOOL,
                  head_resolver=resolve_head,
                  dirty_checker=is_working_tree_dirty,
                  digest_resolver=source_tree_digest):
@@ -332,6 +342,7 @@ def write_inputs(root, version, commit, *, component=None, allow_dirty=False,
         commit: 期望的 40 位提交。
         component: None 表示同时写入 GUI 与 CLI；gui 或 cli 只写该组件。
         allow_dirty: 是否允许带未提交变更生成试包身份。
+        tool: 构建工具名称，默认 PyInstaller。
         head_resolver: 读取当前提交的注入点。
         dirty_checker: 读取工作树脏状态的注入点。
         digest_resolver: 计算源码树摘要的注入点。
@@ -350,6 +361,8 @@ def write_inputs(root, version, commit, *, component=None, allow_dirty=False,
         raise BuildError(str(error)) from None
     if component is not None and component not in COMPONENT_PARTS:
         raise BuildError('组件名必须是 gui 或 cli')
+    if tool not in ('PyInstaller', 'Nuitka'):
+        raise BuildError('构建工具必须是 PyInstaller 或 Nuitka')
     if head_resolver(root) != clean_commit:
         raise BuildError('参数提交与当前 Git HEAD 不一致')
     dirty = bool(dirty_checker(root))
@@ -364,7 +377,7 @@ def write_inputs(root, version, commit, *, component=None, allow_dirty=False,
     try:
         records = {
             name: _write_component(
-                root, name, clean_version, clean_commit, dirty=dirty,
+                root, name, clean_version, clean_commit, dirty=dirty, tool=tool,
                 source_digest=source_digest,
                 frontend_digest=frontend_digest)
             for name in names
@@ -405,6 +418,64 @@ def load_record(root, component='gui'):
     return data
 
 
+def embed_identity_resource(path, identity):
+    """在同卷副本写入身份，恢复附加归档并验证后原子替换。"""
+    path = Path(path).resolve()
+    try:
+        with pefile.PE(str(path), fast_load=True) as pe:
+            overlay_offset = pe.get_overlay_data_start_offset()
+            overlay = pe.get_overlay() or b''
+        with tempfile.TemporaryDirectory(
+                prefix='.identity-', dir=path.parent) as directory:
+            candidate = Path(directory) / path.name
+            shutil.copy2(path, candidate)
+            if overlay_offset is not None:
+                with candidate.open('r+b') as stream:
+                    stream.truncate(overlay_offset)
+            _write_identity_resource(candidate, identity)
+            with candidate.open('ab') as stream:
+                stream.write(overlay)
+            with pefile.PE(str(candidate), fast_load=True) as pe:
+                if (pe.get_overlay() or b'') != overlay:
+                    raise BuildError('PE 附加归档校验失败')
+            if read_identity_resource(candidate) != identity:
+                raise BuildError('PE 构建身份资源读回校验失败')
+            candidate.replace(path)
+    except (OSError, pefile.PEFormatError) as error:
+        raise BuildError('无法安全更新 PE 构建身份资源') from error
+
+
+def _write_identity_resource(path, identity):
+    """只在临时 PE 上执行 Windows 资源更新。"""
+    payload = identity_to_json(identity).encode('utf-8')
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    begin = kernel32.BeginUpdateResourceW
+    begin.argtypes = (ctypes.c_wchar_p, ctypes.c_int)
+    begin.restype = ctypes.c_void_p
+    update = kernel32.UpdateResourceW
+    update.argtypes = (
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_wchar_p,
+        ctypes.c_uint16, ctypes.c_void_p, ctypes.c_uint32)
+    update.restype = ctypes.c_int
+    end = kernel32.EndUpdateResourceW
+    end.argtypes = (ctypes.c_void_p, ctypes.c_int)
+    end.restype = ctypes.c_int
+    handle = begin(str(path), False)
+    if not handle:
+        raise BuildError('无法打开 PE 资源进行更新')
+    try:
+        buffer = ctypes.create_string_buffer(payload)
+        if not update(
+                handle, RT_RCDATA, IDENTITY_RESOURCE_NAME, 0,
+                buffer, len(payload)):
+            raise BuildError('无法写入 PE 构建身份资源')
+    except BaseException:
+        end(handle, True)
+        raise
+    if not end(handle, False):
+        raise BuildError('无法保存 PE 构建身份资源')
+
+
 def main(argv=None):
     """命令行入口：校验输入并写入构建身份。
 
@@ -418,6 +489,8 @@ def main(argv=None):
         description='生成 2RPM GUI 构建身份与 PyInstaller 版本资源输入')
     parser.add_argument('--version', required=True, help='完整版本')
     parser.add_argument('--commit', required=True, help='40 位提交')
+    parser.add_argument('--tool', choices=('PyInstaller', 'Nuitka'), default=TOOL)
+    parser.add_argument('--embed-exe', help='将身份嵌入指定的已构建 PE 文件')
     parser.add_argument(
         '--component', choices=('gui', 'cli'), default=None,
         help='只写入指定组件；默认同时写入 GUI 与 CLI')
@@ -425,11 +498,19 @@ def main(argv=None):
         '--allow-dirty', action='store_true', help='允许带未提交变更的试包')
     parser.add_argument('--root', default=None, help='仓库根目录')
     args = parser.parse_args(argv)
+    if args.embed_exe and args.component is None:
+        parser.error('--embed-exe 必须指定 --component')
     root = Path(args.root).resolve() if args.root else _ROOT
     try:
         record = write_inputs(
             root, args.version, args.commit, component=args.component,
-            allow_dirty=args.allow_dirty)
+            allow_dirty=args.allow_dirty, tool=args.tool)
+        if args.embed_exe:
+            identity = BuildIdentity(**{
+                name: record[name] for name in (
+                    'version', 'tool', 'architecture', 'commit',
+                    'product', 'component')})
+            embed_identity_resource(args.embed_exe, identity)
     except BuildError as error:
         print(f'构建身份生成失败：{error}', file=sys.stderr)
         return 2
