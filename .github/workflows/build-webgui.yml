@@ -1,15 +1,25 @@
 name: Build WebGUI
 
-# 仅手动触发：GUI 与 CLI 版本分别注入，不从基础 VERSION 推断
+# GUI 专用构建：由 build.yml 通过 workflow_call 调用，或手动无条件构建
 on:
-  workflow_dispatch:
+  workflow_call:
     inputs:
-      gui_version:
+      version:
         description: 'GUI 完整版本，例如 v4.0.0-rc.1'
         required: true
         type: string
-      cli_version:
-        description: 'CLI 完整版本，例如 v4.0.0'
+      source_sha:
+        description: '参与构建的提交'
+        required: true
+        type: string
+    outputs:
+      built:
+        description: '是否完成了 GUI 构建'
+        value: ${{ jobs.build.outputs.built || 'false' }}
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'GUI 完整版本，例如 v4.0.0-rc.1'
         required: true
         type: string
 
@@ -17,12 +27,38 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    name: Build 2RPM WebGUI
-    runs-on: windows-latest
+  # 自动调用时按上一发布基线检测 GUI 变更；手动运行跳过检测
+  detect:
+    name: Detect GUI changes
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.detect.outputs.changed }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          ref: ${{ inputs.source_sha || github.sha }}
+
+      - name: Detect GUI changes
+        id: detect
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/release_notes.py detect-gui --current-tag "${{ github.ref_name }}" --target "${{ inputs.source_sha }}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build 2RPM GUI
+    needs: detect
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.detect.outputs.changed == 'true') }}
+    runs-on: windows-latest
+    outputs:
+      built: ${{ steps.mark.outputs.built }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
 
       - name: Setup Python
         uses: actions/setup-python@v6
@@ -59,30 +95,25 @@ jobs:
 
       - name: Write GUI build identity
         env:
-          WEBGUI_GUI_VERSION: ${{ inputs.gui_version }}
-          WEBGUI_COMMIT: ${{ github.sha }}
-        run: .\.venv-build\Scripts\python.exe tools/build_webgui.py --component gui --version "$env:WEBGUI_GUI_VERSION" --commit "$env:WEBGUI_COMMIT"
-
-      - name: Write CLI build identity
-        env:
-          WEBGUI_CLI_VERSION: ${{ inputs.cli_version }}
-          WEBGUI_COMMIT: ${{ github.sha }}
-        run: .\.venv-build\Scripts\python.exe tools/build_webgui.py --component cli --version "$env:WEBGUI_CLI_VERSION" --commit "$env:WEBGUI_COMMIT"
-
-      - name: Build CLI executable
-        run: .\.venv-build\Scripts\python.exe -m PyInstaller --clean --noconfirm 2RPM.spec
+          WEBGUI_VERSION: ${{ inputs.version }}
+          WEBGUI_COMMIT: ${{ inputs.source_sha || github.sha }}
+        run: .\.venv-build\Scripts\python.exe tools/build_webgui.py --component gui --version "$env:WEBGUI_VERSION" --commit "$env:WEBGUI_COMMIT"
 
       - name: Build GUI executable
         run: .\.venv-build\Scripts\python.exe -m PyInstaller --clean --noconfirm 2RPM-GUI.spec
 
-      - name: Stage paired executables
+      - name: Stage GUI executable
         env:
-          WEBGUI_GUI_VERSION: ${{ inputs.gui_version }}
-        run: .\.venv-build\Scripts\python.exe tools/stage_webgui.py --version "$env:WEBGUI_GUI_VERSION"
+          WEBGUI_VERSION: ${{ inputs.version }}
+        run: .\.venv-build\Scripts\python.exe tools/stage_webgui.py --components gui --version "$env:WEBGUI_VERSION"
 
-      - name: Upload staging artifact
+      - name: Upload GUI artifact
         uses: actions/upload-artifact@v7
         with:
-          name: 2rpm-pyinstaller-staging
+          name: 2rpm-pyinstaller-gui
           path: staging/PyInstaller/**
           if-no-files-found: error
+
+      - name: Mark built
+        id: mark
+        run: echo "built=true" >> "$env:GITHUB_OUTPUT"
