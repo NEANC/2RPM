@@ -25,10 +25,12 @@ from modules.config_document import normalize_config_path
 from modules.config_document import read_document
 from modules.utils import get_program_directory
 from modules.webgui import runtime
-from modules.webgui import update_install
 from modules.webgui.bridge import Bridge
 from modules.webgui.dispatcher import Dispatcher
 from modules.webgui.resources import Resources
+from modules.webgui.self_updater import install as update_install
+from modules.webgui.self_updater.ps1_fragments import generate_install_helper_ps1
+from modules.webgui.self_updater.ps1_fragments import render_install_helper
 from modules.webgui.session import Session
 
 WORKER_MODE_ARG = '--internal-worker'
@@ -252,19 +254,23 @@ def _frontend_entry_readable():
 
 
 def _update_helper_readable():
-    """检查打包的安装 Helper 资源在冻结与源码布局下均可读。
+    """在内存中生成安装 Helper 并检查编码约定，不写盘也不启动进程。
 
     Returns:
-        bool: Helper 脚本存在且可读取时为 True。
+        bool: 生成成功且字节以 UTF-8 BOM 开头、仅含 CRLF 换行时为 True。
     """
-    path = update_install.helper_source_path()
     try:
-        if not path.is_file():
+        if not generate_install_helper_ps1():
             return False
-        with path.open('rb'):
-            return True
-    except OSError:
+        content = render_install_helper()
+    except Exception:
         return False
+    return (
+        isinstance(content, bytes)
+        and content.startswith(b'\xef\xbb\xbf')
+        and b'\r\n' in content
+        and b'\n' not in content.replace(b'\r\n', b'')
+    )
 
 
 def _verify_update(arguments):

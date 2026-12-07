@@ -21,7 +21,6 @@ from modules.webgui import fields
 from modules.webgui import page_commands
 from modules.webgui import runtime
 from modules.webgui import target_order
-from modules.webgui import update_install
 from modules.webgui.contracts import ACTION_NAMES
 from modules.webgui.contracts import ActionCommand
 from modules.webgui.contracts import DocumentKey
@@ -43,20 +42,21 @@ from modules.webgui.preferences import Preferences
 from modules.webgui.preferences import default_preferences_path
 from modules.webgui.preferences import load_preferences
 from modules.webgui.preferences import save_preferences
+from modules.webgui.self_updater import install as update_install
+from modules.webgui.self_updater.self_updater import PHASE_CANCELLING
+from modules.webgui.self_updater.self_updater import PHASE_CHECKING
+from modules.webgui.self_updater.self_updater import PHASE_DOWNLOADING
+from modules.webgui.self_updater.self_updater import PHASE_INSTALLING
+from modules.webgui.self_updater.self_updater import PHASE_READY
+from modules.webgui.self_updater.self_updater import PHASE_REVALIDATING
+from modules.webgui.self_updater.self_updater import PHASE_VERIFYING
+from modules.webgui.self_updater.self_updater import SelfUpdater
+from modules.webgui.self_updater.self_updater import UpdateDownloadFinished
+from modules.webgui.self_updater.self_updater import UpdateInstallFinished
+from modules.webgui.self_updater.self_updater import UpdateRecoveryFinished
 from modules.webgui.summary import build_summary
 from modules.webgui.test_service import TestService
 from modules.webgui.transactions import Transactions
-from modules.webgui.update_flow import PHASE_CANCELLING
-from modules.webgui.update_flow import PHASE_CHECKING
-from modules.webgui.update_flow import PHASE_DOWNLOADING
-from modules.webgui.update_flow import PHASE_INSTALLING
-from modules.webgui.update_flow import PHASE_READY
-from modules.webgui.update_flow import PHASE_REVALIDATING
-from modules.webgui.update_flow import PHASE_VERIFYING
-from modules.webgui.update_flow import UpdateDownloadFinished
-from modules.webgui.update_flow import UpdateFlow
-from modules.webgui.update_flow import UpdateInstallFinished
-from modules.webgui.update_flow import UpdateRecoveryFinished
 
 
 _FILE_ACTIONS = frozenset({'save_as', 'new', 'open'})
@@ -215,7 +215,7 @@ class Session:
             self, identity_provider=launch_identity, resolver=cli_resolver,
             process_launcher=cli_launcher,
             resource_reader=identity_reader)
-        self._update_flow = UpdateFlow(
+        self._update_flow = SelfUpdater(
             local_versions=local_versions, fetch_releases=update_fetch,
             find_updates=update_find, download=update_download,
             now=update_now)

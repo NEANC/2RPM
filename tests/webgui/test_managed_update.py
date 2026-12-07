@@ -13,17 +13,17 @@ import pytest
 import requests
 
 from modules import cli_update_verify
-from modules.webgui import update_catalog
 from modules.webgui import update_service
 from modules.webgui.build_identity import BuildIdentity
 from modules.webgui.build_identity import release_names
 from modules.webgui.download import DownloadError
 from modules.webgui.download import manager as download_manager
+from modules.webgui.self_updater import catalog as update_catalog
 from modules.webgui.self_updater import self_utils
-from modules.webgui.update_catalog import Candidate
-from modules.webgui.update_catalog import UpdateCatalogError
-from modules.webgui.update_catalog import fetch_releases
-from modules.webgui.update_catalog import find_updates
+from modules.webgui.self_updater.catalog import Candidate
+from modules.webgui.self_updater.catalog import UpdateCatalogError
+from modules.webgui.self_updater.catalog import fetch_releases
+from modules.webgui.self_updater.catalog import find_updates
 from modules.webgui.update_service import UpdateDownloadError
 from modules.webgui.update_service import download_candidate
 
@@ -624,6 +624,38 @@ def test_download_candidate_returns_verified_path(tmp_path, monkeypatch):
     assert result == destination
     assert destination.read_bytes() == _PAYLOAD
     assert download.calls[0]['on_progress'] is callback
+
+
+def test_self_updater_default_download_verifies_candidate(tmp_path,
+                                                          monkeypatch):
+    """默认下载依次调用 download_file 与 validate_candidate_file。"""
+    from modules.webgui.self_updater import self_updater as updater_module
+
+    calls = []
+
+    def fake_download(url, destination, *, on_progress=None):
+        calls.append(('download', url, Path(destination), on_progress))
+        Path(destination).write_bytes(b'data')
+        return Path(destination)
+
+    def fake_validate(candidate, path):
+        calls.append(('validate', candidate, Path(path)))
+        return Path(path)
+
+    monkeypatch.setattr(updater_module, 'download_file', fake_download)
+    monkeypatch.setattr(
+        updater_module, 'validate_candidate_file', fake_validate)
+    candidate = _candidate(
+        size=4, sha256=hashlib.sha256(b'data').hexdigest())
+    destination = tmp_path / 'gui.exe'
+    callback = lambda completed, total: None
+
+    updater = updater_module.SelfUpdater()
+    result = updater._download(candidate, destination, on_progress=callback)
+
+    assert result == destination
+    assert calls[0] == ('download', candidate.url, destination, callback)
+    assert calls[1] == ('validate', candidate, destination)
 
 
 def test_download_file_returns_downloaded_path(tmp_path, monkeypatch):

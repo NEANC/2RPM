@@ -11,22 +11,22 @@ from types import SimpleNamespace
 import pytest
 
 from modules.config_document import new_document
-from modules.webgui import update_install
 from modules.webgui.build_identity import BuildIdentity
 from modules.webgui.build_identity import release_names
+from modules.webgui.self_updater import install as update_install
 from modules.webgui.self_updater import self_utils
+from modules.webgui.self_updater.catalog import Candidate
+from modules.webgui.self_updater.self_updater import UpdateChecked
+from modules.webgui.self_updater.self_updater import UpdateDownloadFinished
+from modules.webgui.self_updater.self_updater import UpdateInstallFinished
+from modules.webgui.self_updater.self_updater import UpdateProgress
+from modules.webgui.self_updater.self_updater import UpdateRecoveryFinished
 from modules.webgui.contracts import DocumentKey
 from modules.webgui.contracts import document_key_to_dict
 from modules.webgui.dispatcher import Dispatcher
 from modules.webgui.fields import item_key
 from modules.webgui.fields import list_key
 from modules.webgui.session import Session
-from modules.webgui.update_catalog import Candidate
-from modules.webgui.update_flow import UpdateChecked
-from modules.webgui.update_flow import UpdateDownloadFinished
-from modules.webgui.update_flow import UpdateInstallFinished
-from modules.webgui.update_flow import UpdateProgress
-from modules.webgui.update_flow import UpdateRecoveryFinished
 
 
 def test_edit_order(h):

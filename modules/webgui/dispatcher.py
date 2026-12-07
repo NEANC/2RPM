@@ -17,9 +17,9 @@ from modules.webgui.contracts import parse_command
 from modules.webgui.contracts import reply_to_dict
 from modules.webgui.contracts import state_to_dict
 from modules.webgui.persistence import SaveCompleted
+from modules.webgui.self_updater.self_updater import UpdateEvent
 from modules.webgui.test_service import TestResult
 from modules.webgui.transactions import DialogCompleted
-from modules.webgui.update_flow import UpdateEvent
 
 
 _STOP = object()

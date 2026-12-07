@@ -1191,15 +1191,27 @@ def test_update_verify_missing_helper_returns_four(monkeypatch):
     assert gui_calls == []
 
 
-def test_update_helper_readable_checks_resource(tmp_path, monkeypatch):
-    """Helper 资源存在时可读，缺失时判定不可读。"""
-    missing = tmp_path / 'update_helper.ps1'
-    monkeypatch.setattr(
-        entry.update_install, 'helper_source_path', lambda: missing)
-
-    assert entry._update_helper_readable() is False
-    missing.write_text('function Test { }', encoding='utf-8')
+def test_update_helper_readable_generates_in_memory():
+    """Helper 在内存中生成并通过 BOM 与 CRLF 检查，不依赖资源文件。"""
     assert entry._update_helper_readable() is True
+
+
+def test_update_helper_generation_failure_returns_four(monkeypatch):
+    """Helper 生成抛错时验证返回 4，且不启动图形宿主。"""
+    monkeypatch.setattr(
+        entry, 'verify_artifact', lambda *args, **kwargs: 0)
+    monkeypatch.setattr(entry, '_frontend_entry_readable', lambda: True)
+
+    def explode():
+        raise RuntimeError('generator boom')
+
+    monkeypatch.setattr(entry, 'generate_install_helper_ps1', explode)
+    gui_calls = []
+    monkeypatch.setattr(
+        entry, '_run_gui', lambda config: gui_calls.append(config) or 0)
+
+    assert entry.main(_VERIFY_ARGUMENTS, environ={}) == 4
+    assert gui_calls == []
 
 
 def test_update_verify_invalid_arguments_return_one(monkeypatch):
