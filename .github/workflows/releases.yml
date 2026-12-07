@@ -1,0 +1,101 @@
+name: Publish Release
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+      version:
+        required: true
+        type: string
+      prerelease:
+        required: true
+        type: string
+      gui_built:
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    name: Publish Release
+    runs-on: ubuntu-latest
+    steps:
+      # 检出完整历史与标签，供更新日志分类
+      - name: Check-out repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      # 下载本次构建产物；GUI 仅在构建成功时下载
+      - name: Download GUI artifact
+        if: inputs.gui_built == 'true'
+        uses: actions/download-artifact@v7
+        with:
+          name: 2rpm-pyinstaller-gui
+          path: gui-asset
+          run-id: ${{ github.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Download Nuitka artifact
+        uses: actions/download-artifact@v7
+        with:
+          name: 2RPM-Nuitka-${{ inputs.tag }}
+          path: nuitka-asset
+          run-id: ${{ github.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Download PyInstaller artifact
+        uses: actions/download-artifact@v7
+        with:
+          name: 2RPM-PyInstaller-${{ inputs.tag }}
+          path: pyinstaller-asset
+          run-id: ${{ github.run_id }}
+          github-token: ${{ github.token }}
+
+      # 按版本重命名并校验发布文件
+      - name: Assemble release files
+        env:
+          VERSION: ${{ inputs.version }}
+          GUI_BUILT: ${{ inputs.gui_built }}
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          cp nuitka-asset/2RPM.exe "release/2RPM-Nuitka-${VERSION}.exe"
+          cp pyinstaller-asset/2RPM.exe "release/2RPM-PyInstaller-${VERSION}.exe"
+          test -f "release/2RPM-Nuitka-${VERSION}.exe"
+          test -f "release/2RPM-PyInstaller-${VERSION}.exe"
+          if [ "${GUI_BUILT}" = "true" ]; then
+            cp gui-asset/local/2RPM-GUI.exe "release/2RPM-GUI-PyInstaller-${VERSION}.exe"
+            if [ ! -f "release/2RPM-GUI-PyInstaller-${VERSION}.exe" ]; then
+              echo "GUI 产物缺失：release/2RPM-GUI-PyInstaller-${VERSION}.exe" >&2
+              exit 1
+            fi
+          fi
+
+      # 生成分类更新日志
+      - name: Generate changelog
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          python3 tools/release_notes.py changelog --tag "$TAG" --version "$VERSION" --target "${{ github.sha }}" --output release/CHANGELOG.md
+
+      # 发布 GitHub Release
+      - name: Publish release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ inputs.tag }}
+          name: ${{ inputs.tag }}
+          body_path: release/CHANGELOG.md
+          files: |
+            release/*.exe
+            release/CHANGELOG.md
+          prerelease: ${{ inputs.prerelease == 'true' }}
