@@ -16,15 +16,15 @@ from pathlib import Path
 
 import pytest
 
+from modules.webgui import update_install as legacy_install
 from modules.webgui.build_identity import BuildIdentity
 from modules.webgui.self_updater import install
 from modules.webgui.self_updater import ps1_fragments
 from modules.webgui.self_updater import self_utils
 from modules.webgui.update_catalog import Candidate
+from tests.webgui.legacy_helper_fixture import LEGACY_HELPER_TEXT
 
 
-ROOT = Path(__file__).resolve().parents[2]
-HELPER = ROOT / 'modules' / 'webgui' / 'update_helper.ps1'
 SYSTEM_ROOT = Path(os.environ.get('SystemRoot', r'C:\Windows'))
 POWERSHELL = (
     SYSTEM_ROOT / 'System32' / 'WindowsPowerShell' / 'v1.0' /
@@ -33,6 +33,18 @@ CSC = (
     SYSTEM_ROOT / 'Microsoft.NET' / 'Framework64' / 'v4.0.30319' /
     'csc.exe')
 DEAD_PID = 999999
+
+
+def _legacy_helper_bytes():
+    """返回固化旧 Helper 的 UTF-8 BOM 与 CRLF 字节。
+
+    Returns:
+        bytes: 可直接写入临时事务的旧 Helper 字节。
+    """
+    text = LEGACY_HELPER_TEXT.replace('\r\n', '\n').replace('\r', '\n')
+    if not text.endswith('\n'):
+        text += '\n'
+    return b'\xef\xbb\xbf' + text.replace('\n', '\r\n').encode('utf-8')
 
 
 _FAKE_SOURCE = r'''
@@ -362,7 +374,7 @@ def _install_legacy_helper(sandbox):
     Returns:
         tuple[Path, bytes]: 事务内旧 Helper 路径与原始字节。
     """
-    data = HELPER.read_bytes()
+    data = _legacy_helper_bytes()
     helper = sandbox.transaction / 'update_helper.ps1'
     helper.write_bytes(data)
     plan_path = sandbox.transaction / 'plan.json'
@@ -811,12 +823,28 @@ def test_generated_helper_is_deterministic_bom_crlf():
     assert b'\r\n' in first
     assert b'\n' not in first.replace(b'\r\n', b'')
     assert 'function ' in first[3:].decode('utf-8')
-    assert first != HELPER.read_bytes()
+    assert first != _legacy_helper_bytes()
 
 
-def test_new_install_does_not_depend_on_static_template():
+def test_install_helper_state_replace_uses_bounded_retry():
+    text = ps1_fragments.generate_install_helper_ps1()
+
+    assert 'function Move-WithRetry' in text
+    assert 'Move-WithRetry $temporary $script:StatePath 2' in text
+
+
+def test_prepare_install_ignores_legacy_helper_path(
+        fake_exe, tmp_path, monkeypatch):
+    def explode():
+        raise AssertionError('新事务不得读取静态 Helper')
+
+    monkeypatch.setattr(legacy_install, 'helper_source_path', explode)
+
+    sandbox = _make_sandbox(fake_exe, tmp_path, monkeypatch, ('cli',))
+
+    helper = sandbox.transaction / 'update_helper.ps1'
+    assert helper.read_bytes() == ps1_fragments.render_install_helper()
     assert not hasattr(install, 'helper_source_path')
-    assert install.render_install_helper() == ps1_fragments.render_install_helper()
 
 
 def test_prepare_install_writes_generated_helper(fake_exe, tmp_path, monkeypatch):

@@ -669,7 +669,7 @@ def generate_install_state_functions_ps1() -> str:
             } finally {
                 $stream.Dispose()
             }
-            Move-Item -LiteralPath $temporary -Destination $script:StatePath -Force
+            Move-WithRetry $temporary $script:StatePath 2
         }
 
         function Save-State {
@@ -855,9 +855,8 @@ def generate_install_flow_functions_ps1() -> str:
                     'restore_done' = $false
                 }
             }
-            Set-Phase 'prepared'
-
             try {
+                Set-Phase 'prepared'
                 foreach ($member in $Members) {
                     $component = [string]$member.component
                     try {
@@ -1205,6 +1204,7 @@ def generate_install_helper_ps1() -> str:
         generate_common_state_functions_ps1(),
         generate_helper_argument_functions_ps1(),
         generate_sha256_function_ps1(),
+        generate_move_with_retry_ps1(),
         generate_install_state_functions_ps1(),
         generate_install_transaction_functions_ps1(),
         generate_install_flow_functions_ps1(),

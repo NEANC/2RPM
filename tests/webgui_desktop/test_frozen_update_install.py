@@ -9,6 +9,7 @@ API，不 mock Helper、不伪造字节、不访问网络。缺少旧/新可执�
 
 import hashlib
 import io
+import json
 import shutil
 import subprocess
 from pathlib import Path
@@ -68,13 +69,12 @@ def _write_business_yaml(path):
     path.write_text(stream.getvalue(), encoding='utf-8')
 
 
-def _candidate(component, executable, *, version=None):
-    """按真实新产物构造受检候选；version 可覆盖为与内嵌版本不符的值。
+def _candidate(component, executable):
+    """按真实新产物构造受检候选。
 
     Args:
         component: 组件名，gui 或 cli。
         executable: 真实冻结产物路径。
-        version: 覆盖计划期望版本；None 时使用内嵌版本。
 
     Returns:
         Candidate: 摘要与大小与真实文件一致的候选。
@@ -84,7 +84,7 @@ def _candidate(component, executable, *, version=None):
     assert identity is not None, f'新产物缺少内嵌身份：{executable}'
     return Candidate(
         component=component,
-        version=identity.version if version is None else version,
+        version=identity.version,
         tool=identity.tool,
         architecture=identity.architecture,
         release_id=1,
@@ -195,6 +195,33 @@ def _make_plan(monkeypatch, install_root, inputs, initiator):
         tuple(inputs), restart_gui=False, config_path=None)
     assert plan.install_root == install_root
     return plan
+
+
+def _force_expected_version(plan, component, version):
+    """改写计划成员的期望版本并同步计划摘要，供自验证失败演练。
+
+    Args:
+        plan: 已准备的安装计划。
+        component: 需要改写版本期望的组件名。
+        version: 写入计划的错误期望版本。
+    """
+    transaction = (
+        plan.install_root / update_install.TRANSACTION_DIR_NAME /
+        plan.plan_id)
+    plan_path = transaction / update_install.PLAN_NAME
+    payload = json.loads(plan_path.read_text(encoding='utf-8'))
+    for member in payload['members']:
+        if member['component'] == component:
+            member['version'] = version
+            break
+    else:
+        raise AssertionError(f'计划缺少组件: {component}')
+    data = json.dumps(
+        payload, ensure_ascii=False, sort_keys=True,
+        separators=(',', ':')).encode('utf-8')
+    plan_path.write_bytes(data)
+    (transaction / update_install.PLAN_DIGEST_NAME).write_text(
+        hashlib.sha256(data).hexdigest(), encoding='ascii')
 
 
 def _run_verify(executable, sha256, version):
@@ -448,13 +475,14 @@ def test_frozen_joint_verify_failure_rolls_back_both(
         gui_download = _download(tmp_path, 'gui', gui_exe)
         cli_download = _download(tmp_path, 'cli', cli_exe)
         gui_candidate = _candidate('gui', gui_exe)
-        # 摘要与真实文件一致，但计划期望版本错误，Helper 验证该成员返回 3。
-        cli_candidate = _candidate('cli', cli_exe, version='v9.9.99')
+        cli_candidate = _candidate('cli', cli_exe)
         plan = _make_plan(
             monkeypatch, root,
             ((gui_candidate, old_gui, gui_download),
              (cli_candidate, old_cli, cli_download)),
             initiator)
+        # 暂存摘要保持真实，仅把计划期望版本改错，使 Helper 自验证返回 3。
+        _force_expected_version(plan, 'cli', 'v9.9.99')
 
         helper = update_install.start_install(plan)
         assert update_install.wait_for_ready(
