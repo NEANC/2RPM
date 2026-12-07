@@ -17,7 +17,9 @@ from modules.webgui import update_catalog
 from modules.webgui import update_service
 from modules.webgui.build_identity import BuildIdentity
 from modules.webgui.build_identity import release_names
+from modules.webgui.download import DownloadError
 from modules.webgui.download import manager as download_manager
+from modules.webgui.self_updater import self_utils
 from modules.webgui.update_catalog import Candidate
 from modules.webgui.update_catalog import UpdateCatalogError
 from modules.webgui.update_catalog import fetch_releases
@@ -503,31 +505,53 @@ class _StubManager:
         return self.result
 
 
-def _install_stub_manager(monkeypatch, manager):
-    """把下载管理器构造替换为固定的替身。"""
-    monkeypatch.setattr(
-        update_service, '_create_manager', lambda destination: manager)
+def _install_stub_download(monkeypatch, download):
+    """把 update_service 的 download_file 替换为固定的替身。"""
+    monkeypatch.setattr(update_service, 'download_file', download)
+
+
+class _StubDownload:
+    """download_file 替身，写出预设内容、记录调用并可按需抛错。"""
+
+    def __init__(self, *, payload=None, error=None):
+        self.payload = payload
+        self.error = error
+        self.calls = []
+
+    def __call__(self, url, destination, *, on_progress=None):
+        """记录一次下载调用并返回预设路径。"""
+        target = Path(destination)
+        self.calls.append({
+            'url': url,
+            'destination': target,
+            'on_progress': on_progress,
+        })
+        if self.payload is not None:
+            target.write_bytes(self.payload)
+        if self.error is not None:
+            raise self.error
+        return target
 
 
 def test_download_candidate_raises_on_download_failure(tmp_path, monkeypatch):
-    """下载器返回 False 时抛错，保留文件以支持续传。"""
-    manager = _StubManager(result=False, payload=b'partial')
-    _install_stub_manager(monkeypatch, manager)
+    """下载器失败时抛错，保留已下载文件以支持续传。"""
+    download = _StubDownload(payload=b'partial', error=DownloadError('boom'))
+    _install_stub_download(monkeypatch, download)
     destination = tmp_path / 'gui.exe'
+    callback = lambda completed, total: None
 
     with pytest.raises(UpdateDownloadError):
         download_candidate(
-            _candidate(), destination,
-            on_progress=lambda completed, total: None)
+            _candidate(), destination, on_progress=callback)
 
     assert destination.read_bytes() == b'partial'
-    assert manager.calls[0]['console_progress'] is False
+    assert download.calls[0]['on_progress'] is callback
 
 
 def test_download_candidate_rejects_digest_mismatch(tmp_path, monkeypatch):
     """文件大小正确但摘要不符时抛错并删除坏文件。"""
-    manager = _StubManager(payload=b'\x00' * 8)
-    _install_stub_manager(monkeypatch, manager)
+    download = _StubDownload(payload=b'\x00' * 8)
+    _install_stub_download(monkeypatch, download)
     destination = tmp_path / 'gui.exe'
 
     with pytest.raises(UpdateDownloadError):
@@ -538,8 +562,8 @@ def test_download_candidate_rejects_digest_mismatch(tmp_path, monkeypatch):
 
 def test_download_candidate_rejects_size_mismatch(tmp_path, monkeypatch):
     """写出字节数与候选大小不符时抛错并删除坏文件。"""
-    manager = _StubManager(payload=b'\x00' * 3)
-    _install_stub_manager(monkeypatch, manager)
+    download = _StubDownload(payload=b'\x00' * 3)
+    _install_stub_download(monkeypatch, download)
     destination = tmp_path / 'gui.exe'
 
     with pytest.raises(UpdateDownloadError):
@@ -571,10 +595,10 @@ def _matching_candidate():
         'legacy-identity'])
 def test_download_candidate_rejects_identity(tmp_path, monkeypatch, identity):
     """身份缺失或 version/tool/architecture 不符时抛错并删除文件。"""
-    manager = _StubManager(payload=_PAYLOAD)
-    _install_stub_manager(monkeypatch, manager)
+    download = _StubDownload(payload=_PAYLOAD)
+    _install_stub_download(monkeypatch, download)
     monkeypatch.setattr(
-        update_service, 'read_identity_resource', lambda path: identity)
+        self_utils, 'read_identity_resource', lambda path: identity)
     destination = tmp_path / 'gui.exe'
 
     with pytest.raises(UpdateDownloadError):
@@ -585,10 +609,10 @@ def test_download_candidate_rejects_identity(tmp_path, monkeypatch, identity):
 
 def test_download_candidate_returns_verified_path(tmp_path, monkeypatch):
     """大小、摘要与身份均通过时返回下载路径并透传回调。"""
-    manager = _StubManager(payload=_PAYLOAD)
-    _install_stub_manager(monkeypatch, manager)
+    download = _StubDownload(payload=_PAYLOAD)
+    _install_stub_download(monkeypatch, download)
     monkeypatch.setattr(
-        update_service, 'read_identity_resource',
+        self_utils, 'read_identity_resource',
         lambda path: BuildIdentity(
             'v4.0.1', 'PyInstaller', 'AMD64', 'c' * 40, '2RPM', 'gui'))
     destination = tmp_path / 'gui.exe'
@@ -599,8 +623,95 @@ def test_download_candidate_returns_verified_path(tmp_path, monkeypatch):
 
     assert result == destination
     assert destination.read_bytes() == _PAYLOAD
+    assert download.calls[0]['on_progress'] is callback
+
+
+def test_download_file_returns_downloaded_path(tmp_path, monkeypatch):
+    """download_file 复用下载管理器并返回下载路径。"""
+    manager = _StubManager(payload=b'data')
+    created = {}
+
+    def factory(**kwargs):
+        created.update(kwargs)
+        return manager
+
+    monkeypatch.setattr(download_manager, 'DownloadManager', factory)
+    destination = tmp_path / 'asset.exe'
+    callback = lambda completed, total: None
+
+    result = download_manager.download_file(
+        _URL, destination, on_progress=callback)
+
+    assert result == destination
+    assert destination.read_bytes() == b'data'
     assert manager.calls[0]['on_progress'] is callback
     assert manager.calls[0]['console_progress'] is False
+    assert created['proxy'] == ''
+    assert created['temp_folder'] == str(tmp_path)
+    assert created['logger'] is logging.getLogger(download_manager.__name__)
+
+
+def test_download_file_keeps_partial_and_raises_on_failure(tmp_path,
+                                                           monkeypatch):
+    """下载失败时抛 DownloadError，并保留已下载文件以支持续传。"""
+    manager = _StubManager(result=False, payload=b'partial')
+    monkeypatch.setattr(
+        download_manager, 'DownloadManager', lambda **kwargs: manager)
+    destination = tmp_path / 'asset.exe'
+
+    with pytest.raises(DownloadError):
+        download_manager.download_file(_URL, destination)
+
+    assert destination.read_bytes() == b'partial'
+
+
+def test_download_file_raises_when_destination_missing(tmp_path, monkeypatch):
+    """管理器声称成功但目标文件缺失时仍抛 DownloadError。"""
+    manager = _StubManager(result=True)
+    monkeypatch.setattr(
+        download_manager, 'DownloadManager', lambda **kwargs: manager)
+
+    with pytest.raises(DownloadError):
+        download_manager.download_file(_URL, tmp_path / 'missing.exe')
+
+
+def test_validate_candidate_file_accepts_matching_staging_copy(tmp_path,
+                                                               monkeypatch):
+    """大小、摘要与身份均一致的暂存副本校验后原样返回。"""
+    target = tmp_path / 'staged.exe'
+    target.write_bytes(_PAYLOAD)
+    monkeypatch.setattr(
+        self_utils, 'read_identity_resource',
+        lambda path: BuildIdentity(
+            'v4.0.1', 'PyInstaller', 'AMD64', 'c' * 40, '2RPM', 'gui'))
+
+    result = self_utils.validate_candidate_file(_matching_candidate(), target)
+
+    assert result == target
+    assert target.exists()
+
+
+def test_validate_candidate_file_rejects_staged_identity_and_deletes(
+        tmp_path, monkeypatch):
+    """暂存副本身份不符时删除该文件并拒绝。"""
+    target = tmp_path / 'staged.exe'
+    target.write_bytes(_PAYLOAD)
+    monkeypatch.setattr(
+        self_utils, 'read_identity_resource',
+        lambda path: BuildIdentity(
+            'v4.0.1', 'PyInstaller', 'AMD64', 'c' * 40, '2RPM', 'cli'))
+
+    with pytest.raises(ValueError):
+        self_utils.validate_candidate_file(_matching_candidate(), target)
+
+    assert not target.exists()
+
+
+def test_validate_candidate_file_rejects_missing_file(tmp_path):
+    """缺失的暂存副本不是普通文件，直接拒绝。"""
+    with pytest.raises(ValueError):
+        self_utils.validate_candidate_file(
+            _matching_candidate(), tmp_path / 'missing.exe')
 
 
 class _FakeClock:

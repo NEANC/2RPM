@@ -12,6 +12,8 @@ from typing import Optional, Tuple
 
 from modules.webgui import runtime
 
+from ..build_identity import read_identity_resource
+
 
 def calculate_sha256(file_path: Path) -> str:
     """计算文件的 SHA256 哈希值"""
@@ -20,6 +22,58 @@ def calculate_sha256(file_path: Path) -> str:
         for byte_block in iter(lambda: f.read(65536), b""):
             sha256_hash.update(byte_block)
     return sha256_hash.hexdigest()
+
+
+def validate_candidate_file(candidate, path: Path) -> Path:
+    """校验暂存副本的大小、摘要与内嵌构建身份。
+
+    调用方负责只传入本次下载或暂存副本；任一校验失败会删除该文件，
+    不会删除安装目标或备份。候选与身份字段按鸭子类型读取，不依赖
+    发布目录模块。
+
+    Args:
+        candidate: 发布候选，提供 size、sha256、version、component、
+            tool、architecture 属性。
+        path: 待校验的暂存副本路径，必须是普通文件。
+
+    Returns:
+        Path: 校验通过的同一路径。
+
+    Raises:
+        ValueError: 路径非普通文件、大小/摘要不符或身份不匹配。
+    """
+    target = Path(path)
+    if target.is_symlink():
+        target.unlink(missing_ok=True)
+        raise ValueError(f'暂存副本不是普通文件: {target}')
+    if not target.is_file():
+        raise ValueError(f'暂存副本不存在或不是普通文件: {target}')
+    actual_size = target.stat().st_size
+    expected_size = getattr(candidate, 'size', None)
+    if actual_size != expected_size:
+        target.unlink(missing_ok=True)
+        raise ValueError(
+            f'文件大小不符: 期望 {expected_size}，实际 {actual_size}')
+    expected_sha256 = str(getattr(candidate, 'sha256', '')).lower()
+    if calculate_sha256(target).lower() != expected_sha256:
+        target.unlink(missing_ok=True)
+        raise ValueError('文件摘要不符')
+    identity = read_identity_resource(target)
+    if identity is None:
+        target.unlink(missing_ok=True)
+        raise ValueError('无法读取内嵌构建身份')
+    expected_identity = (
+        ('version', getattr(candidate, 'version', None)),
+        ('product', '2RPM'),
+        ('component', getattr(candidate, 'component', None)),
+        ('tool', getattr(candidate, 'tool', None)),
+        ('architecture', getattr(candidate, 'architecture', None)),
+    )
+    if any(getattr(identity, name, None) != value
+           for name, value in expected_identity):
+        target.unlink(missing_ok=True)
+        raise ValueError('内嵌构建身份与候选不符')
+    return target
 
 
 def detect_package_type() -> Tuple[bool, str]:

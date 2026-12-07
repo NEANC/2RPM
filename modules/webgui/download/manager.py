@@ -23,6 +23,10 @@ PROGRESS_MIN_INTERVAL = 0.2
 USER_AGENT = 'M9A-Update-Assistant'
 
 
+class DownloadError(RuntimeError):
+    """下载失败。"""
+
+
 @dataclass(frozen=True)
 class DownloadMetadata:
     """下载元数据。"""
@@ -762,3 +766,39 @@ class DownloadManager:
         finally:
             if pbar is not None:
                 pbar.close()
+
+
+def download_file(url: str, destination: str | Path, *,
+                  on_progress=None) -> Path:
+    """下载文件到指定路径，失败时抛出 DownloadError。
+
+    复用模块内 DownloadManager 的下载、续传与重试实现，关闭终端进度
+    输出。失败时保留已下载或续传文件，便于下次继续。
+
+    Args:
+        url: 下载 URL。
+        destination: 保存路径。
+        on_progress: 可选进度回调
+            ``(completed_bytes, total_bytes|None)``。
+
+    Returns:
+        Path: 下载成功的文件路径。
+
+    Raises:
+        DownloadError: 下载失败或目标文件缺失。
+    """
+    target = Path(destination)
+    manager = DownloadManager(
+        proxy='',
+        temp_folder=str(target.parent),
+        logger=logging.getLogger(__name__),
+    )
+    success = manager.download_file_with_progress(
+        url,
+        str(target),
+        on_progress=on_progress,
+        console_progress=False,
+    )
+    if not success or not target.is_file():
+        raise DownloadError(f'下载失败: {target}')
+    return target

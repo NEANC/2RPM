@@ -3,6 +3,8 @@
 
 """独立下载模块。"""
 
+from .manager import DownloadError
 from .manager import DownloadManager
+from .manager import download_file
 
-__all__ = ["DownloadManager"]
+__all__ = ["DownloadManager", "DownloadError", "download_file"]
