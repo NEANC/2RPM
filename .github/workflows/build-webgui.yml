@@ -15,7 +15,7 @@ on:
     outputs:
       built:
         description: '是否完成了 GUI 构建'
-        value: ${{ jobs.build.outputs.built || 'false' }}
+        value: ${{ jobs.summarize.outputs.built }}
   workflow_dispatch:
     inputs:
       version:
@@ -47,13 +47,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 tools/release_notes.py detect-gui --current-tag "${{ github.ref_name }}" --target "${{ inputs.source_sha }}" >> "$GITHUB_OUTPUT"
 
-  build:
-    name: Build 2RPM GUI
+  # PyInstaller 与 Nuitka 并行构建，互不阻塞
+  build-pyinstaller:
+    name: Build 2RPM GUI (PyInstaller)
     needs: detect
     if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.detect.outputs.changed == 'true') }}
     runs-on: windows-latest
-    outputs:
-      built: ${{ steps.mark.outputs.built }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -101,13 +100,51 @@ jobs:
           WEBGUI_VERSION: ${{ inputs.version }}
         run: .\.venv-build\Scripts\python.exe tools/stage_webgui.py --components gui --version "$env:WEBGUI_VERSION"
 
-      - name: Upload GUI artifact
+      - name: Upload PyInstaller GUI artifact
         uses: actions/upload-artifact@v7
         with:
           name: 2rpm-pyinstaller-gui
           path: staging/PyInstaller/**
           if-no-files-found: error
           retention-days: 1
+
+  build-nuitka:
+    name: Build 2RPM GUI (Nuitka)
+    needs: detect
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.detect.outputs.changed == 'true') }}
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          architecture: 'x64'
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: 'frontend/package-lock.json'
+
+      - name: Install frontend dependencies
+        run: npm --prefix frontend ci
+
+      - name: Frontend typecheck
+        run: npm --prefix frontend run typecheck
+
+      - name: Frontend build
+        run: npm --prefix frontend run build
+
+      - name: Create build environment
+        run: |
+          python -m venv .venv-build
+          .\.venv-build\Scripts\python.exe -m pip install -r requirements-webgui-build.lock.txt
 
       - name: Write GUI Nuitka identity
         env:
@@ -136,6 +173,20 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-      - name: Mark built
-        id: mark
-        run: echo "built=true" >> "$env:GITHUB_OUTPUT"
+  # 汇总 built：两个构建都成功才为 true；任一失败时工作流本身仍按失败结束
+  summarize:
+    name: Summarize GUI build
+    needs: [detect, build-pyinstaller, build-nuitka]
+    if: always()
+    runs-on: ubuntu-latest
+    outputs:
+      built: ${{ steps.set.outputs.built }}
+    steps:
+      - name: Set built flag
+        id: set
+        run: |
+          if [ "${{ needs.build-pyinstaller.result }}" = "success" ] && [ "${{ needs.build-nuitka.result }}" = "success" ]; then
+            echo "built=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "built=false" >> "$GITHUB_OUTPUT"
+          fi
