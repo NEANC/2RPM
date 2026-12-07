@@ -609,15 +609,39 @@ def test_validate_candidate_file_accepts_matching_staging_copy(tmp_path,
     assert target.exists()
 
 
-def test_validate_candidate_file_rejects_staged_identity_and_deletes(
-        tmp_path, monkeypatch):
-    """暂存副本身份不符时删除该文件并拒绝。"""
+@pytest.mark.parametrize(('size', 'sha256'), [
+    (len(_PAYLOAD) + 1, hashlib.sha256(_PAYLOAD).hexdigest()),
+    (len(_PAYLOAD), '0' * 64),
+], ids=['size-mismatch', 'digest-mismatch'])
+def test_validate_candidate_file_rejects_size_or_digest_and_deletes(
+        tmp_path, size, sha256):
+    """大小或摘要与候选不符时抛错并删除真实暂存副本。"""
+    target = tmp_path / 'staged.exe'
+    target.write_bytes(_PAYLOAD)
+    candidate = _candidate(size=size, sha256=sha256)
+
+    with pytest.raises(ValueError):
+        self_utils.validate_candidate_file(candidate, target)
+
+    assert not target.exists()
+
+
+@pytest.mark.parametrize('identity', [
+    None,
+    BuildIdentity('v9.9.9', 'PyInstaller', 'AMD64', 'c' * 40, '2RPM', 'gui'),
+    BuildIdentity('v4.0.1', 'PyInstaller', 'AMD64', 'c' * 40, 'Other', 'gui'),
+    BuildIdentity('v4.0.1', 'PyInstaller', 'AMD64', 'c' * 40, '2RPM', 'cli'),
+    BuildIdentity('v4.0.1', 'Nuitka', 'AMD64', 'c' * 40, '2RPM', 'gui'),
+    BuildIdentity('v4.0.1', 'PyInstaller', 'ARM64', 'c' * 40, '2RPM', 'gui'),
+], ids=['missing-identity', 'version-mismatch', 'product-mismatch',
+        'component-mismatch', 'tool-mismatch', 'architecture-mismatch'])
+def test_validate_candidate_file_rejects_identity_and_deletes(
+        tmp_path, monkeypatch, identity):
+    """身份不可读或任一字段不符时删除真实暂存副本并拒绝。"""
     target = tmp_path / 'staged.exe'
     target.write_bytes(_PAYLOAD)
     monkeypatch.setattr(
-        self_utils, 'read_identity_resource',
-        lambda path: BuildIdentity(
-            'v4.0.1', 'PyInstaller', 'AMD64', 'c' * 40, '2RPM', 'cli'))
+        self_utils, 'read_identity_resource', lambda path: identity)
 
     with pytest.raises(ValueError):
         self_utils.validate_candidate_file(_matching_candidate(), target)
