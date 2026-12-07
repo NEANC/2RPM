@@ -73,6 +73,8 @@ def download_candidate(candidate, destination, *, on_progress=None):
         target.unlink(missing_ok=True)
         raise UpdateDownloadError('无法读取内嵌构建身份')
     if (identity.version != candidate.version
+            or identity.product != '2RPM'
+            or identity.component != candidate.component
             or identity.tool != candidate.tool
             or identity.architecture != candidate.architecture):
         target.unlink(missing_ok=True)

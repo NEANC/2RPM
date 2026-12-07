@@ -383,6 +383,8 @@ def _wait_phase(sandbox, phase, timeout=30.0, process=None):
 class _ExitedProcess:
     """模拟已退出的 Helper 进程。"""
 
+    pid = 1234
+
     def poll(self):
         """返回非 None 表示进程已退出。"""
         return 1
@@ -835,6 +837,8 @@ def test_wait_for_terminal_reads_terminal_and_exit(tmp_path):
 class _StateWritingProcess:
     """退出时写入新状态，模拟进程结束前后的状态落盘顺序。"""
 
+    pid = 1234
+
     def __init__(self, callback):
         self._callback = callback
         self._done = False
@@ -844,7 +848,7 @@ class _StateWritingProcess:
         if not self._done:
             self._done = True
             self._callback()
-        return 1
+        return 0
 
 
 def test_wait_after_process_exit_rereads_state(tmp_path):
@@ -871,7 +875,8 @@ def test_wait_after_process_exit_rereads_state(tmp_path):
 
     def mark_committed():
         state.write_text(
-            f'[State]\ntransaction_id = {plan_id}\nphase = committed\n',
+            f'[State]\ntransaction_id = {plan_id}\nphase = committed\n'
+            'helper_pid = 1234\n',
             encoding='utf-8')
 
     assert update_install.wait_for_terminal(
@@ -1071,6 +1076,57 @@ def _install_lock_is_free(install_root):
         return False
     _kernel32.CloseHandle(handle)
     return True
+
+
+@pytest.mark.parametrize('duplicate', ['phase = replacing', 'PHASE = replacing',
+                                       'schema = 1'])
+def test_duplicate_state_blocks_python_and_helper(
+        fake_exe, tmp_path, monkeypatch, duplicate):
+    sandbox = _make_sandbox(fake_exe, tmp_path, monkeypatch, ('cli',))
+    _seed_recovery_boundary(sandbox, 'committed')
+    state = sandbox.transaction / 'state.ini'
+    state.write_text(state.read_text(encoding='utf-8') + duplicate + '\n',
+                     encoding='utf-8')
+    before = sandbox.targets['cli'].read_bytes()
+    report = update_install.inspect_installation(sandbox.plan.install_root)
+    result = _invoke_helper(
+        sandbox, '-Mode', 'Recover', '-TransactionId', sandbox.plan.plan_id)
+    assert (report['status'], result.returncode) == ('blocked', 16)
+    assert sandbox.targets['cli'].read_bytes() == before
+
+
+@pytest.mark.parametrize(('exit_code', 'new_pid', 'expected'), [
+    (0, 1234, 'rolled_back'), (16, 1234, None), (0, 9999, None),
+])
+def test_terminal_wait_ignores_previous_recovery_result(
+        tmp_path, monkeypatch, exit_code, new_pid, expected):
+    plan_id = 'a' * 32
+    state = tmp_path / update_install.TRANSACTION_DIR_NAME / plan_id / 'state.ini'
+    state.parent.mkdir(parents=True)
+    state.write_text(
+        f'transaction_id={plan_id}\nhelper_pid=9999\nphase=recovery_required\n',
+        encoding='utf-8')
+
+    class Process:
+        pid = 1234
+
+        def poll(self):
+            return exit_code if finished else None
+
+    finished = False
+
+    def finish(_interval):
+        nonlocal finished
+        state.write_text(
+            f'transaction_id={plan_id}\nhelper_pid={new_pid}\nphase=rolled_back\n',
+            encoding='utf-8')
+        finished = True
+
+    monkeypatch.setattr(update_install.time, 'sleep', finish)
+    result = update_install.wait_for_terminal(
+        tmp_path, plan_id, process=Process(), timeout=1)
+    assert finished
+    assert result == expected
 
 
 def test_inspect_installation_clear_without_transactions(tmp_path):

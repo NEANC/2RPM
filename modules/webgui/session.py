@@ -906,7 +906,7 @@ class Session:
                     or self._transactions.active is not None):
                 return self._error(command.request_id, 'busy')
             if command.name == 'check_updates':
-                pending = self._foreign_update_pending()
+                pending = self._foreign_update_pending(allow_owned=True)
                 if pending is not None:
                     return self._error(command.request_id, pending)
             return self._update_action(command)
@@ -1159,7 +1159,7 @@ class Session:
         self._update_flow.post_event(
             UpdateInstallFinished(generation, plan_id, terminal))
 
-    def _foreign_update_pending(self):
+    def _foreign_update_pending(self, *, allow_owned=False):
         """只读检查外来未决安装事务并映射为稳定拒绝码。
 
         Returns:
@@ -1170,7 +1170,7 @@ class Session:
         status = report.get('status')
         if status == 'clear':
             return None
-        if (report.get('transaction_id') is not None
+        if (allow_owned and report.get('transaction_id') is not None
                 and report.get('transaction_id')
                 == self._install_transaction_id):
             return None

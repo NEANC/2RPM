@@ -551,9 +551,11 @@ def _read_state(state_path, expected_transaction_id=None):
         key, separator, value = line.partition('=')
         if not separator:
             continue
-        name = key.strip()
+        name = key.strip().lower()
         if name:
-            values.setdefault(name, value.strip())
+            if name in values:
+                return None
+            values[name] = value.strip()
     if expected_transaction_id is not None:
         if values.get('transaction_id') != expected_transaction_id:
             return None
@@ -628,14 +630,24 @@ def wait_for_terminal(install_root, plan_id, *, process=None, timeout=300.0,
         Path(install_root) / TRANSACTION_DIR_NAME / plan_id / STATE_NAME)
     deadline = time.monotonic() + timeout
     while True:
-        phase = _read_state_phase(state_path, plan_id)
-        if phase in _TERMINAL_PHASES:
-            return phase
-        if process is not None and process.poll() is not None:
+        if process is None:
             phase = _read_state_phase(state_path, plan_id)
             if phase in _TERMINAL_PHASES:
                 return phase
-            return None
+        else:
+            exit_code = process.poll()
+            if exit_code is not None:
+                values = _read_state(state_path, plan_id)
+                if values is None or values.get('helper_pid') != str(process.pid):
+                    return None
+                phase = values.get('phase')
+                expected_codes = {
+                    'committed': (0,), 'rolled_back': (0, 3),
+                    'recovery_required': (4,), 'cancelled': (2, 5),
+                }
+                if exit_code in expected_codes.get(phase, ()):
+                    return phase
+                return None
         if time.monotonic() >= deadline:
             return None
         time.sleep(interval)

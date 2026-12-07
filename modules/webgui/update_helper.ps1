@@ -255,9 +255,8 @@ function Read-StateFile {
         if ($index -lt 0) { continue }
         $name = $line.Substring(0, $index).Trim()
         if ($name.Length -eq 0) { continue }
-        if (-not $values.ContainsKey($name)) {
-            $values[$name] = $line.Substring($index + 1).Trim()
-        }
+        if ($values.ContainsKey($name)) { return $null }
+        $values[$name] = $line.Substring($index + 1).Trim()
     }
     return $values
 }

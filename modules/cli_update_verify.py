@@ -145,7 +145,7 @@ def verify_artifact(executable, expected_sha256, expected_version, *,
         return EXIT_DIGEST_MISMATCH
     identity = identity_reader(executable)
     if identity is None:
-        return EXIT_VERSION_MISMATCH
+        return EXIT_INVALID
     if identity.version != expected_version:
         return EXIT_VERSION_MISMATCH
     return EXIT_OK

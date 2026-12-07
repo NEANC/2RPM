@@ -1282,10 +1282,13 @@ def test_check_updates_allows_own_pending_install(updater):
     ('recoverable', 'install_recovery_required'),
     ('blocked', 'install_recovery_required'),
 ])
-def test_launch_cli_rejects_foreign_pending_install(h, status, code):
+@pytest.mark.parametrize('owned', [False, True])
+def test_launch_cli_rejects_foreign_pending_install(h, status, code, owned):
     """外来未决事务阻止启动 CLI，且不创建进程。"""
     h.session._update_inspect = lambda root: {
         'status': status, 'transaction_id': 'f' * 32, 'message': ''}
+    if owned:
+        h.session._install_transaction_id = 'f' * 32
 
     reply = h.action('launch_cli')
 

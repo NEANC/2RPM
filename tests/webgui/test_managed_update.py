@@ -442,8 +442,12 @@ def _matching_candidate():
     BuildIdentity('v9.9.9', 'PyInstaller', 'AMD64', 'c' * 40),
     BuildIdentity('v4.0.1', 'Nuitka', 'AMD64', 'c' * 40),
     BuildIdentity('v4.0.1', 'PyInstaller', 'ARM64', 'c' * 40),
+    BuildIdentity('v4.0.1', 'PyInstaller', 'AMD64', 'c' * 40, 'Other', 'gui'),
+    BuildIdentity('v4.0.1', 'PyInstaller', 'AMD64', 'c' * 40, '2RPM', 'cli'),
+    BuildIdentity('v4.0.1', 'PyInstaller', 'AMD64', 'c' * 40),
 ], ids=['missing-identity', 'version-mismatch', 'tool-mismatch',
-        'architecture-mismatch'])
+        'architecture-mismatch', 'product-mismatch', 'component-mismatch',
+        'legacy-identity'])
 def test_download_candidate_rejects_identity(tmp_path, monkeypatch, identity):
     """身份缺失或 version/tool/architecture 不符时抛错并删除文件。"""
     manager = _StubManager(payload=_PAYLOAD)
@@ -464,7 +468,8 @@ def test_download_candidate_returns_verified_path(tmp_path, monkeypatch):
     _install_stub_manager(monkeypatch, manager)
     monkeypatch.setattr(
         update_service, 'read_identity_resource',
-        lambda path: BuildIdentity('v4.0.1', 'PyInstaller', 'AMD64', 'c' * 40))
+        lambda path: BuildIdentity(
+            'v4.0.1', 'PyInstaller', 'AMD64', 'c' * 40, '2RPM', 'gui'))
     destination = tmp_path / 'gui.exe'
     callback = lambda completed, total: None
 
@@ -719,7 +724,7 @@ _CLI_ENTRY = _PROJECT_ROOT / '2RPM.py'
                           'expected_code'), [
     pytest.param(_HEX_A, _HEX_A, _IDENTITY, 0, id='pass'),
     pytest.param(_HEX_A, _HEX_B, _IDENTITY, 2, id='digest-mismatch'),
-    pytest.param(_HEX_A, _HEX_A, None, 3, id='identity-missing'),
+    pytest.param(_HEX_A, _HEX_A, None, 1, id='identity-missing'),
     pytest.param(
         _HEX_A, _HEX_A, BuildIdentity('v9.9.9', 'PyInstaller', 'AMD64', 'c' * 40),
         3, id='version-mismatch'),
@@ -863,7 +868,7 @@ def test_cli_rejects_recover_transaction(tmp_path):
     assert list(tmp_path.glob('*.log')) == []
 
 
-def test_cli_verify_mode_returns_version_mismatch_without_side_effects(
+def test_cli_verify_mode_returns_read_failure_without_side_effects(
         tmp_path):
     """摘要匹配但身份缺失时返回 3，且不打印、不创建配置或日志。"""
     digest = hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest()
@@ -871,7 +876,7 @@ def test_cli_verify_mode_returns_version_mismatch_without_side_effects(
     result = _run_cli(
         tmp_path, _VERIFY, _SHA, digest, _VERSION, 'v0.0.0')
 
-    assert result.returncode == 3
+    assert result.returncode == 1
     assert result.stdout == b''
     assert not (tmp_path / 'config.yaml').exists()
     assert not (tmp_path / 'logs').exists()
