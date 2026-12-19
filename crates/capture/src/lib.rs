@@ -759,6 +759,7 @@ pub fn providers() -> Vec<&'static str> {
 /// 上传至配置指定的图床，并按该服务响应契约校验图片直链。
 pub fn upload(host: &Value, bytes: Vec<u8>, filename: &str) -> Result<String, String> {
     validate_upload_host(host)?;
+    validate_upload_input(&bytes, filename)?;
     let provider = host
         .get("provider")
         .and_then(Value::as_str)
@@ -792,7 +793,6 @@ pub fn upload(host: &Value, bytes: Vec<u8>, filename: &str) -> Result<String, St
     } else {
         None
     };
-    validate_upload_input(&bytes, filename)?;
     let permission = option_i64(options, "permission").unwrap_or(1);
     let mut data = Vec::<(String, String)>::new();
     let (endpoint, field, auth_header) =
@@ -967,21 +967,67 @@ pub fn upload(host: &Value, bytes: Vec<u8>, filename: &str) -> Result<String, St
     };
     let mut last_error = "图床上传失败".to_string();
     for endpoint in endpoints {
-        match post_multipart(
-            &endpoint,
-            field,
-            filename,
-            bytes.clone(),
-            &data,
-            auth_header.clone(),
-        )
-        .and_then(|text| response_url(&provider, &text))
-        {
+        match post_with_recovery(
+            &provider,
+            &mut data,
+            |fields| {
+                post_multipart(
+                    &endpoint,
+                    field,
+                    filename,
+                    bytes.clone(),
+                    fields,
+                    auth_header.clone(),
+                )
+            },
+            || fetch_storage_group(&provider, &token),
+        ) {
             Ok(url) => return Ok(url),
             Err(error) => last_error = error,
         }
     }
     Err(last_error)
+}
+
+/// 仅对明确拒绝存储的响应刷新组信息，保留原有权限和截止时间。
+fn post_with_recovery(
+    provider: &str,
+    fields: &mut [(String, String)],
+    mut post: impl FnMut(&[(String, String)]) -> Result<(u16, String), String>,
+    refresh: impl FnOnce() -> Result<Value, String>,
+) -> Result<String, String> {
+    let (status, text) = post(fields)?;
+    let text = text.trim_start_matches('\u{feff}');
+    if matches!(provider, "beeimg_cn" | "boltp")
+        && status == 200
+        && let Ok(payload) = serde_json::from_str::<Value>(text)
+        && payload["status"] == "error"
+        && payload["message"] == "不存在的储存驱动"
+    {
+        let (_, rejected) = fields
+            .iter_mut()
+            .find(|(key, _)| key == "storage_id")
+            .ok_or("缺少存储编号")?;
+        let (ids, limit) = parse_storage_metadata(&refresh()?)?;
+        let next = ids
+            .into_iter()
+            .find(|id| id.to_string() != *rejected)
+            .ok_or("v2 图床没有其他可用存储")?;
+        *rejected = next.to_string();
+        if let Some(seconds) = limit.filter(|s| *s > 0)
+            && let Some((_, deadline)) = fields.iter_mut().find(|(key, _)| key == "expired_at")
+            && let Some(interval) = chrono::Duration::try_seconds(seconds)
+            && let Some(max) = chrono::Local::now().checked_add_signed(interval)
+        {
+            let max = max.format("%Y-%m-%d %H:%M:%S").to_string();
+            if max < *deadline {
+                *deadline = max;
+            }
+        }
+        let (_, retry) = post(fields)?;
+        return response_url(provider, retry.trim_start_matches('\u{feff}'));
+    }
+    response_url(provider, text)
 }
 
 /// 依配置顺序尝试多个图床，成功后立即返回首个校验通过的链接。
@@ -1197,7 +1243,7 @@ fn post_multipart(
     bytes: Vec<u8>,
     data: &[(String, String)],
     header: Option<(&str, String)>,
-) -> Result<String, String> {
+) -> Result<(u16, String), String> {
     let mime = mime_for(filename)?;
     let part = reqwest::blocking::multipart::Part::bytes(bytes)
         .file_name(filename.to_owned())
@@ -1224,6 +1270,7 @@ fn post_multipart(
     if !response.status().is_success() {
         return Err("图床上传失败".into());
     }
+    let status = response.status().as_u16();
     let mut bytes = Vec::new();
     response
         .take(1024 * 1024 + 1)
@@ -1232,7 +1279,9 @@ fn post_multipart(
     if bytes.len() > 1024 * 1024 {
         return Err("图床响应超限".into());
     }
-    String::from_utf8(bytes).map_err(|_| "图床响应格式无效".into())
+    String::from_utf8(bytes)
+        .map(|text| (status, text))
+        .map_err(|_| "图床响应格式无效".into())
 }
 
 /// 按提供方响应结构提取并验证 HTTP 图片链接。
@@ -1771,6 +1820,43 @@ mod tests {
         assert!(
             parse_storage_ids(&json!({"data":{"group":{"options":{}},"storages":[]}})).is_err()
         );
+    }
+
+    /// 只在已知存储拒绝时刷新组，排除失败编号后限重传一次。
+    #[test]
+    fn retry_only_rejected_storage() {
+        let rejected = json!({"status":"error","message":"不存在的储存驱动"}).to_string();
+        for (provider, status, expected) in [
+            ("beeimg_cn", 200, 2),
+            ("boltp", 200, 2),
+            ("boltp", 201, 1),
+            ("wmimg", 200, 1),
+        ] {
+            let mut seen = Vec::new();
+            let mut data = vec![("storage_id".to_owned(), "9".to_owned())];
+            let result = post_with_recovery(
+                provider,
+                &mut data,
+                |fields| {
+                    seen.push(fields[0].1.clone());
+                    Ok((status, rejected.clone()))
+                },
+                || Ok(json!({"data":{"group":{"options":{}},"storages":[{"id":9},{"id":5}]}})),
+            );
+            assert!(result.is_err());
+            assert_eq!(seen.len(), expected);
+            if expected == 2 {
+                assert_eq!(seen, ["9", "5"]);
+            }
+        }
+        let mut data = vec![("storage_id".to_owned(), "9".to_owned())];
+        let result = post_with_recovery(
+            "boltp",
+            &mut data,
+            |_| Ok((200, rejected.clone())),
+            || Ok(json!({"data":{"group":{"options":{}},"storages":[{"id":9}]}})),
+        );
+        assert!(result.unwrap_err().contains("可用存储"));
     }
 
     /// 同站点和凭证复用本地缓存，不同凭证独立查询。
