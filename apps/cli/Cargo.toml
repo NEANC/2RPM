@@ -1,0 +1,17 @@
+[package]
+name = "rpm-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "2RPM"
+path = "src/main.rs"
+
+[dependencies]
+rpm-core = { path = "../../crates/core" }
+rpm-capture = { path = "../../crates/capture" }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
+sha2 = "0.10"

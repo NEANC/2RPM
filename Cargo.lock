@@ -962,6 +962,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpm-cli"
+version = "5.0.0-alpha.1"
+dependencies = [
+ "rpm-capture",
+ "rpm-core",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "rpm-core"
 version = "5.0.0-alpha.1"
 dependencies = [

@@ -1,0 +1,127 @@
+use sha2::{Digest, Sha256};
+use std::{fs, process::Command};
+use tempfile::{TempDir, tempdir};
+
+/// 将测试用可执行文件隔离，防止碰触开发目录下的用户配置。
+fn sandbox() -> (TempDir, Command) {
+    let dir = tempdir().unwrap();
+    let exe = dir.path().join("2RPM.exe");
+    fs::copy(env!("CARGO_BIN_EXE_2RPM"), &exe).unwrap();
+    (dir, Command::new(exe))
+}
+
+/// 首次运行只生成安全示例，不监视、不写日志。
+#[test]
+fn first_run_is_in_executable_directory() {
+    let (dir, mut cmd) = sandbox();
+    let result = cmd.output().unwrap();
+    assert!(result.status.success());
+    let text = fs::read_to_string(dir.path().join("config.yaml")).unwrap();
+    assert!(text.contains("notepad.exe"));
+    assert!(text.contains("channels: []"));
+    assert!(!dir.path().join("logs").exists());
+}
+
+/// 显式指定的路径不存在时，不允许回退成默认配置。
+#[test]
+fn missing_explicit_path_does_not_generate() {
+    let (dir, mut cmd) = sandbox();
+    let result = cmd.args(["-Config", "missing"]).output().unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert!(!dir.path().join("config.yaml").exists());
+    assert!(!dir.path().join("missing.yaml").exists());
+}
+
+/// 配置检查必须只读、接受位置参数优先和扩展名补全，并隐藏凭证。
+#[test]
+fn check_is_read_only_and_uses_positional_path() {
+    let (dir, mut cmd) = sandbox();
+    let path = dir.path().join("配置.yaml");
+    let source = "# 用户注释\r\nmonitor: {mode: watch, target: worker.exe}\r\nunknown: 'sensitive-string'\r\n";
+    fs::write(&path, source).unwrap();
+    let result = cmd
+        .args(["--check", "-C", "wrong", "配置"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{:?}", result);
+    let output = String::from_utf8(result.stdout).unwrap();
+    assert!(output.contains("通过"));
+    assert!(!output.contains("sensitive-string"));
+    assert_eq!(fs::read_to_string(path).unwrap(), source);
+    assert!(!dir.path().join("logs").exists());
+}
+
+/// 识别 V4 拒绝的旧布局，错误不可输出敏感原文。
+#[test]
+fn rejected_configuration_is_unchanged() {
+    for source in [
+        "monitor: {target: a.exe, psutil: secret}\n",
+        "monitor: {mode: launch, target: worker.exe}\n",
+        "monitor: {target: a.exe}\nexternal: {timeout_threshold: 4}\n",
+        "monitor: {target: abc.exe}\nsecret: [secret\n",
+        "monitor: {target: app.exe}\nmonitor: {target: two.exe}\n",
+    ] {
+        let (dir, mut cmd) = sandbox();
+        let path = dir.path().join("bad.yml");
+        fs::write(&path, source).unwrap();
+        let result = cmd.args(["--check", "bad.yml"]).output().unwrap();
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert!(!String::from_utf8_lossy(&result.stderr).contains("secret"));
+        assert_eq!(fs::read_to_string(path).unwrap(), source);
+    }
+}
+
+/// 校验摘要与版本时不触发常规启动逻辑。
+#[test]
+fn self_verify_has_distinct_exit_codes() {
+    let (dir, mut cmd) = sandbox();
+    let digest = format!(
+        "{:X}",
+        Sha256::digest(fs::read(dir.path().join("2RPM.exe")).unwrap())
+    );
+    for (sha, version, code) in [
+        ("bad", "v1", 1),
+        (&"0".repeat(64), "v1", 2),
+        (&digest, "v1", 3),
+        (&digest, env!("CARGO_PKG_VERSION"), 0),
+    ] {
+        let result = Command::new(cmd.get_program())
+            .args([
+                "--expected-sha256",
+                sha,
+                "--self-update-verify",
+                "--expected-version",
+                version,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(code));
+    }
+    assert_eq!(
+        cmd.arg("--self-update-verify")
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(1)
+    );
+    assert!(!dir.path().join("config.yaml").exists());
+}
+
+/// launch 启动短命系统程序，等待退出并写出真实事件日志。
+#[test]
+fn launch_records_end_without_network() {
+    let (dir, mut cmd) = sandbox();
+    let exe = std::env::var("SystemRoot").unwrap() + r"\System32\whoami.exe";
+    let path = dir.path().join("start.yaml");
+    fs::write(&path, format!("monitor:\n  mode: launch\n  target: '{exe}'\n  common: {{loop_interval: 0.05s}}\npush:\n  push_channel_settings: {{channels: []}}\n")).unwrap();
+    let result = cmd.arg(path).output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stdout).contains("on_end"));
+    assert!(
+        fs::read_dir(dir.path().join("logs"))
+            .unwrap()
+            .next()
+            .is_some()
+    );
+}
