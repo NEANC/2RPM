@@ -46,6 +46,23 @@ fn updates_never_discard_work() {
     assert!(!s.exit_requested);
 }
 
+/// 绑定文档启动前先保存有效修改。磁盘被替换后，启动不能覆盖外部修改。
+#[test]
+fn launch_saves_current_edits_before_starting() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(dir.path());
+    edit(&mut s, "monitor.target", Value::Null, json!("modified.exe"));
+    let reply = act(&mut s, "launch_cli", json!({}));
+    assert_eq!(reply["code"], "cli_not_found");
+    assert_eq!(reply["state"]["dirty"], false);
+    let file = dir.path().join("config.yaml");
+    assert!(config::read(&file).unwrap().contains("modified.exe"));
+    edit(&mut s, "monitor.target", Value::Null, json!("changed.exe"));
+    fs::write(&file, "monitor: {target: external.exe}").unwrap();
+    assert_eq!(act(&mut s, "launch_cli", json!({}))["code"], "launch_stale");
+    assert!(config::read(&file).unwrap().contains("external.exe"));
+}
+
 /// 同目录同名的普通文件不能被当作本项目 CLI，也不能被尝试执行。
 #[test]
 fn launch_requires_cli_identity() {

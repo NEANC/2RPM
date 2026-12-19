@@ -553,12 +553,15 @@ impl Session {
         if !self.valid() {
             return Err("validation_failed");
         }
-        if self.doc.dirty() || self.doc.path().is_none() {
+        if self.doc.path().is_none() {
             return Err("no_document");
         }
         if self.doc.changed_on_disk() {
             self.report_conflict();
             return Err("launch_stale");
+        }
+        if self.doc.dirty() {
+            self.save(false)?;
         }
         let exe = self.bin.join("2RPM.exe");
         if !exe.is_file() {

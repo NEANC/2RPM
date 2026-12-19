@@ -210,6 +210,8 @@ export const LAUNCH_MESSAGES: Record<string, string> = {
   validation_failed: '配置存在错误，请先修正后再启动',
   no_document: '请先保存配置后再启动 CLI',
   launch_stale: '配置已变化，请重新启动',
+  failed: '保存配置失败，已取消启动',
+  managed_directory: '请先将配置另存到 current 目录之外',
   launch_cancelled: '',
 }
 

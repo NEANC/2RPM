@@ -351,7 +351,7 @@ const metrics = computed(() => [
             <AppIcon name="check" />校验配置
           </button>
           <button class="button" type="button" data-action="launch_cli" :disabled="launchSaving"
-            title="启动独立 CLI 进程，关闭界面后继续运行" @click="runLaunch">
+            title="保存当前文件的修改并启动独立 CLI，关闭界面后继续运行" @click="runLaunch">
             <AppIcon name="play" />{{ launchSaving ? '正在保存配置…' : '启动 CLI' }}
           </button>
         </div>
