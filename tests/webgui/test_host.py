@@ -159,6 +159,7 @@ class FakeSession:
     def __init__(self, theme='system'):
         self.exit_requested = False
         self.preferences = types.SimpleNamespace(theme=theme)
+        self.effective_theme = theme
 
 
 class FakeResources:

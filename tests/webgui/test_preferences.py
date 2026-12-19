@@ -41,6 +41,28 @@ def test_missing_preferences_follow_system(tmp_path):
     assert preferences == Preferences(theme='system', auto_save=True)
 
 
+@pytest.mark.parametrize('theme', ['light', 'dark'])
+def test_system_theme_is_resolved_once_and_manual_choice_wins(
+        tmp_path, monkeypatch, theme):
+    """初次启动读取系统主题，之后用户偏好跨会话优先。"""
+    monkeypatch.setattr('modules.webgui.session.system_app_theme', lambda: theme)
+    path = tmp_path / 'gui.ini'
+    session = Session(new_document(), preferences_path=path)
+    assert session.state_view().page_data['preferences']['theme'] == theme
+    assert not path.exists()
+    manual = 'dark' if theme == 'light' else 'light'
+    _action(session, 'set_preferences', {'theme': manual})
+    restarted = Session(new_document(), preferences_path=path)
+    assert restarted.effective_theme == manual
+
+
+def test_bad_preferences_encoding_uses_defaults(tmp_path):
+    """损坏的偏好不应阻止打开配置窗口。"""
+    path = tmp_path / 'gui.ini'
+    path.write_bytes(bytes([255, 254, 253]))
+    assert load_preferences(path) == Preferences()
+
+
 def test_manual_theme_survives_restart(tmp_path):
     path = tmp_path / 'nested' / 'gui.ini'
 

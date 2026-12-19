@@ -38,6 +38,8 @@ from modules.webgui.persistence import is_incomplete
 from modules.webgui.preferences import AUTO_SAVE_ENABLED_NOTICE
 from modules.webgui.preferences import NOT_PERSISTED_NOTICE
 from modules.webgui.preferences import THEMES
+from modules.webgui.preferences import THEME_SYSTEM
+from modules.webgui.preferences import system_app_theme
 from modules.webgui.preferences import Preferences
 from modules.webgui.preferences import default_preferences_path
 from modules.webgui.preferences import load_preferences
@@ -210,6 +212,7 @@ class Session:
             Path(preferences_path) if preferences_path is not None
             else default_preferences_path())
         self._preferences = load_preferences(self._preferences_path)
+        self._system_theme = system_app_theme()
         self._persistence = Persistence(self, clock=clock, saver=saver)
         self._transactions = Transactions(self, dialogs=dialogs)
         self._test_service = TestService(
@@ -277,6 +280,12 @@ class Session:
     def preferences(self):
         """返回当前内存中的 GUI 偏好。"""
         return self._preferences
+
+    @property
+    def effective_theme(self):
+        """网页与原生窗口共用启动时的系统配色或用户明确选择的配色。"""
+        theme = self._preferences.theme
+        return self._system_theme if theme == THEME_SYSTEM else theme
 
     @property
     def auto_save_enabled(self):
@@ -491,7 +500,7 @@ class Session:
             'summary': build_summary(
                 self._draft.tree, self.path, self._program_dir),
             'preferences': page_commands.preference_view(
-                self._preferences.theme, self._preferences.auto_save,
+                self.effective_theme, self._preferences.auto_save,
                 self._preferences.allow_prerelease),
             'channel_catalog': copy.deepcopy(self._channel_catalog),
             'image_host_providers': list(page_commands.IMAGE_HOST_PROVIDERS),

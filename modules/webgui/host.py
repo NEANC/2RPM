@@ -46,8 +46,8 @@ IDOK = 1
 _WS_OVERLAPPEDWINDOW = 0x00CF0000
 _SPI_GETWORKAREA = 0x0030
 
-_DARK_BACKGROUND = '#1F1F1F'
-_LIGHT_BACKGROUND = '#FFFFFF'
+_DARK_BACKGROUND = '#181C23'
+_LIGHT_BACKGROUND = '#F2F5F9'
 
 _WEBVIEW2_TEXT = (
     '未检测到 Microsoft Edge WebView2 运行时。\n\n'
@@ -519,6 +519,7 @@ class Host:
         self._watcher_interval = watcher_interval
         self._bridge = None
         self._window = None
+        self._title_theme = None
         self._watcher_stop = None
         self._navigation_guarded = False
         self._force_closing = False
@@ -805,6 +806,12 @@ class Host:
                 if error is not None:
                     self._abort_startup(window, error)
                     return
+            elif self._title_theme != self._current_theme():
+                try:
+                    self._marshal_to_ui(window, lambda: self._apply_title_theme(window))
+                except Exception:
+                    # 关闭期间句柄可能已经释放，继续处理退出请求。
+                    self._title_theme = self._current_theme()
             if self._check_exit(window):
                 return
 
@@ -898,14 +905,17 @@ class Host:
             height = min(height, work[1])
         return max(width, 1), max(height, 1)
 
+    def _current_theme(self):
+        """读取与页面一致的会话主题。"""
+        return self._session.effective_theme
+
     def _background_color(self):
         """按偏好返回窗口加载前的背景色。
 
         Returns:
             str: 十六进制颜色。
         """
-        preferences = getattr(self._session, 'preferences', None)
-        theme = getattr(preferences, 'theme', 'system')
+        theme = self._current_theme()
         if theme == 'dark':
             return _DARK_BACKGROUND
         return _LIGHT_BACKGROUND
@@ -916,8 +926,8 @@ class Host:
         Args:
             window: 原生窗口对象。
         """
-        preferences = getattr(self._session, 'preferences', None)
-        theme = getattr(preferences, 'theme', 'system')
+        theme = self._current_theme()
+        self._title_theme = theme
         if theme not in ('dark', 'light'):
             return
         try:
@@ -928,8 +938,5 @@ class Host:
             dark = ctypes.c_int(1 if theme == 'dark' else 0)
             ctypes.windll.dwmapi.DwmSetWindowAttribute(
                 hwnd, 20, ctypes.byref(dark), ctypes.sizeof(dark))
-            border = ctypes.c_int(2 if theme == 'dark' else 1)
-            ctypes.windll.dwmapi.DwmSetWindowAttribute(
-                hwnd, 38, ctypes.byref(border), ctypes.sizeof(border))
         except Exception:
             return

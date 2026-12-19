@@ -37,6 +37,19 @@ class Preferences:
     allow_prerelease: bool = DEFAULT_ALLOW_PRERELEASE
 
 
+def system_app_theme():
+    """读取当前 Windows 应用配色，缺少个性化设置时沿用深色默认值。"""
+    import winreg
+
+    path = r'Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as key:
+            light, _ = winreg.QueryValueEx(key, 'AppsUseLightTheme')
+    except OSError:
+        return THEME_DARK
+    return THEME_LIGHT if light == 1 else THEME_DARK
+
+
 def default_preferences_path():
     """返回默认偏好文件路径。
 
@@ -62,7 +75,7 @@ def load_preferences(path):
     path = Path(path)
     try:
         text = path.read_text(encoding='utf-8-sig')
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return Preferences()
     parser = configparser.ConfigParser(interpolation=None)
     try:
