@@ -149,8 +149,24 @@ fn parse_expiration(value: &str) -> Result<i64, String> {
 
 /// 解析 v2 组响应中的有序存储编号，并保留首个合法去重值。
 fn parse_storage_ids(payload: &Value) -> Result<Vec<i64>, String> {
-    let storages = payload
-        .pointer("/data/storages")
+    let data = payload
+        .get("data")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "v2 图床存储查询失败".to_string())?;
+    let group_options = data
+        .get("group")
+        .and_then(Value::as_object)
+        .and_then(|group| group.get("options"))
+        .and_then(Value::as_object)
+        .ok_or_else(|| "v2 图床存储查询失败".to_string())?;
+    if group_options
+        .get("file_expire_seconds")
+        .is_some_and(|value| !value.is_null() && value.as_i64().is_none_or(|seconds| seconds < 0))
+    {
+        return Err("v2 图床存储查询失败".into());
+    }
+    let storages = data
+        .get("storages")
         .and_then(Value::as_array)
         .ok_or_else(|| "v2 图床存储查询失败".to_string())?;
     let mut ids = Vec::new();
@@ -226,7 +242,11 @@ where
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let cache = json!({"provider":provider,"fetched_at":now,"data":{"storages":ids.iter().map(|id|json!({"id":id})).collect::<Vec<_>>()}});
+    let file_expire_seconds = payload
+        .pointer("/data/group/options/file_expire_seconds")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let cache = json!({"provider":provider,"fetched_at":now,"data":{"group":{"options":{"file_expire_seconds":file_expire_seconds}},"storages":ids.iter().map(|id|json!({"id":id})).collect::<Vec<_>>()}});
     if let Ok(bytes) = serde_json::to_vec(&cache) {
         let _ = fs::write(path, bytes);
     }
@@ -1135,13 +1155,8 @@ fn resolve_token(value: Option<&Value>) -> Result<String, String> {
 /// 截图一次，保存失败时仍逐一尝试显式指定的上传目标。
 fn run_cli(options: ScreenshotOptions, program_dir: &Path) -> Result<(), String> {
     let (src, target, output, hosts) = options;
-    let format = output
-        .as_ref()
-        .and_then(|path| path.extension())
-        .and_then(|ext| ext.to_str())
-        .map(str::to_ascii_lowercase)
-        .filter(|ext| matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "raw"))
-        .unwrap_or_else(|| "png".into());
+    let format = requested_cli_format(output.as_deref());
+    let mut upload_filename = cli_upload_filename(output.as_deref(), &format);
     let bytes = match src.as_str() {
         "adb" => capture_adb(&target, &format)?,
         "window" => capture_window(&target, &format)?,
@@ -1149,7 +1164,12 @@ fn run_cli(options: ScreenshotOptions, program_dir: &Path) -> Result<(), String>
     };
     if let Some(path) = output {
         match save_output(&path, program_dir, &bytes) {
-            Ok(file) => println!("{}", file.display()),
+            Ok(file) => {
+                if let Some(name) = file.file_name().and_then(|name| name.to_str()) {
+                    upload_filename = name.to_owned();
+                }
+                println!("{}", file.display());
+            }
             Err(message) if hosts.is_some() => eprintln!("{message}"),
             Err(message) => return Err(message),
         }
@@ -1157,7 +1177,7 @@ fn run_cli(options: ScreenshotOptions, program_dir: &Path) -> Result<(), String>
     if let Some(hosts) = hosts {
         let mut failed = false;
         for host in hosts {
-            match upload(&host, bytes.clone(), "screenshot.png") {
+            match upload(&host, bytes.clone(), &upload_filename) {
                 Ok(url) => println!("{url}"),
                 Err(message) => {
                     failed = true;
@@ -1170,6 +1190,65 @@ fn run_cli(options: ScreenshotOptions, program_dir: &Path) -> Result<(), String>
         }
     }
     Ok(())
+}
+
+/// 从文件输出后缀选择编码格式，目录输出使用 Python CLI 的 JPEG 默认值。
+fn requested_cli_format(output: Option<&Path>) -> String {
+    output
+        .filter(|path| !path.as_os_str().is_empty() && !path.is_dir())
+        .and_then(Path::extension)
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .filter(|ext| matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "raw"))
+        .unwrap_or_else(|| "jpeg".into())
+}
+
+/// 为 CLI 图床上传生成与实际编码相符的文件名。
+fn cli_upload_filename(output: Option<&Path>, format: &str) -> String {
+    let suffix = match format {
+        "png" => ".png",
+        "webp" => ".webp",
+        "raw" => ".raw",
+        _ => ".jpeg",
+    };
+    if let Some(path) = output.filter(|path| {
+        !path.as_os_str().is_empty()
+            && !path.is_dir()
+            && path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    matches!(
+                        ext.to_ascii_lowercase().as_str(),
+                        "png" | "jpg" | "jpeg" | "webp" | "raw"
+                    )
+                })
+    }) {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("screenshot");
+        let stem = Path::new(name)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("screenshot");
+        let original_ext = Path::new(name)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if (format == "jpeg" && matches!(original_ext.as_str(), "jpg" | "jpeg"))
+            || original_ext == format
+        {
+            return name.to_owned();
+        }
+        return format!("{stem}{suffix}");
+    }
+    format!(
+        "screenshot_{}_{:04}{suffix}",
+        chrono::Local::now().format("%Y%m%d"),
+        0
+    )
 }
 
 /// 选择正确的编码，目录模式使用逐次递增的新文件名。
@@ -1188,23 +1267,17 @@ fn save_output(path: &Path, root: &Path, png: &[u8]) -> Result<PathBuf, String> 
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|_| "无法创建输出目录")?;
         }
-        let bytes = if ext == "raw" {
-            png.to_vec()
-        } else {
-            encode(png, &ext)?
-        };
-        save_new_file(&path, &bytes)?;
+        save_new_file(&path, png)?;
         return Ok(path);
     }
     fs::create_dir_all(&path).map_err(|_| "无法创建输出目录")?;
-    let bytes = encode(png, "jpeg")?;
     let date = chrono::Local::now().format("%Y%m%d").to_string();
     for i in 0u64.. {
         let file = path.join(format!("screenshot_{date}_{i:04}.jpg"));
         if file.exists() {
             continue;
         }
-        save_new_file(&file, &bytes)?;
+        save_new_file(&file, png)?;
         return Ok(file);
     }
     unreachable!()
@@ -1524,11 +1597,16 @@ mod tests {
     #[test]
     fn parses_storage_ids_in_server_order() {
         assert_eq!(
-            parse_storage_ids(&json!({"data":{"storages":[{"id":7},{"id":3},{"id":7}]}})).unwrap(),
+            parse_storage_ids(&json!({"data":{"group":{"options":{"file_expire_seconds":3600}},"storages":[{"id":7},{"id":3},{"id":7}]}})).unwrap(),
             vec![7, 3]
         );
-        assert!(parse_storage_ids(&json!({"data":{"storages":[{"id":0}]}})).is_err());
-        assert!(parse_storage_ids(&json!({"data":{"storages":[]}})).is_err());
+        assert!(
+            parse_storage_ids(&json!({"data":{"group":{"options":{}},"storages":[{"id":0}]}}))
+                .is_err()
+        );
+        assert!(
+            parse_storage_ids(&json!({"data":{"group":{"options":{}},"storages":[]}})).is_err()
+        );
     }
 
     /// 同站点和凭证复用本地缓存，不同凭证独立查询。
@@ -1538,7 +1616,7 @@ mod tests {
         let mut calls = 0;
         let result = discover_storage_with("boltp", "token-a", dir.path(), || {
             calls += 1;
-            Ok(json!({"data":{"storages":[{"id":9},{"id":4}]}}))
+            Ok(json!({"data":{"group":{"options":{}},"storages":[{"id":9},{"id":4}]}}))
         })
         .unwrap();
         assert_eq!(result, 9);
@@ -1550,7 +1628,7 @@ mod tests {
         assert_eq!(
             discover_storage_with("boltp", "token-b", dir.path(), || {
                 calls += 1;
-                Ok(json!({"data":{"storages":[{"id":5}]}}))
+                Ok(json!({"data":{"group":{"options":{}},"storages":[{"id":5}]}}))
             })
             .unwrap(),
             5
@@ -1640,6 +1718,18 @@ mod tests {
         assert!(parse_cli_args(&rejected).is_err());
     }
 
+    /// CLI 根据单文件后缀选择格式，默认输出和上传文件名使用 JPEG。
+    #[test]
+    fn cli_defaults_to_jpeg_and_upload_filename_matches_format() {
+        assert_eq!(requested_cli_format(None), "jpeg");
+        assert_eq!(requested_cli_format(Some(Path::new("shot.png"))), "png");
+        assert_eq!(
+            cli_upload_filename(Some(Path::new("shot.png")), "png"),
+            "shot.png"
+        );
+        assert!(cli_upload_filename(None, "jpeg").ends_with(".jpeg"));
+    }
+
     /// 配置校验允许缺省项并拒绝不完整目标。
     #[test]
     fn validates_target_shape() {
@@ -1716,14 +1806,25 @@ mod tests {
             ("b.png", ImageFormat::Png),
             ("c.webp", ImageFormat::WebP),
         ] {
-            let path = save_output(&dir.path().join(name), dir.path(), &png).unwrap();
+            let encoded = encode(
+                &png,
+                match format {
+                    ImageFormat::Jpeg => "jpeg",
+                    ImageFormat::Png => "png",
+                    ImageFormat::WebP => "webp",
+                    _ => unreachable!(),
+                },
+            )
+            .unwrap();
+            let path = save_output(&dir.path().join(name), dir.path(), &encoded).unwrap();
             assert_eq!(
                 image::guess_format(&fs::read(path).unwrap()).unwrap(),
                 format
             );
         }
-        let first = save_output(Path::new(""), dir.path(), &png).unwrap();
-        let second = save_output(Path::new(""), dir.path(), &png).unwrap();
+        let jpeg = encode(&png, "jpeg").unwrap();
+        let first = save_output(Path::new(""), dir.path(), &jpeg).unwrap();
+        let second = save_output(Path::new(""), dir.path(), &jpeg).unwrap();
         assert_ne!(first, second);
         assert!(first.starts_with(dir.path().join("screenshot")));
     }
