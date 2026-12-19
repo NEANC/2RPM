@@ -3,7 +3,7 @@ use crate::{
     editor::{Editor, Outcome},
     pages,
     test_flow::TestFlow,
-    update::Package,
+    update::Updates,
 };
 use rpm_core::{config, document::Document};
 use serde_json::{Value, json};
@@ -24,7 +24,7 @@ pub struct Session {
     seq: u64,
     version: u64,
     prefs: Value,
-    update: Value,
+    update: Updates,
     preview: Value,
     windows: Vec<String>,
     tests: TestFlow,
@@ -59,7 +59,7 @@ impl Session {
             .unwrap_or_else(|| json!({"theme":"dark","auto_save":false,"allow_prerelease":false}));
         Self {
             bin,
-            update: Package::view(Package::locate(&root).as_ref()),
+            update: Updates::new(&root),
             root,
             editor: Editor::new(&doc.data),
             doc,
@@ -101,7 +101,7 @@ impl Session {
         let data = json!({"document":self.identity(),"revision":self.revision,"acknowledged_seq":self.seq,"state_version":self.version,
             "dirty":dirty,"save_status":status,"path":self.doc.path(),"conflict":self.conflict,"diagnostics":self.diagnostics,
             "transaction":self.transaction,"test":self.tests.view,"launch":null,"page_data":pages::view(&self.doc,&self.prefs,&self.preview,&self.windows),
-            "update":self.update});
+            "update":self.update.view});
         state
             .as_object_mut()
             .unwrap()
@@ -112,6 +112,9 @@ impl Session {
     /// 只在发生变更时返回完整快照，间隔检查磁盘基线和延迟自动保存。
     pub fn poll(&mut self, after: u64) -> Value {
         self.connected = true;
+        if self.update.poll() {
+            self.version += 1;
+        }
         if self.tests.poll() {
             self.version += 1;
         }
@@ -281,6 +284,7 @@ impl Session {
                 self.preview = pages::preview(&self.doc.data, event);
                 Ok("previewed")
             }
+            "check_updates" => self.update.check(self.prefs["allow_prerelease"] == true),
             "set_preferences" => self.preferences(p),
             "select_path" => self.select_path(p),
             "monitor_target_kind" => match p["kind"].as_str() {
@@ -483,6 +487,9 @@ impl Session {
         let path = self.root.join("2RPM-GUI.preferences.json");
         config::write_atomic(&path, next.to_string().as_bytes(), path.exists())
             .map_err(|_| "failed")?;
+        if self.prefs["allow_prerelease"] != next["allow_prerelease"] {
+            self.update.reset();
+        }
         self.prefs = next;
         if self.prefs["auto_save"] != true {
             self.save_at = None;
