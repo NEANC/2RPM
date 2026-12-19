@@ -286,6 +286,21 @@ impl Session {
             }
             "check_updates" => self.update.check(self.prefs["allow_prerelease"] == true),
             "prepare_update" => self.update.prepare(p),
+            "confirm_update" => {
+                if self.doc.dirty() {
+                    return Err("unsaved_changes");
+                }
+                if !self.conflict.is_null() || self.doc.changed_on_disk() {
+                    self.report_conflict();
+                    return Err("conflict");
+                }
+                if self.tests.view["active"] == true || !self.transaction.is_null() {
+                    return Err("busy");
+                }
+                let status = self.update.apply(p, self.doc.path())?;
+                self.exit_requested = true;
+                Ok(status)
+            }
             "cancel_update" => self.update.cancel(p),
             "set_preferences" => self.preferences(p),
             "select_path" => self.select_path(p),

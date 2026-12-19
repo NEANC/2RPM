@@ -34,7 +34,7 @@ impl Package {
     pub fn view(package: Option<&Self>) -> Value {
         let kind = package.map(|p| if p.portable { "portable" } else { "installed" });
         let version = package.map_or(env!("CARGO_PKG_VERSION"), |p| p.version.as_str());
-        json!({"phase":"idle","package_kind":kind,"generation":0,"install_enabled":false,
+        json!({"phase":"idle","package_kind":kind,"generation":0,"install_enabled":package.is_some(),
             "check_enabled":package.is_some(),"components":{"gui":{"current":version,"candidate":null},
             "cli":{"current":version,"candidate":null}}})
     }
@@ -55,6 +55,7 @@ pub struct Updates {
     worker: Option<mpsc::Receiver<Result<Completed, &'static str>>>,
     progress: Option<mpsc::Receiver<i16>>,
     verified: Option<File>,
+    running: Option<File>,
     #[cfg(test)]
     source: Option<PathBuf>,
 }
@@ -70,6 +71,7 @@ impl Updates {
             worker: None,
             progress: None,
             verified: None,
+            running: rpm_core::running_package(root).ok(),
             #[cfg(test)]
             source: None,
         }
@@ -164,6 +166,41 @@ impl Updates {
             let _ = tx.send(result.map(Completed::Downloaded));
         });
         Ok("downloading")
+    }
+
+    /// 校验确认令牌和其他实例的读锁，将版本切换完全交给 Velopack。
+    pub fn apply(&mut self, p: &Value, document: Option<&Path>) -> Outcome {
+        if self.verified.is_none()
+            || self.view["phase"] != "ready"
+            || p["generation"] != self.view["generation"]
+            || p["plan_id"] != self.view["plan_id"]
+        {
+            return Err("no_plan");
+        }
+        let manager = self.manager.as_ref().ok_or("install_disabled")?;
+        let info = self.candidate.as_deref().ok_or("no_candidate")?;
+        let restart = self.view["confirmation"]["restart_gui"] == true;
+        let args = document
+            .filter(|_| restart)
+            .map(|path| vec![std::ffi::OsString::from("-c"), path.as_os_str().to_owned()])
+            .unwrap_or_default();
+        let manifest = self.running.as_ref().ok_or("package_busy")?;
+        manifest.unlock().map_err(|_| "package_busy")?;
+        if manifest.try_lock().is_err() {
+            let _ = manifest.try_lock_shared();
+            return Err("package_busy");
+        }
+        if manager
+            .wait_exit_then_apply_updates(info, false, restart, args)
+            .is_err()
+        {
+            let _ = manifest.unlock();
+            let _ = manifest.try_lock_shared();
+            return Err("install_failed");
+        }
+        self.view["phase"] = json!("installing");
+        self.view["cancellable"] = json!(false);
+        Ok("installing")
     }
 
     /// SDK 的同步下载无法中断，取消后丢弃结果，禁止交给更新程序。
@@ -393,6 +430,28 @@ mod tests {
             assert_eq!(updates.view["phase"], "failed");
             assert!(updates.verified.is_none());
         }
+    }
+
+    /// 模拟同目录正在工作的 CLI，确认不能抢占、也不能使用过期计划。
+    #[test]
+    fn applying_is_explicit_and_exclusive() {
+        let dir = fixture(APP_ID, true);
+        let mut updates = local_updates(dir.path(), "8.0.0");
+        updates.check(false).unwrap();
+        settle(&mut updates);
+        updates
+            .prepare(&json!({"generation":1,"components":["gui","cli"],"restart_gui":false}))
+            .unwrap();
+        settle(&mut updates);
+        let mut confirm = json!({"generation":1,"plan_id":"stale"});
+        assert_eq!(updates.apply(&confirm, None), Err("no_plan"));
+        confirm["plan_id"] = updates.view["plan_id"].clone();
+        let active = rpm_core::running_package(dir.path()).unwrap();
+        assert_eq!(updates.apply(&confirm, None), Err("package_busy"));
+        drop(active);
+        assert_eq!(updates.apply(&confirm, None), Err("install_failed"));
+        updates.cancel(&confirm).unwrap();
+        assert_eq!(updates.apply(&confirm, None), Err("no_plan"));
     }
 
     /// 开发目录和不属于本应用的安装目录不启用更新。

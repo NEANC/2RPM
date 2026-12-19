@@ -20,3 +20,10 @@ pub fn data_directory(bin: &std::path::Path) -> &std::path::Path {
     }
     bin
 }
+
+/// 使用共享读锁标识正在运行的打包程序，无需创建额外文件。
+pub fn running_package(root: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let manifest = std::fs::File::open(root.join("current/sq.version"))?;
+    manifest.try_lock_shared()?;
+    Ok(manifest)
+}

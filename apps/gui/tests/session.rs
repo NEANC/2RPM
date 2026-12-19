@@ -22,6 +22,30 @@ fn open(dir: &Path) -> Session {
     Session::new(dir.to_owned(), Some(file), |_| None)
 }
 
+/// 确认更新前，文档存在未保存修改或磁盘冲突时不能退出。
+#[test]
+fn updates_never_discard_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(dir.path());
+    assert_eq!(
+        act(&mut s, "check_updates", json!({}))["code"],
+        "install_disabled"
+    );
+    edit(&mut s, "monitor.target", Value::Null, json!("mine.exe"));
+    assert_eq!(
+        act(&mut s, "confirm_update", json!({}))["code"],
+        "unsaved_changes"
+    );
+    act(&mut s, "save", json!({}));
+    fs::write(
+        dir.path().join("config.yaml"),
+        "monitor: {target: other.exe}",
+    )
+    .unwrap();
+    assert_eq!(act(&mut s, "confirm_update", json!({}))["code"], "conflict");
+    assert!(!s.exit_requested);
+}
+
 /// 同目录同名的普通文件不能被当作本项目 CLI，也不能被尝试执行。
 #[test]
 fn launch_requires_cli_identity() {

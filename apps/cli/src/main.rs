@@ -15,6 +15,11 @@ fn execute(exe: &Path, args: &[String]) -> Result<i32, String> {
     if args.iter().any(|s| s == "--self-update-verify") {
         return Ok(rpm_core::verify(exe, args, "cli"));
     }
+    let _running = if Some(root) != exe.parent() {
+        Some(rpm_core::running_package(root).map_err(|_| "程序正在更新，请稍后再试。")?)
+    } else {
+        None
+    };
     if args.first().is_some_and(|s| s == "screenshot")
         && args.get(1).is_some_and(|s| s.starts_with('-'))
     {
