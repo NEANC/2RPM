@@ -239,11 +239,10 @@ pub fn references(template: &Value) -> Result<Vec<String>, String> {
     Ok(names)
 }
 
+type TemplateLookup<'a> = dyn FnMut(&str, Option<char>, &str) -> Result<String, String> + 'a;
+
 /// 预览、发送和截图触发均使用同一个严格的命名占位符解析器。
-fn expand(
-    source: &str,
-    lookup: &mut dyn FnMut(&str, Option<char>, &str) -> Result<String, String>,
-) -> Result<String, String> {
+fn expand(source: &str, lookup: &mut TemplateLookup<'_>) -> Result<String, String> {
     let mut out = String::new();
     let mut chars = source.chars().peekable();
     while let Some(c) = chars.next() {
@@ -336,22 +335,11 @@ fn format_template_value(
     if specification.is_empty() {
         return Ok(rendered);
     }
-    let (fill, align, rest) = if specification.chars().count() >= 2
-        && matches!(specification.chars().nth(1), Some('<' | '>' | '^'))
-    {
-        (
-            specification.chars().next().unwrap(),
-            specification.chars().nth(1).unwrap(),
-            &specification[2..],
-        )
-    } else if matches!(specification.chars().next(), Some('<' | '>' | '^')) {
-        (
-            ' ',
-            specification.chars().next().unwrap(),
-            &specification[1..],
-        )
-    } else {
-        (' ', '>', specification)
+    let mut chars = specification.chars();
+    let (fill, align, rest) = match (chars.next(), chars.next()) {
+        (Some(fill), Some(align @ ('<' | '>' | '^'))) => (fill, align, chars.as_str()),
+        (Some(align @ ('<' | '>' | '^')), _) => (' ', align, &specification[1..]),
+        _ => (' ', '>', specification),
     };
     if rest.contains('{') || rest.contains('}') {
         return Err("通知模板格式无效".into());
@@ -362,8 +350,8 @@ fn format_template_value(
         .chars()
         .last()
         .filter(|ch| ch.is_ascii_alphabetic());
-    if format_type.is_some() {
-        width_text = &width_text[..width_text.len() - format_type.unwrap().len_utf8()];
+    if let Some(kind) = format_type {
+        width_text = &width_text[..width_text.len() - kind.len_utf8()];
     }
     let width = width_text.parse::<usize>().unwrap_or(0);
     if let Some(kind) = format_type {
@@ -1186,6 +1174,15 @@ mod tests {
     fn no_channels_skip_missing_template_variables() {
         let cfg = json!({"push":{"templates":{"done":{"title":"{missing}","content":""}},"push_channel_settings":{"channels":[]}}});
         assert!(send(&cfg, "done", &json!({})).is_ok());
+    }
+
+    /// 多字节填充符的对齐说明必须在字符边界切分。
+    #[test]
+    fn supports_unicode_padding() {
+        assert_eq!(
+            format_template_value(&json!("测"), None, "星>3").unwrap(),
+            "星星测"
+        );
     }
 
     /// Supports Python-style integer format specifications in notification templates.
