@@ -144,7 +144,14 @@ pub fn list_windows() -> Vec<String> {
 
 /// 执行 screenshot 子命令，返回标准进程退出码。
 pub fn cli(args: &[String], program_dir: &Path) -> i32 {
-    match run_cli(args, program_dir) {
+    let options = match parse_cli_args(args) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("{error}");
+            return 2;
+        }
+    };
+    match run_cli(options, program_dir) {
         Ok(()) => 0,
         Err(message) => {
             eprintln!("{message}");
@@ -745,29 +752,70 @@ fn resolve_token(value: Option<&Value>) -> Result<String, String> {
     Ok(token.to_owned())
 }
 
-/// 运行参数解析、捕获、可选保存与图床上传。
-fn run_cli(args: &[String], program_dir: &Path) -> Result<(), String> {
-    let (src, target, output, upload) = parse_cli_args(args)?;
+/// 截图一次，保存失败时仍逐一尝试显式指定的上传目标。
+fn run_cli(options: ScreenshotOptions, program_dir: &Path) -> Result<(), String> {
+    let (src, target, output, hosts) = options;
     let bytes = match src.as_str() {
         "adb" => capture_adb(&target, "png")?,
         "window" => capture_window(&target, "png")?,
         _ => unreachable!(),
     };
     if let Some(path) = output {
-        let path = if path.as_os_str().is_empty() {
-            program_dir.join("screenshot.png")
-        } else {
-            path
-        };
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|_| "无法创建输出目录".to_string())?;
+        match save_output(&path, program_dir, &bytes) {
+            Ok(file) => println!("{}", file.display()),
+            Err(message) if hosts.is_some() => eprintln!("{message}"),
+            Err(message) => return Err(message),
         }
-        save_new_file(&path, &bytes)?;
     }
-    if let Some(hosts) = upload {
-        println!("{}", upload_with_fallback(&hosts, bytes, "screenshot.png")?);
+    if let Some(hosts) = hosts {
+        let mut failed = false;
+        for host in hosts {
+            match upload(&host, bytes.clone(), "screenshot.png") {
+                Ok(url) => println!("{url}"),
+                Err(message) => {
+                    failed = true;
+                    eprintln!("{message}");
+                }
+            }
+        }
+        if failed {
+            return Err("未能上传到全部指定图床".into());
+        }
     }
     Ok(())
+}
+
+/// 选择正确的编码，目录模式使用逐次递增的新文件名。
+fn save_output(path: &Path, root: &Path, png: &[u8]) -> Result<PathBuf, String> {
+    let path = if path.as_os_str().is_empty() {
+        root.join("screenshot")
+    } else {
+        path.to_owned()
+    };
+    let ext = path
+        .extension()
+        .and_then(|v| v.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !path.is_dir() && matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|_| "无法创建输出目录")?;
+        }
+        save_new_file(&path, &encode(png, &ext)?)?;
+        return Ok(path);
+    }
+    fs::create_dir_all(&path).map_err(|_| "无法创建输出目录")?;
+    let bytes = encode(png, "jpeg")?;
+    let date = chrono::Local::now().format("%Y%m%d").to_string();
+    for i in 0u64.. {
+        let file = path.join(format!("screenshot_{date}_{i:04}.jpg"));
+        if file.exists() {
+            continue;
+        }
+        save_new_file(&file, &bytes)?;
+        return Ok(file);
+    }
+    unreachable!()
 }
 
 type ScreenshotOptions = (String, String, Option<PathBuf>, Option<Vec<Value>>);
@@ -835,6 +883,9 @@ fn parse_cli_args(args: &[String]) -> Result<ScreenshotOptions, String> {
         }
     }
     let mut src = "window";
+    if source.is_none() {
+        return Err("必须提供 --source".into());
+    }
     if let Some(value) = source.as_deref() {
         if let Some((provider, inline_target)) = value.split_once(':') {
             if !matches!(provider, "adb" | "window")
@@ -851,11 +902,22 @@ fn parse_cli_args(args: &[String]) -> Result<ScreenshotOptions, String> {
             });
         } else if matches!(value, "adb" | "window") {
             src = value;
+        } else if target.is_some() {
+            return Err("截图目标不能重复".into());
         } else {
             target = Some(value.to_string());
         }
     }
-    let target = target.ok_or_else(|| "必须提供截图目标".to_string())?;
+    let target = target
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "必须提供截图目标".to_string())?;
+    if output
+        .as_ref()
+        .and_then(|path| path.extension())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("raw"))
+    {
+        return Err("此版本不支持原始截图，请使用 PNG、JPEG 或 WebP".into());
+    }
     if output.is_none() && upload.is_none() {
         return Err("需要输出或上传".into());
     }
@@ -1101,6 +1163,28 @@ mod tests {
         assert!(parse_inline_hosts("provider: bogus").is_err());
     }
 
+    /// 本地合成图片覆盖多格式和默认目录，连续运行不得覆盖旧图。
+    #[test]
+    fn screenshot_output_matches_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = sample_png();
+        for (name, format) in [
+            ("a.jpg", ImageFormat::Jpeg),
+            ("b.png", ImageFormat::Png),
+            ("c.webp", ImageFormat::WebP),
+        ] {
+            let path = save_output(&dir.path().join(name), dir.path(), &png).unwrap();
+            assert_eq!(
+                image::guess_format(&fs::read(path).unwrap()).unwrap(),
+                format
+            );
+        }
+        let first = save_output(Path::new(""), dir.path(), &png).unwrap();
+        let second = save_output(Path::new(""), dir.path(), &png).unwrap();
+        assert_ne!(first, second);
+        assert!(first.starts_with(dir.path().join("screenshot")));
+    }
+
     /// 输出操作拒绝覆盖已有文件。
     #[test]
     fn output_does_not_overwrite() {
@@ -1134,6 +1218,20 @@ mod tests {
             "window".to_string(),
         ];
         assert_eq!(parse_cli_args(&duplicate).unwrap_err(), "--source 不能重复");
+    }
+
+    /// 缺少来源、重复目标或不支持的原始数据必须在访问设备前报错。
+    #[test]
+    fn malformed_capture_options_are_rejected() {
+        for args in [
+            vec!["--target", "fixture", "--output"],
+            vec!["--source", "fixture", "--target", "duplicate", "--output"],
+            vec!["--source", "window", "--target", "", "--output"],
+            vec!["--source", "adb:fixture", "--output", "image.raw"],
+        ] {
+            let args: Vec<_> = args.into_iter().map(str::to_owned).collect();
+            assert!(parse_cli_args(&args).is_err(), "{args:?}");
+        }
     }
 
     /// 通过本机假 ADB Server 检查协议请求，不访问已连接设备或外部服务。

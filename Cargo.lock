@@ -2706,10 +2706,12 @@ dependencies = [
 name = "rpm-capture"
 version = "5.0.0-alpha.1"
 dependencies = [
+ "chrono",
  "image",
  "oneyaml",
  "reqwest 0.12.28",
  "serde_json",
+ "tempfile",
  "windows-sys 0.59.0",
 ]
 

@@ -108,6 +108,21 @@ fn self_verify_has_distinct_exit_codes() {
     assert!(!dir.path().join("config.yaml").exists());
 }
 
+/// 截图缺参时先返回用法错误，不访问窗口或设备。
+#[test]
+fn screenshot_argument_errors_return_two() {
+    let (dir, mut cmd) = sandbox();
+    assert_eq!(
+        cmd.args(["screenshot", "--source", "adb"])
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(2)
+    );
+    assert!(!dir.path().join("config.yaml").exists());
+}
+
 /// launch 启动短命系统程序，等待退出并写出真实事件日志。
 #[test]
 fn launch_records_end_without_network() {
