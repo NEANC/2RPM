@@ -90,11 +90,7 @@ pub fn validate(config: &Value) -> Result<(), String> {
         {
             return Err("bark 缺少必填参数 token".into());
         }
-        if provider == "dingtalk"
-            && !["webhook", "token"]
-                .iter()
-                .any(|key| channel.get(*key).is_some_and(nonempty))
-        {
+        if provider == "dingtalk" && dingtalk_address(channel).is_empty() {
             return Err("dingtalk 缺少必填参数 webhook".into());
         }
         if provider == "telegram"
@@ -433,6 +429,42 @@ fn supported(provider: &str) -> bool {
     )
 }
 
+/// 新输入框支持完整地址和令牌，旧文档仍可使用 token 字段。
+fn dingtalk_address(channel: &Value) -> &str {
+    channel
+        .get("webhook")
+        .or_else(|| channel.get("token"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+}
+
+/// 先将令牌编码为单个查询参数，再按需追加钉钉签名。
+fn dingtalk_endpoint(channel: &Value) -> Result<reqwest::Url, String> {
+    let address = dingtalk_address(channel);
+    let mut endpoint = if address.contains("://") {
+        reqwest::Url::parse(address)
+    } else {
+        reqwest::Url::parse_with_params(
+            "https://oapi.dingtalk.com/robot/send",
+            [("access_token", address)],
+        )
+    }
+    .map_err(|_| "钉钉地址无效".to_string())?;
+    if let Some(secret) = channel["secret"].as_str().filter(|s| !s.is_empty()) {
+        let timestamp = chrono::Utc::now().timestamp_millis().to_string();
+        let signature = base64::engine::general_purpose::STANDARD.encode(hmac_sha256(
+            secret.as_bytes(),
+            format!("{timestamp}\n{secret}").as_bytes(),
+        ));
+        endpoint
+            .query_pairs_mut()
+            .append_pair("timestamp", &timestamp)
+            .append_pair("sign", &signature);
+    }
+    Ok(endpoint)
+}
+
 /// Sends one HTTP request using provider-specific payload conventions.
 fn deliver(provider: &str, c: &Value, title: &str, content: &str) -> Result<(), String> {
     if provider == "smtp" {
@@ -482,28 +514,7 @@ fn deliver(provider: &str, c: &Value, title: &str, content: &str) -> Result<(), 
             (s("url").to_string(), method, data, vec![])
         }
         "dingtalk" => {
-            let mut endpoint = if !s("webhook").is_empty() {
-                s("webhook").to_string()
-            } else {
-                format!(
-                    "https://oapi.dingtalk.com/robot/send?access_token={}",
-                    s("token")
-                )
-            };
-            if !s("secret").is_empty() {
-                let timestamp = chrono::Utc::now().timestamp_millis().to_string();
-                let signature = base64::engine::general_purpose::STANDARD.encode(hmac_sha256(
-                    s("secret").as_bytes(),
-                    format!("{timestamp}\n{}", s("secret")).as_bytes(),
-                ));
-                let mut parsed =
-                    reqwest::Url::parse(&endpoint).map_err(|_| "钉钉地址无效".to_string())?;
-                parsed
-                    .query_pairs_mut()
-                    .append_pair("timestamp", &timestamp)
-                    .append_pair("sign", &signature);
-                endpoint = parsed.into();
-            }
+            let endpoint = dingtalk_endpoint(c)?.into();
             let payload = if c.get("markdown").and_then(Value::as_bool) == Some(true) {
                 json!({"msgtype":"markdown","markdown":{"title":title,"text":content}})
             } else {
@@ -724,12 +735,17 @@ fn deliver(provider: &str, c: &Value, title: &str, content: &str) -> Result<(), 
     let text = response.text().unwrap_or_default();
     if let Ok(v) = serde_json::from_str::<Value>(&text) {
         check_business_response(provider, &v)?;
+    } else if provider == "dingtalk" {
+        return Err("钉钉未返回有效发送结果".into());
     }
     Ok(())
 }
 
 /// Rejects provider business errors without returning response bodies or credentials.
 fn check_business_response(provider: &str, value: &Value) -> Result<(), String> {
+    if provider == "dingtalk" && value["errcode"] != 0 {
+        return Err("钉钉未确认接收消息".into());
+    }
     if provider == "wpush" {
         if value.get("code").and_then(Value::as_i64) != Some(0) {
             return Err("服务端拒绝请求".into());
@@ -1315,7 +1331,7 @@ mod tests {
             ("lark", "webhook", "msg_type"),
             ("wechatworkbot", "key", "markdown"),
         ] {
-            let (url, handle) = local_server("200 OK", "{}");
+            let (url, handle) = local_server("200 OK", r#"{"errcode":0}"#);
             let mut channel = serde_json::Map::new();
             channel.insert("provider".into(), json!(provider));
             channel.insert(field_name.into(), json!(url));
@@ -1370,6 +1386,36 @@ mod tests {
         assert!(message.contains("RCPT TO:<recipient@example.invalid>"));
         assert!(message.contains("Subject: Mail title"));
         assert!(message.contains("Mail body"));
+    }
+
+    /// 图形界面的令牌与旧配置应使用同一机器人地址，并保留完整地址中的查询参数。
+    #[test]
+    fn dingtalk_accepts_a_token_or_complete_webhook() {
+        let token = "test+key&value";
+        let gui = dingtalk_endpoint(&json!({"webhook":token})).unwrap();
+        let legacy = dingtalk_endpoint(&json!({"token":token})).unwrap();
+        assert_eq!(gui, legacy);
+        assert_eq!(gui.host_str(), Some("oapi.dingtalk.com"));
+        assert_eq!(gui.path(), "/robot/send");
+        assert_eq!(gui.query_pairs().count(), 1);
+        assert_eq!(gui.query_pairs().next().unwrap().1, token);
+        let url = "https://example.invalid/robot/send?access_token=test";
+        let signed =
+            dingtalk_endpoint(&json!({"webhook":url,"secret":"test-signing-key"})).unwrap();
+        assert!(signed.as_str().starts_with(url));
+        assert!(signed.query_pairs().any(|(k, _)| k == "sign"));
+        assert!(signed.query_pairs().any(|(k, _)| k == "timestamp"));
+    }
+
+    /// 只有钉钉明确确认接收时才显示发送成功。
+    #[test]
+    fn dingtalk_requires_an_explicit_acknowledgement() {
+        for body in ["{}", "not-json", r#"{"errcode":400}"#] {
+            let (url, handle) = local_server("200 OK", body);
+            let result = deliver("dingtalk", &json!({"webhook":url}), "test", "body");
+            handle.join().unwrap();
+            assert!(result.is_err());
+        }
     }
 
     /// Includes signatures whenever signed webhook fields are configured.

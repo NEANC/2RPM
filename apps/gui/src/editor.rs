@@ -36,6 +36,19 @@ fn collect(schema: &Value, data: &Value, prefix: &str, out: &mut Value) {
     }
 }
 
+/// 钉钉旧配置沿用 token 键，表单统一通过受保护的 webhook 输入框读写。
+fn storage_key<'a>(item: &Value, field: &'a str) -> &'a str {
+    if field == "webhook"
+        && item["provider"] == "dingtalk"
+        && item.get("webhook").is_none()
+        && item.get("token").is_some()
+    {
+        "token"
+    } else {
+        field
+    }
+}
+
 /// 根据渠道目录返回可编辑的字段和凭据标记。
 fn fields(path: &str, provider: &Value) -> Vec<(String, bool)> {
     let mut fields = vec![("provider".to_string(), false)];
@@ -104,7 +117,7 @@ impl Editor {
                 let item = &data.pointer(path).unwrap()[i];
                 let mut entry = json!({});
                 for (name, secret) in fields(path, &item["provider"]) {
-                    let value = &item[&name];
+                    let value = &item[storage_key(item, &name)];
                     if value.is_object() || value.is_array() {
                         continue;
                     }
@@ -165,6 +178,7 @@ impl Editor {
                 *item = json!({"provider":input,"token":""});
                 return Ok("edited");
             }
+            let name = storage_key(item, name);
             let boolean = name == "ssl" || item[name].is_boolean();
             (&mut item[name], name == "port", boolean)
         } else {
@@ -298,4 +312,29 @@ pub fn output(item: &Value, i: usize) -> String {
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| format!("screenshot_{}", i + 1))
+}
+
+/// 旧配置中的钉钉令牌应在同一敏感输入框中显示、编辑和清空。
+#[test]
+fn edits_existing_dingtalk_token_in_place() {
+    let mut data = json!({"push":{"push_channel_settings":{"channels":[{"provider":"dingtalk","token":"initial"}]}}});
+    let editor = Editor::new(&data);
+    let path = key(CHANNELS);
+    let id = &editor.ids[&path][0];
+    let field = json!({"path":["push","push_channel_settings","channels","webhook"],"item_id":id});
+    let view = editor.view(&data);
+    assert_eq!(view["items"][&path][id]["webhook"], "initial");
+    assert!(
+        view["sensitive"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(format!("{path}[{id}].webhook")))
+    );
+    for value in ["replacement", ""] {
+        editor.edit(&mut data, &field, &json!(value)).unwrap();
+        let item = &data.pointer(CHANNELS).unwrap()[0];
+        assert_eq!(item["token"], value);
+        assert!(item.get("webhook").is_none());
+    }
+    assert!(rpm_notification::validate(&data).is_err());
 }
