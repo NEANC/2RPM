@@ -19,6 +19,7 @@ import type {
   TestView,
   TransactionView,
 } from './bridge/contracts'
+import AppIcon from './components/AppIcon.vue'
 import ConfirmDialog from './components/ConfirmDialog.vue'
 import LaunchDialog from './components/LaunchDialog.vue'
 import TestDialog from './components/TestDialog.vue'
@@ -30,7 +31,7 @@ import MonitorPage from './pages/MonitorPage.vue'
 import PushPage from './pages/PushPage.vue'
 import ScreenshotPage from './pages/ScreenshotPage.vue'
 import SettingsPage from './pages/SettingsPage.vue'
-import { activePage, pageModalOpen } from './shell'
+import { activePage, navigateTo, pageModalOpen, PAGE_TITLES } from './shell'
 import {
   closeTest,
   dismissedRequestId,
@@ -65,8 +66,17 @@ const client = shallowRef<BridgeClient | null>(null)
 const bridgeMissing = ref(false)
 const configOpen = ref(true)
 const shellNotice = ref('')
+const content = ref<HTMLElement | null>(null)
 const deferredConflict = ref<string | null>(null)
 const confirming = ref(false)
+const configPages = ['monitor', 'screenshot', 'push', 'external', 'logs'] as const
+
+// 诊断跳转也会展开导航，滚动归零先于目标字段获得焦点。
+watch(activePage, (page) => {
+  if (content.value) content.value.scrollTop = 0
+  if (page !== 'home' && page !== 'settings') configOpen.value = true
+  shellNotice.value = ''
+})
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -541,85 +551,35 @@ function onKeydown(event: KeyboardEvent): void {
   <div class="app" :data-theme="theme">
     <div class="app-shell">
       <aside class="sidebar">
-        <div class="sidebar-brand">2RPM</div>
-        <button
-          class="nav-item"
-          :class="{ active: activePage === 'home' }"
-          data-page="home"
-          type="button"
-          @click="activePage = 'home'"
-        >
-          主页
+        <div class="sidebar-brand">
+          <span class="brand-mark"><AppIcon name="pulse" /></span>2RPM
+        </div>
+        <button class="nav-item" :class="{ active: activePage === 'home' }"
+          :aria-current="activePage === 'home' ? 'page' : undefined"
+          data-page="home" type="button" @click="navigateTo('home')">
+          <AppIcon name="home" />主页
         </button>
         <div class="nav-group-wrap" data-config-group>
-          <button
-            class="nav-group-toggle"
-            type="button"
-            :aria-expanded="configOpen"
-            @click="configOpen = !configOpen"
-          >
-            <span class="nav-group-arrow">{{ configOpen ? '▾' : '▸' }}</span>
-            配置
+          <button class="nav-group-toggle" type="button"
+            :aria-expanded="configOpen" @click="configOpen = !configOpen">
+            配置<AppIcon name="arrow" class="nav-group-arrow" />
           </button>
           <div v-show="configOpen" class="nav-group-items">
-            <button
-              class="nav-item"
-              :class="{ active: activePage === 'monitor' }"
-              data-page="monitor"
-              type="button"
-              @click="activePage = 'monitor'"
-            >
-              监视设置
-            </button>
-            <button
-              class="nav-item"
-              :class="{ active: activePage === 'screenshot' }"
-              data-page="screenshot"
-              type="button"
-              @click="activePage = 'screenshot'"
-            >
-              截图设置
-            </button>
-            <button
-              class="nav-item"
-              :class="{ active: activePage === 'push' }"
-              data-page="push"
-              type="button"
-              @click="activePage = 'push'"
-            >
-              推送设置
-            </button>
-            <button
-              class="nav-item"
-              :class="{ active: activePage === 'external' }"
-              data-page="external"
-              type="button"
-              @click="activePage = 'external'"
-            >
-              外部程序设置
-            </button>
-            <button
-              class="nav-item"
-              :class="{ active: activePage === 'logs' }"
-              data-page="logs"
-              type="button"
-              @click="activePage = 'logs'"
-            >
-              日志设置
+            <button v-for="page in configPages" :key="page" class="nav-item"
+              :class="{ active: activePage === page }"
+              :aria-current="activePage === page ? 'page' : undefined"
+              :data-page="page" type="button" @click="navigateTo(page)">
+              <AppIcon :name="page" />{{ PAGE_TITLES[page] }}
             </button>
           </div>
         </div>
-        <button
-          class="nav-item nav-bottom"
-          :class="{ active: activePage === 'settings' }"
-          data-page="settings"
-          type="button"
-          @click="activePage = 'settings'"
-        >
-          设置
+        <button class="nav-item nav-bottom" :class="{ active: activePage === 'settings' }"
+          :aria-current="activePage === 'settings' ? 'page' : undefined"
+          data-page="settings" type="button" @click="navigateTo('settings')">
+          <AppIcon name="settings" />设置
         </button>
       </aside>
-      <main class="content">
+      <main ref="content" class="content">
         <div v-if="deferred" class="conflict-banner" role="status">
           <span>{{ statusLabel }}，当前草稿暂时无法覆盖原文件。</span>
           <button class="link-button" type="button" @click="deferredConflict = null">处理冲突</button>

@@ -223,6 +223,23 @@ test('超长文件路径不撑破固定状态栏', async ({ page }) => {
   expect(style.overflow).toBe('hidden')
 })
 
+test('默认窗口首屏可检查并启动，窄窗口七页无需横向滚动', async ({ page }) => {
+  await installFakeBridge(page)
+  await page.setViewportSize({ width: 900, height: 680 })
+  await page.goto('/')
+  await expect(page.locator('[data-action="validate"]')).toBeInViewport()
+  await expect(page.locator('[data-action="launch_cli"]')).toBeInViewport()
+  await page.locator('[data-summary="monitor"]').click()
+  await expect(page.locator('[data-field="monitor.target"]')).toBeVisible()
+  await page.setViewportSize({ width: 464, height: 320 })
+  for (const { key } of PAGES) {
+    await page.locator('[data-page="' + key + '"]').click()
+    await expect(page.locator('[aria-current="page"]')).toHaveAttribute('data-page', key)
+    await expect(page.locator('footer')).toBeInViewport()
+    expect(await page.locator('.content').evaluate(el => el.scrollWidth - el.clientWidth)).toBe(0)
+  }
+})
+
 test('通道弹窗限制背景焦点，Esc 返回触发按钮', async ({ page }) => {
   await installFakeBridge(page)
   await page.goto('/')

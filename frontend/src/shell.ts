@@ -19,6 +19,16 @@ export const PAGE_KEYS: readonly PageKey[] = [
   'settings',
 ]
 
+export const PAGE_TITLES: Record<PageKey, string> = {
+  home: '主页',
+  monitor: '监视设置',
+  screenshot: '截图设置',
+  push: '推送设置',
+  external: '外部程序设置',
+  logs: '日志设置',
+  settings: '设置',
+}
+
 export interface FocusRequest {
   page: PageKey
   field: string

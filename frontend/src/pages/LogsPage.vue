@@ -106,7 +106,7 @@ useFieldFocus({ page: 'logs', root })
         @clear="clearDirectory"
       />
     </section>
-    <section class="card">
+    <section class="card field-grid">
       <h2 class="card-title">保留策略</h2>
       <RawInput
         label="最大日志数"

@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 
+import AppIcon from '../components/AppIcon.vue'
 import { BridgeError, type BridgeClient } from '../bridge/client'
 import { launchMessage } from '../bridge/contracts'
 import type { ActionName, StateView } from '../bridge/contracts'
-import { issueFieldKey, navigateTo, PAGE_KEYS, type PageKey } from '../shell'
+import { issueFieldKey, navigateTo, PAGE_KEYS, PAGE_TITLES, type PageKey } from '../shell'
 
 const props = defineProps<{
   client: BridgeClient
@@ -77,16 +78,6 @@ interface DiagnosticEntry {
 interface ValidationProof {
   revision: number
   document: string
-}
-
-const PAGE_TITLES: Record<PageKey, string> = {
-  home: '主页',
-  monitor: '监视设置',
-  screenshot: '截图设置',
-  push: '推送设置',
-  external: '外部程序设置',
-  logs: '日志设置',
-  settings: '设置',
 }
 
 const KIND_LABELS: Record<string, string> = {
@@ -283,166 +274,89 @@ function countText(value: number | null, invalid: boolean): string {
   return `${value} 个${invalid ? '（含无效项）' : ''}`
 }
 
-function eventReason(entry: SummaryEvent): string {
-  return entry.reasons.length > 0 ? entry.reasons.join('；') : '条件满足'
-}
+/** 汇总各项状态，保留无法计数与空列表的区别。 */
+const metrics = computed(() => [
+  { key: 'channels', title: '通知通道', page: 'push', value: countText(summary.value.channels.count, summary.value.channels.invalid) },
+  { key: 'targets', title: '截图目标', page: 'screenshot', value: countText(summary.value.targets.count, summary.value.targets.invalid) },
+  { key: 'events', title: '启用事件', page: 'push', value: summary.value.counts.enabled_events + ' 个' },
+  { key: 'external', title: '外部程序', page: 'external', value: summary.value.counts.external_configured + ' 个' },
+] as const)
 </script>
 
 <template>
-  <section class="page" data-page-root="home">
+  <section class="page home-page" data-page-root="home">
     <header class="page-heading">
       <h1>主页</h1>
       <div class="actions">
-        <button
-          class="button"
-          type="button"
-          data-action="new"
-          @click="run('new')"
-        >
-          新建配置
+        <button class="button button-secondary" type="button" data-action="new" @click="run('new')">
+          <AppIcon name="add" />新建配置
         </button>
-        <button
-          class="button"
-          type="button"
-          data-action="open"
-          @click="run('open')"
-        >
-          打开配置
+        <button class="button button-secondary" type="button" data-action="open" @click="run('open')">
+          <AppIcon name="folder" />打开配置
         </button>
       </div>
     </header>
-    <p v-if="notice" class="notice" role="status">{{ notice }}</p>
+    <p v-if="notice" class="notice" :class="{ success: notice === launchMessage('launched') }"
+      role="status">{{ notice }}</p>
 
-    <section class="card">
+    <section class="card overview">
       <div class="card-head">
-        <h2 class="card-title">配置摘要</h2>
+        <div class="config-file" data-summary="path">
+          <span class="file-icon"><AppIcon name="logs" /></span>
+          <div>
+            <h2 class="card-title">当前配置</h2>
+            <div class="file-path" :title="summary.path.full || summary.path.text">
+              {{ summary.path.text }}
+            </div>
+          </div>
+        </div>
         <div class="actions">
-          <button
-            class="button"
-            type="button"
-            data-action="save"
-            :disabled="state?.save_status === 'saving'" @click="notice = ''; emit('save')"
-          >
-            保存
-          </button>
-          <button
-            class="button button-secondary"
-            type="button"
-            data-action="save_as"
-            @click="run('save_as')"
-          >
+          <button class="button button-secondary" type="button" data-action="save_as" @click="run('save_as')">
             另存为
           </button>
+          <button class="button button-secondary" type="button" data-action="save"
+            title="保存当前配置 (Ctrl+S)" aria-keyshortcuts="Control+S"
+            :disabled="state?.save_status === 'saving'" @click="notice = ''; emit('save')">
+            <AppIcon name="save" />{{ state?.save_status === 'saving' ? '保存中' : '保存' }}
+          </button>
         </div>
       </div>
-      <div class="summary-row" data-summary="path">
-        <span>配置路径</span>
-        <span
-          class="summary-value"
-          :title="summary.path.full || summary.path.text"
-        >
-          {{ summary.path.text }}
-        </span>
-      </div>
-      <div class="summary-row" data-summary="monitor">
-        <span>监视目标</span>
-        <span class="summary-value">
-          {{ summary.monitor.mode }} · {{ kindLabel }}
-          · 目标{{ summary.monitor.target }}
-          · 最长等待{{ summary.monitor.max_wait }}
-        </span>
-      </div>
-      <div class="summary-row" data-summary="channels">
-        <span>通知通道</span>
-        <span class="summary-value">
-          {{ countText(summary.channels.count, summary.channels.invalid) }}
-        </span>
-      </div>
-      <div class="summary-row" data-summary="targets">
-        <span>截图目标</span>
-        <span class="summary-value">
-          {{ countText(summary.targets.count, summary.targets.invalid) }}
-        </span>
-      </div>
-
-      <div class="summary-section" data-summary="events">
-        <h3 class="summary-title">通知事件</h3>
-        <div
-          v-for="entry in summary.events"
-          :key="entry.key"
-          class="summary-entry"
-          :data-event="entry.key"
-        >
-          <span>{{ entry.title }}</span>
-          <span class="summary-value">
-            {{ entry.state }} · {{ entry.capture }}
-          </span>
-        </div>
-        <p
-          v-for="entry in summary.events.filter((item) => item.reasons.length > 0)"
-          :key="`reason-${entry.key}`"
-          class="summary-reasons"
-        >
-          {{ entry.title }}：{{ eventReason(entry) }}
-        </p>
-      </div>
-
-      <div class="summary-section" data-summary="external">
-        <h3 class="summary-title">外部程序</h3>
-        <div
-          v-for="entry in summary.external"
-          :key="entry.key"
-          class="summary-entry"
-          :data-external="entry.key"
-        >
-          <span>{{ entry.title }}</span>
-          <span class="summary-value">{{ entry.state }}</span>
-        </div>
-      </div>
-
-      <div class="summary-section" data-summary="counts">
-        <h3 class="summary-title">计数</h3>
-        <div class="summary-row">
-          <span>通知通道</span>
-          <span class="summary-value">{{ summary.counts.channels ?? 0 }}</span>
-        </div>
-        <div class="summary-row">
-          <span>截图目标</span>
-          <span class="summary-value">{{ summary.counts.targets ?? 0 }}</span>
-        </div>
-        <div class="summary-row">
-          <span>启用事件</span>
-          <span class="summary-value">{{ summary.counts.enabled_events }}</span>
-        </div>
-        <div class="summary-row">
-          <span>截图条件满足</span>
-          <span class="summary-value">{{ summary.counts.capture_satisfied }}</span>
-        </div>
-        <div class="summary-row">
-          <span>外部程序已配置</span>
-          <span class="summary-value">{{ summary.counts.external_configured }}</span>
-        </div>
+      <button class="monitor-summary" type="button" data-summary="monitor" @click="navigateTo('monitor')">
+        <AppIcon name="monitor" />
+        <span>{{ summary.monitor.mode }} · {{ kindLabel }}</span>
+        <span class="muted">目标{{ summary.monitor.target }} · 最长等待{{ summary.monitor.max_wait }}</span>
+        <AppIcon name="arrow" />
+      </button>
+      <div class="metrics" data-summary="counts">
+        <button v-for="item in metrics" :key="item.key" type="button" class="metric"
+          :data-summary="['channels', 'targets'].includes(item.key) ? item.key : undefined"
+          :title="'前往' + PAGE_TITLES[item.page]" @click="navigateTo(item.page)">
+          <span>{{ item.title }}</span>
+          <strong>{{ item.value }}</strong>
+        </button>
       </div>
     </section>
 
-    <section class="card">
+    <section class="card check-card">
       <div class="card-head">
-        <h2 class="card-title">配置检查</h2>
+        <div>
+          <h2 class="card-title">配置检查</h2>
+          <p role="status" class="hint" :class="{ success: showNoIssues }">
+            {{ issues.length ? '发现 ' + issues.length + ' 个问题，请检查下方字段。'
+              : showNoIssues ? '未发现问题。' : '尚未校验当前草稿。' }}
+          </p>
+        </div>
         <div class="actions">
-          <button
-            class="button"
-            type="button"
-            data-action="validate"
-            @click="run('validate')"
-          >
-            校验配置
+          <button class="button button-secondary" type="button" data-action="validate" @click="run('validate')">
+            <AppIcon name="check" />校验配置
+          </button>
+          <button class="button" type="button" data-action="launch_cli" :disabled="launchSaving"
+            title="启动独立 CLI 进程，关闭界面后继续运行" @click="runLaunch">
+            <AppIcon name="play" />{{ launchSaving ? '正在保存配置…' : '启动 CLI' }}
           </button>
         </div>
       </div>
-      <p v-if="showNoIssues" class="hint">未发现问题。</p>
-      <p v-if="issues.length === 0 && !showNoIssues" class="hint">
-        尚未校验当前草稿。
-      </p>
+      <p class="field-hint launch-hint">CLI 在独立窗口运行，关闭配置界面后仍会继续监视。</p>
       <div
         v-for="group in issueGroups"
         :key="group.page"
@@ -485,27 +399,45 @@ function eventReason(entry: SummaryEvent): string {
       </div>
     </section>
 
-    <section class="card">
-      <h2 class="card-title">运行配置</h2>
-      <p class="hint">
-        启动独立 CLI 进程运行本配置，关闭 GUI 不影响其运行。
-      </p>
-      <div class="summary-row">
-        <span>当前配置</span>
-        <span class="summary-value" :title="summary.path.full">
-          {{ summary.path.text }}
-        </span>
-      </div>
-      <button
-        class="button"
-        type="button"
-        data-action="launch_cli"
-        :disabled="launchSaving"
-        @click="runLaunch"
-      >
-        {{ launchSaving ? '正在保存配置…' : '启动 CLI' }}
-      </button>
-      <p v-if="launchSaving" class="field-hint">正在保存配置…</p>
-    </section>
+    <div class="summary-panels">
+      <section class="card" data-summary="events">
+        <div class="card-head">
+          <h2 class="card-title">通知事件</h2>
+          <button class="link-button" type="button" @click="navigateTo('push')">推送设置</button>
+        </div>
+        <p v-if="!summary.events.length" class="hint">尚未配置通知事件。</p>
+        <template v-for="entry in summary.events" :key="entry.key">
+          <details v-if="entry.reasons.length" :data-event="entry.key">
+            <summary class="summary-entry">
+              <span>{{ entry.title }}</span>
+              <span>{{ entry.state }} · {{ entry.capture }}</span>
+              <AppIcon name="arrow" />
+            </summary>
+            <ul class="summary-reasons">
+              <li v-for="reason in entry.reasons" :key="reason">{{ reason }}</li>
+            </ul>
+          </details>
+          <div v-else class="summary-entry" :data-event="entry.key">
+            <span>{{ entry.title }}</span>
+            <span>{{ entry.state }} · {{ entry.capture }}</span>
+          </div>
+        </template>
+        <p v-if="summary.events.length" class="hint">
+          {{ summary.counts.capture_satisfied }} 个事件满足截图条件
+        </p>
+      </section>
+      <section class="card" data-summary="external">
+        <div class="card-head">
+          <h2 class="card-title">外部程序</h2>
+          <button class="link-button" type="button" @click="navigateTo('external')">编辑路径</button>
+        </div>
+        <p v-if="!summary.external.length" class="hint">尚未配置外部程序。</p>
+        <div v-for="entry in summary.external" :key="entry.key" class="summary-entry"
+          :data-external="entry.key">
+          <span>{{ entry.title }}</span>
+          <span :class="{ success: entry.state === '已配置' }">{{ entry.state }}</span>
+        </div>
+      </section>
+    </div>
   </section>
 </template>
