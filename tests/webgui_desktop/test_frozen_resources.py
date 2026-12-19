@@ -45,6 +45,7 @@ from System import IntPtr
 from System.Windows.Automation import AutomationElement
 from System.Windows.Automation import Condition
 from System.Windows.Automation import ControlType
+from System.Windows.Automation import ElementNotAvailableException
 from System.Windows.Automation import PropertyCondition
 from System.Windows.Automation import TreeScope
 
@@ -54,19 +55,23 @@ def _assert_webview_rendered(hwnd, timeout=10.0):
     root = AutomationElement.FromHandle(IntPtr(hwnd))
     document_condition = PropertyCondition(
         AutomationElement.ControlTypeProperty, ControlType.Document)
-    expected = {('Button', '新建配置'), ('Text', '配置摘要'),
+    expected = {('Button', '新建配置'), ('Text', '当前配置'), ('Text', '配置检查'),
                 ('Button', '启动 CLI')}
     deadline = time.monotonic() + timeout
     observed = set()
     while time.monotonic() < deadline:
-        for document in root.FindAll(TreeScope.Descendants, document_condition):
-            observed = {
-                (element.Current.ControlType.ProgrammaticName.split('.')[-1],
-                 element.Current.Name)
-                for element in document.FindAll(
-                    TreeScope.Descendants, Condition.TrueCondition)}
-            if expected <= observed:
-                return
+        try:
+            for document in root.FindAll(TreeScope.Descendants, document_condition):
+                observed = {
+                    (element.Current.ControlType.ProgrammaticName.split('.')[-1],
+                     element.Current.Name)
+                    for element in document.FindAll(
+                        TreeScope.Descendants, Condition.TrueCondition)}
+                if expected <= observed:
+                    return
+        except ElementNotAvailableException:
+            # Vue 首次渲染会替换加载节点，下一轮从同一窗口重新采集完整文档。
+            observed = set()
         time.sleep(0.05)
     raise AssertionError(f'WebView2 未渲染冻结主页：缺少 {expected - observed}')
 

@@ -4,6 +4,7 @@
 
 import ctypes
 from ctypes import wintypes
+from types import SimpleNamespace
 
 import psutil
 import pytest
@@ -43,3 +44,29 @@ def test_native_window_without_web_document_is_rejected():
             resources._assert_webview_rendered(hwnd, timeout=0.1)
     finally:
         user32.DestroyWindow(hwnd)
+
+
+def test_render_sampling_retries_replaced_loading_node(monkeypatch):
+    """加载节点失效后重新采样，同一份文档必须包含全部主页控件。"""
+    samples = []
+
+    def find_elements(*args):
+        """第一帧失效，第二帧才返回完整的主页。"""
+        samples.append(1)
+        if len(samples) == 1:
+            raise resources.ElementNotAvailableException()
+        return [
+            SimpleNamespace(Current=SimpleNamespace(
+                ControlType=SimpleNamespace(ProgrammaticName='ControlType.' + kind),
+                Name=name))
+            for kind, name in [('Button', '新建配置'), ('Text', '当前配置'),
+                               ('Text', '配置检查'), ('Button', '启动 CLI')]
+        ]
+
+    document = SimpleNamespace(FindAll=find_elements)
+    root = SimpleNamespace(FindAll=lambda *_: [document])
+    monkeypatch.setattr(resources, 'AutomationElement', SimpleNamespace(
+        FromHandle=lambda _: root,
+        ControlTypeProperty=resources.AutomationElement.ControlTypeProperty))
+    resources._assert_webview_rendered(1, timeout=1.0)
+    assert len(samples) == 2
