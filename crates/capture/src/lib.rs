@@ -147,6 +147,123 @@ fn parse_expiration(value: &str) -> Result<i64, String> {
     Ok(total)
 }
 
+/// 解析 v2 组响应中的有序存储编号，并保留首个合法去重值。
+fn parse_storage_ids(payload: &Value) -> Result<Vec<i64>, String> {
+    let storages = payload
+        .pointer("/data/storages")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "v2 图床存储查询失败".to_string())?;
+    let mut ids = Vec::new();
+    for entry in storages {
+        let id = entry
+            .get("id")
+            .and_then(Value::as_i64)
+            .filter(|id| *id > 0)
+            .ok_or_else(|| "v2 图床存储查询失败".to_string())?;
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    if ids.is_empty() {
+        return Err("v2 图床没有可用存储".into());
+    }
+    Ok(ids)
+}
+
+/// 从本机缓存读取或查询 v2 组的首个可用存储编号。
+fn discover_storage(provider: &str, token: &str) -> Result<i64, String> {
+    let local = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .ok_or_else(|| "v2 图床存储缓存不可用".to_string())?;
+    let root = local.join("2RPM/image_host");
+    discover_storage_at(provider, token, &root)
+}
+
+/// 按站点及凭证隔离存储元数据缓存，过期后刷新组接口。
+fn discover_storage_at(provider: &str, token: &str, root: &Path) -> Result<i64, String> {
+    discover_storage_with(provider, token, root, || {
+        fetch_storage_group(provider, token)
+    })
+}
+
+/// 通过可注入查询函数加载缓存或更新组存储快照。
+fn discover_storage_with<F>(
+    provider: &str,
+    token: &str,
+    root: &Path,
+    fetch: F,
+) -> Result<i64, String>
+where
+    F: FnOnce() -> Result<Value, String>,
+{
+    use std::hash::{Hash, Hasher};
+    if !matches!(provider, "beeimg_cn" | "boltp") {
+        return Err("v2 图床提供方无效".into());
+    }
+    let mut identity = std::collections::hash_map::DefaultHasher::new();
+    provider.hash(&mut identity);
+    token.hash(&mut identity);
+    let path = root.join(format!("{provider}-{:016x}.json", identity.finish()));
+    let now = chrono::Utc::now().timestamp();
+    if let Ok(body) = fs::read(&path) {
+        if let Ok(cache) = serde_json::from_slice::<Value>(&body) {
+            let fetched = cache
+                .get("fetched_at")
+                .and_then(Value::as_i64)
+                .unwrap_or(-1);
+            if cache.get("provider").and_then(Value::as_str) == Some(provider)
+                && now >= fetched
+                && now - fetched < 86_400
+            {
+                if let Ok(ids) = parse_storage_ids(&cache) {
+                    return Ok(ids[0]);
+                }
+            }
+        }
+    }
+    let payload = fetch()?;
+    let ids = parse_storage_ids(&payload)?;
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let cache = json!({"provider":provider,"fetched_at":now,"data":{"storages":ids.iter().map(|id|json!({"id":id})).collect::<Vec<_>>()}});
+    if let Ok(bytes) = serde_json::to_vec(&cache) {
+        let _ = fs::write(path, bytes);
+    }
+    Ok(ids[0])
+}
+
+/// 请求指定 v2 站点的组接口，不读取账号资料。
+fn fetch_storage_group(provider: &str, token: &str) -> Result<Value, String> {
+    let endpoint = if provider == "beeimg_cn" {
+        "https://www.beeimg.cn/api/v2/group"
+    } else {
+        "https://www.boltp.com/api/v2/group"
+    };
+    let client = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|_| "v2 图床存储查询失败".to_string())?;
+    let mut request = client.get(endpoint);
+    if !token.is_empty() {
+        request = request.bearer_auth(token);
+    }
+    let response = request
+        .send()
+        .map_err(|_| "v2 图床存储查询失败".to_string())?;
+    if !response.status().is_success() {
+        return Err("v2 图床存储查询失败".into());
+    }
+    let body = response
+        .bytes()
+        .map_err(|_| "v2 图床存储查询失败".to_string())?;
+    if body.len() > 1024 * 1024 {
+        return Err("v2 图床存储响应超限".into());
+    }
+    serde_json::from_slice(&body).map_err(|_| "v2 图床存储查询失败".to_string())
+}
+
 /// 验证截图配置中的目标列表结构。
 pub fn validate(config: &Value) -> Result<(), String> {
     let Some(section) = config.pointer("/push/screenshot") else {
@@ -203,14 +320,6 @@ fn validate_upload_host(host: &Value) -> Result<(), String> {
             .is_none_or(str::is_empty)
     {
         return Err("superbed 需要 token".into());
-    }
-    if matches!(provider.as_str(), "beeimg_cn" | "boltp")
-        && options
-            .and_then(|opts| opts.get("storage_id"))
-            .and_then(Value::as_i64)
-            .is_none_or(|id| id < 1)
-    {
-        return Err("v2 图床必须显式指定有效 storage_id".into());
     }
     if let Some(expiration) = host.get("expiration") {
         let expression = expiration.as_str().ok_or("图床期限无效")?;
@@ -511,6 +620,16 @@ pub fn upload(host: &Value, bytes: Vec<u8>, filename: &str) -> Result<String, St
     let options = host.get("options").and_then(Value::as_object);
     let empty_options = serde_json::Map::new();
     let options = options.unwrap_or(&empty_options);
+    let discovered_storage = if matches!(provider.as_str(), "beeimg_cn" | "boltp")
+        && options
+            .get("storage_id")
+            .and_then(Value::as_i64)
+            .is_none_or(|id| id < 1)
+    {
+        Some(discover_storage(&provider, &token)?)
+    } else {
+        None
+    };
     let expired_at = if let Some(value) = host.get("expiration") {
         let seconds = parse_expiration(value.as_str().ok_or("图床期限无效")?)?;
         let deadline = chrono::Local::now()
@@ -655,7 +774,8 @@ pub fn upload(host: &Value, bytes: Vec<u8>, filename: &str) -> Result<String, St
                     .get("storage_id")
                     .and_then(Value::as_i64)
                     .filter(|id| *id > 0)
-                    .ok_or("v2 图床必须显式指定有效 storage_id")?;
+                    .or(discovered_storage)
+                    .ok_or("v2 图床存储选择失败")?;
                 data.push(("storage_id".into(), storage.to_string()));
                 data.push(("is_public".into(), permission.to_string()));
                 if let Some(date) = &expired_at {
@@ -1400,6 +1520,44 @@ mod tests {
         );
     }
 
+    /// v2 存储解析保序去重，并拒绝响应中的非法编号。
+    #[test]
+    fn parses_storage_ids_in_server_order() {
+        assert_eq!(
+            parse_storage_ids(&json!({"data":{"storages":[{"id":7},{"id":3},{"id":7}]}})).unwrap(),
+            vec![7, 3]
+        );
+        assert!(parse_storage_ids(&json!({"data":{"storages":[{"id":0}]}})).is_err());
+        assert!(parse_storage_ids(&json!({"data":{"storages":[]}})).is_err());
+    }
+
+    /// 同站点和凭证复用本地缓存，不同凭证独立查询。
+    #[test]
+    fn storage_discovery_caches_by_provider_and_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut calls = 0;
+        let result = discover_storage_with("boltp", "token-a", dir.path(), || {
+            calls += 1;
+            Ok(json!({"data":{"storages":[{"id":9},{"id":4}]}}))
+        })
+        .unwrap();
+        assert_eq!(result, 9);
+        assert_eq!(
+            discover_storage_with("boltp", "token-a", dir.path(), || panic!("缓存应命中")).unwrap(),
+            9
+        );
+        assert_eq!(calls, 1);
+        assert_eq!(
+            discover_storage_with("boltp", "token-b", dir.path(), || {
+                calls += 1;
+                Ok(json!({"data":{"storages":[{"id":5}]}}))
+            })
+            .unwrap(),
+            5
+        );
+        assert_eq!(calls, 2);
+    }
+
     /// 覆盖支持格式编码及不支持格式拒绝。
     #[test]
     fn encodes_supported_formats() {
@@ -1491,7 +1649,7 @@ mod tests {
         );
         assert!(
             validate(&json!({"push":{"screenshot":{"image_host":[{"provider":"beeimg_cn"}]}}}))
-                .is_err()
+                .is_ok()
         );
     }
 
