@@ -205,6 +205,7 @@ fn parse_storage_metadata(payload: &Value) -> Result<(Vec<i64>, Option<i64>), St
 }
 
 /// 解析 v2 组响应中的存储编号列表。
+#[cfg(test)]
 fn parse_storage_ids(payload: &Value) -> Result<Vec<i64>, String> {
     parse_storage_metadata(payload).map(|(ids, _)| ids)
 }
@@ -346,23 +347,22 @@ where
         file.take(64 * 1024 + 1).read_to_end(&mut body).ok()?;
         (body.len() <= 64 * 1024).then_some(body)
     });
-    if let Some(body) = cached_body {
-        if let Ok(cache) = serde_json::from_slice::<Value>(&body) {
-            let fetched = cache
-                .get("fetched_at")
-                .and_then(Value::as_i64)
-                .unwrap_or(-1);
-            if cache.get("provider").and_then(Value::as_str) == Some(provider)
-                && now >= fetched
-                && now - fetched < 86_400
-            {
-                if let Ok((ids, file_expire_seconds)) = parse_storage_metadata(&cache) {
-                    return Ok(StorageInfo {
-                        storage_id: ids[0],
-                        file_expire_seconds,
-                    });
-                }
-            }
+    if let Some(body) = cached_body
+        && let Ok(cache) = serde_json::from_slice::<Value>(&body)
+    {
+        let fetched = cache
+            .get("fetched_at")
+            .and_then(Value::as_i64)
+            .unwrap_or(-1);
+        if cache.get("provider").and_then(Value::as_str) == Some(provider)
+            && now >= fetched
+            && now - fetched < 86_400
+            && let Ok((ids, file_expire_seconds)) = parse_storage_metadata(&cache)
+        {
+            return Ok(StorageInfo {
+                storage_id: ids[0],
+                file_expire_seconds,
+            });
         }
     }
     let payload = fetch()?;
