@@ -1,10 +1,121 @@
 use image::{DynamicImage, ImageFormat};
-
+use serde_json::{Value, json};
+use std::fs;
 use std::io::Cursor;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+/// 验证截图配置中的目标列表结构。
+pub fn validate(config: &Value) -> Result<(), String> {
+    let Some(section) = config.pointer("/push/screenshot") else {
+        return Ok(());
+    };
+    if let Some(targets) = section.get("targets") {
+        if !targets.is_array() {
+            return Err("screenshot.targets 必须是数组".into());
+        }
+        for target in targets.as_array().unwrap() {
+            let provider = target.get("provider").and_then(Value::as_str).unwrap_or("");
+            if !matches!(provider, "adb" | "window")
+                || target.get("target").and_then(Value::as_str).is_none()
+            {
+                return Err("截图目标必须包含 provider 和 target".into());
+            }
+        }
+    }
+    if let Some(hosts) = section.get("image_host") {
+        let entries = hosts
+            .as_array()
+            .ok_or_else(|| "screenshot.image_host 必须是数组".to_string())?;
+        for host in entries {
+            validate_upload_host(host)?;
+        }
+    }
+    Ok(())
+}
+
+/// 验证上传项的供应商、凭证及静态选项。
+fn validate_upload_host(host: &Value) -> Result<(), String> {
+    let provider = host
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if !providers().contains(&provider.as_str()) {
+        return Err("图床提供方未支持".into());
+    }
+    let options = host.get("options");
+    if options.is_some_and(|value| !value.is_object()) {
+        return Err("图床 options 必须是映射".into());
+    }
+    let options = options.and_then(Value::as_object);
+    if provider == "superbed"
+        && host
+            .get("token")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+    {
+        return Err("superbed 需要 token".into());
+    }
+    if matches!(provider.as_str(), "beeimg_cn" | "boltp")
+        && options
+            .and_then(|opts| opts.get("storage_id"))
+            .and_then(Value::as_i64)
+            .is_none_or(|id| id < 1)
+    {
+        return Err("v2 图床必须显式指定有效 storage_id".into());
+    }
+    if host.get("expiration").is_some() {
+        return Err("此版本不支持图床期限选项".into());
+    }
+    Ok(())
+}
+
+/// 捕获配置的目标并返回通知模板可使用的截图变量。
+pub fn prepare(config: &Value, _program_dir: &Path) -> Value {
+    let mut variables = serde_json::Map::new();
+    let hosts = config
+        .pointer("/push/screenshot/image_host")
+        .and_then(Value::as_array);
+    let mut aggregate = Vec::new();
+    if let Some(items) = config
+        .pointer("/push/screenshot/targets")
+        .and_then(Value::as_array)
+    {
+        for (index, item) in items.iter().enumerate() {
+            let name = item
+                .get("out")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("screenshot_{}", index + 1));
+            let source = item.get("provider").and_then(Value::as_str).unwrap_or("");
+            let target = item.get("target").and_then(Value::as_str).unwrap_or("");
+            let markdown = if let Some(hosts) = hosts.filter(|list| !list.is_empty()) {
+                let captured = match source {
+                    "adb" => capture_adb(target, "png"),
+                    "window" => capture_window(target, "png"),
+                    _ => Err("截图来源无效".into()),
+                };
+                captured
+                    .and_then(|bytes| upload_with_fallback(hosts, bytes, &format!("{name}.png")))
+                    .map(|url| format!("![{name}]({url})"))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            if !markdown.is_empty() {
+                aggregate.push(markdown.clone());
+            }
+            variables.insert(name, json!(markdown));
+        }
+    }
+    variables.insert("screenshot".into(), Value::String(aggregate.join("\n")));
+    Value::Object(variables)
+}
 
 /// 从标题精确匹配的窗口捕获 PNG，并编码为请求格式。
 pub fn capture_window(title: &str, format: &str) -> Result<Vec<u8>, String> {
@@ -28,6 +139,17 @@ pub fn list_windows() -> Vec<String> {
     #[cfg(not(windows))]
     {
         Vec::new()
+    }
+}
+
+/// 执行 screenshot 子命令，返回标准进程退出码。
+pub fn cli(args: &[String], program_dir: &Path) -> i32 {
+    match run_cli(args, program_dir) {
+        Ok(()) => 0,
+        Err(message) => {
+            eprintln!("{message}");
+            1
+        }
     }
 }
 
@@ -102,6 +224,654 @@ pub fn encode(png: &[u8], format: &str) -> Result<Vec<u8>, String> {
         .write_to(&mut output, codec)
         .map_err(|_| "图像编码失败".to_string())?;
     Ok(output.into_inner())
+}
+
+/// 上传图像到 catbox.moe 并返回服务端 URL。
+pub fn upload_catbox(bytes: Vec<u8>, filename: &str) -> Result<String, String> {
+    upload(&json!({"provider":"catbox"}), bytes, filename)
+}
+
+/// 返回已实现的图床提供方名称。
+pub fn providers() -> Vec<&'static str> {
+    vec![
+        "catbox",
+        "wmimg",
+        "beeimg",
+        "beeimg_cn",
+        "boltp",
+        "superbed",
+    ]
+}
+
+/// 上传至配置指定的图床，并按该服务响应契约校验图片直链。
+pub fn upload(host: &Value, bytes: Vec<u8>, filename: &str) -> Result<String, String> {
+    validate_upload_host(host)?;
+    let provider = host
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let token = resolve_token(host.get("token"))?;
+    let options = host.get("options").and_then(Value::as_object);
+    let empty_options = serde_json::Map::new();
+    let options = options.unwrap_or(&empty_options);
+    if host.get("expiration").is_some() {
+        return Err("此版本不支持图床期限选项".into());
+    }
+    validate_upload_input(&bytes, filename)?;
+    let permission = option_i64(options, "permission").unwrap_or(1);
+    let mut data = Vec::<(String, String)>::new();
+    let (endpoint, field, auth_header) =
+        match provider.as_str() {
+            "catbox" => {
+                if permission != 1 {
+                    return Err("catbox 仅支持公开权限".into());
+                }
+                if !options.is_empty() {
+                    return Err("catbox 不支持这些 options".into());
+                }
+                data.push(("reqtype".into(), "fileupload".into()));
+                if !token.is_empty() {
+                    data.push(("userhash".into(), token.clone()));
+                }
+                ("https://catbox.moe/user/api.php", "fileToUpload", None)
+            }
+            "beeimg" => {
+                if permission != 1
+                    || options
+                        .keys()
+                        .any(|key| key != "permission" && key != "albumid")
+                {
+                    return Err("beeimg options 不受支持".into());
+                }
+                data.push(("privacy".into(), "public".into()));
+                if !token.is_empty() {
+                    data.push(("apikey".into(), token.clone()));
+                }
+                if let Some(album) = options.get("albumid") {
+                    let album = album.as_str().ok_or("beeimg albumid 无效")?;
+                    if !matches!(album.len(), 5 | 9) || token.is_empty() {
+                        return Err("beeimg albumid 需要有效凭证".into());
+                    }
+                    data.push(("albumid".into(), album.to_owned()));
+                }
+                ("https://beeimg.com/api/upload/file/json/", "file", None)
+            }
+            "wmimg" => {
+                if !matches!(permission, 0 | 1)
+                    || options.keys().any(|key| {
+                        !matches!(key.as_str(), "permission" | "album_id" | "strategy_id")
+                    })
+                {
+                    return Err("wmimg options 无效或不受支持".into());
+                }
+                data.push(("permission".into(), permission.to_string()));
+                for key in ["album_id", "strategy_id"] {
+                    if let Some(value) = options.get(key) {
+                        data.push((
+                            key.into(),
+                            value
+                                .as_i64()
+                                .filter(|v| *v >= 0)
+                                .ok_or("wmimg ID 必须为非负整数")?
+                                .to_string(),
+                        ));
+                    }
+                }
+                (
+                    "https://wmimg.com/api/v1/upload",
+                    "file",
+                    if token.is_empty() {
+                        None
+                    } else {
+                        Some(("Authorization", format!("Bearer {token}")))
+                    },
+                )
+            }
+            "superbed" => {
+                if token.is_empty() || !matches!(permission, 1) {
+                    return Err("superbed 需要凭证并仅支持公开权限".into());
+                }
+                let version = options
+                    .get("api_version")
+                    .and_then(Value::as_str)
+                    .unwrap_or("v1");
+                if version == "v1" {
+                    if options.keys().any(|key| {
+                        !matches!(key.as_str(), "permission" | "api_version" | "folder_id")
+                    }) {
+                        return Err("superbed v1 options 无效".into());
+                    }
+                    if let Some(folder) = options.get("folder_id") {
+                        data.push((
+                            "folder_id".into(),
+                            folder
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                                .ok_or("superbed folder_id 无效")?
+                                .to_owned(),
+                        ));
+                    }
+                    (
+                        "https://api.superbed.cc/api/v1/upload/",
+                        "files",
+                        Some(("X-API-Key", token.clone())),
+                    )
+                } else if version == "legacy" {
+                    if options.keys().any(|key| {
+                        !matches!(key.as_str(), "permission" | "api_version" | "categories")
+                    }) {
+                        return Err("superbed legacy options 无效".into());
+                    }
+                    data.push(("token".into(), token.clone()));
+                    if let Some(categories) = options.get("categories") {
+                        data.push((
+                            "categories".into(),
+                            categories
+                                .as_str()
+                                .ok_or("superbed categories 无效")?
+                                .to_owned(),
+                        ));
+                    }
+                    ("https://api.superbed.cc/upload", "file", None)
+                } else {
+                    return Err("superbed api_version 仅支持 v1 或 legacy".into());
+                }
+            }
+            "beeimg_cn" | "boltp" => {
+                if !matches!(permission, 0 | 1)
+                    || options.keys().any(|key| {
+                        !matches!(key.as_str(), "permission" | "storage_id" | "album_id")
+                    })
+                {
+                    return Err("v2 图床 options 无效".into());
+                }
+                let storage = options
+                    .get("storage_id")
+                    .and_then(Value::as_i64)
+                    .filter(|id| *id > 0)
+                    .ok_or("v2 图床必须显式指定有效 storage_id")?;
+                data.push(("storage_id".into(), storage.to_string()));
+                data.push(("is_public".into(), permission.to_string()));
+                if let Some(album) = options.get("album_id") {
+                    data.push((
+                        "album_id".into(),
+                        album.as_i64().ok_or("v2 图床 album_id 无效")?.to_string(),
+                    ));
+                }
+                let base = if provider == "beeimg_cn" {
+                    "https://www.beeimg.cn/api/v2/upload"
+                } else {
+                    "https://www.boltp.com/api/v2/upload"
+                };
+                (
+                    base,
+                    "file",
+                    if token.is_empty() {
+                        None
+                    } else {
+                        Some(("Authorization", format!("Bearer {token}")))
+                    },
+                )
+            }
+            _ => return Err("图床提供方未支持".into()),
+        };
+    let endpoints = if provider == "superbed" {
+        vec![
+            endpoint.to_string(),
+            endpoint.replace("api.superbed.cc", "api.superbed.cn"),
+        ]
+    } else {
+        vec![endpoint.to_string()]
+    };
+    let mut last_error = "图床上传失败".to_string();
+    for endpoint in endpoints {
+        match post_multipart(
+            &endpoint,
+            field,
+            filename,
+            bytes.clone(),
+            &data,
+            auth_header.clone(),
+        )
+        .and_then(|text| response_url(&provider, &text))
+        {
+            Ok(url) => return Ok(url),
+            Err(error) => last_error = error,
+        }
+    }
+    Err(last_error)
+}
+
+/// 依配置顺序尝试多个图床，成功后立即返回首个校验通过的链接。
+pub fn upload_with_fallback(
+    hosts: &[Value],
+    bytes: Vec<u8>,
+    filename: &str,
+) -> Result<String, String> {
+    upload_chain_with(hosts, |host| upload(host, bytes.to_vec(), filename))
+}
+
+/// 以可注入尝试器执行顺序回退，供无网络单元测试验证调度。
+fn upload_chain_with<F>(hosts: &[Value], mut attempt: F) -> Result<String, String>
+where
+    F: FnMut(&Value) -> Result<String, String>,
+{
+    let mut last_error = "图床上传失败".to_string();
+    for host in hosts {
+        match attempt(host) {
+            Ok(url) => return Ok(url),
+            Err(error) => last_error = error,
+        }
+    }
+    Err(last_error)
+}
+
+/// 解析 --upload 的 YAML 图床映射，接受以顶层分号分隔的多项。
+fn parse_inline_hosts(text: &str) -> Result<Vec<Value>, String> {
+    let mut hosts = Vec::new();
+    let mut start = 0usize;
+    let mut braces = 0i32;
+    let mut brackets = 0i32;
+    let mut quote = None;
+    let chars: Vec<char> = text.chars().collect();
+    for (index, ch) in chars.iter().copied().enumerate() {
+        if let Some(mark) = quote {
+            if ch == mark {
+                quote = None;
+            } else if ch == '\\' && mark == '"' {
+                continue;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '{' => braces += 1,
+            '}' => {
+                braces -= 1;
+                if braces < 0 {
+                    return Err("--upload YAML 语法无效".into());
+                }
+            }
+            '[' => brackets += 1,
+            ']' => {
+                brackets -= 1;
+                if brackets < 0 {
+                    return Err("--upload YAML 语法无效".into());
+                }
+            }
+            ';' if braces == 0 && brackets == 0 => {
+                let item: String = chars[start..index].iter().collect();
+                hosts.push(parse_inline_host(&item)?);
+                start = index + 1;
+            }
+            _ => (),
+        }
+    }
+    if quote.is_some() || braces != 0 || brackets != 0 {
+        return Err("--upload YAML 语法无效".into());
+    }
+    let item: String = chars[start..].iter().collect();
+    hosts.push(parse_inline_host(&item)?);
+    Ok(hosts)
+}
+
+/// 解析并验证单个 YAML 图床映射。
+fn parse_inline_host(item: &str) -> Result<Value, String> {
+    if item.trim().is_empty() {
+        return Err("--upload 不接受空图床项".into());
+    }
+    let source = if item.trim_start().starts_with('{') {
+        item.to_owned()
+    } else {
+        format!("{{{item}}}")
+    };
+    let host: Value =
+        oneyaml::from_str(&source).map_err(|_| "--upload YAML 语法无效".to_string())?;
+    if !host.is_object() {
+        return Err("--upload 每项必须是图床映射".into());
+    }
+    let provider = host
+        .get("provider")
+        .and_then(Value::as_str)
+        .ok_or("--upload 缺少 provider")?
+        .trim()
+        .to_ascii_lowercase();
+    if !providers().contains(&provider.as_str()) {
+        return Err("--upload 图床提供方未支持".into());
+    }
+    let mut host = host;
+    host["provider"] = Value::String(provider);
+    validate_upload_host(&host)?;
+    if host
+        .get("options")
+        .is_some_and(|options| !options.is_object())
+    {
+        return Err("--upload options 必须是映射".into());
+    }
+    let needs_token = matches!(host["provider"].as_str(), Some("superbed"));
+    if needs_token
+        && host
+            .get("token")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+    {
+        return Err("--upload 此图床必须提供 token".into());
+    }
+    if let Some(token) = host.get("token") {
+        let token = token.as_str().ok_or("--upload token 必须是字符串")?;
+        if token.is_empty() {
+            return Err("--upload token 不能为空".into());
+        }
+        if token.contains("${")
+            && !(token.starts_with("${")
+                && token.ends_with('}')
+                && token[2..token.len() - 1].chars().enumerate().all(|(i, c)| {
+                    c == '_' || c.is_ascii_alphabetic() || (i > 0 && c.is_ascii_digit())
+                }))
+        {
+            return Err("--upload 环境变量引用无效".into());
+        }
+    }
+    if !matches!(host["provider"].as_str(), Some("catbox" | "beeimg"))
+        && host
+            .get("token")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+    {
+        return Err("--upload 此图床必须提供 token".into());
+    }
+    Ok(host)
+}
+
+/// 校验图片文件名和非空载荷后再构造网络请求。
+fn validate_upload_input(bytes: &[u8], filename: &str) -> Result<(), String> {
+    if bytes.is_empty()
+        || filename.is_empty()
+        || filename == "."
+        || filename == ".."
+        || filename
+            .chars()
+            .any(|c| c.is_control() || "<>:\"/\\|?*".contains(c))
+    {
+        return Err("图片数据或文件名无效".into());
+    }
+    mime_for(filename)?;
+    Ok(())
+}
+
+/// 解析非布尔整数图床选项。
+fn option_i64(options: &serde_json::Map<String, Value>, name: &str) -> Option<i64> {
+    options.get(name).and_then(Value::as_i64)
+}
+
+/// 按图片文件扩展名返回固定 multipart MIME 类型。
+fn mime_for(filename: &str) -> Result<&'static str, String> {
+    match filename
+        .rsplit_once('.')
+        .map(|(_, suffix)| suffix.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => Ok("image/png"),
+        Some("jpg" | "jpeg") => Ok("image/jpeg"),
+        Some("webp") => Ok("image/webp"),
+        _ => Err("图像文件扩展名无效".into()),
+    }
+}
+
+/// 发送不跟随重定向的单次 multipart POST，并返回有大小上限的正文。
+fn post_multipart(
+    endpoint: &str,
+    file_field: &str,
+    filename: &str,
+    bytes: Vec<u8>,
+    data: &[(String, String)],
+    header: Option<(&str, String)>,
+) -> Result<String, String> {
+    let mime = mime_for(filename)?;
+    let part = reqwest::blocking::multipart::Part::bytes(bytes)
+        .file_name(filename.to_owned())
+        .mime_str(mime)
+        .map_err(|_| "上传数据无效".to_string())?;
+    let mut form = reqwest::blocking::multipart::Form::new().part(file_field.to_owned(), part);
+    for (key, value) in data {
+        form = form.text(key.clone(), value.clone());
+    }
+    let mut request = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| "图床请求初始化失败".to_string())?
+        .post(endpoint)
+        .multipart(form);
+    if let Some((name, value)) = header {
+        request = request.header(name, value);
+    }
+    let response = request.send().map_err(|_| "图床上传失败".to_string())?;
+    if response.status().is_redirection() {
+        return Err("图床重定向响应被拒绝".into());
+    }
+    if !response.status().is_success() {
+        return Err("图床上传失败".into());
+    }
+    let mut bytes = Vec::new();
+    response
+        .take(1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "图床响应读取失败".to_string())?;
+    if bytes.len() > 1024 * 1024 {
+        return Err("图床响应超限".into());
+    }
+    String::from_utf8(bytes).map_err(|_| "图床响应格式无效".into())
+}
+
+/// 按提供方响应结构提取并验证 HTTP 图片链接。
+fn response_url(provider: &str, text: &str) -> Result<String, String> {
+    if provider == "catbox" {
+        return validate_image_url(text);
+    }
+    let value: Value = serde_json::from_str(text).map_err(|_| "图床响应 JSON 无效".to_string())?;
+    let url = match provider {
+        "beeimg" if value.pointer("/files/status").and_then(Value::as_str) == Some("Success") => {
+            value.pointer("/files/url")
+        }
+        "wmimg" if value.get("status").and_then(Value::as_bool) == Some(true) => {
+            value.pointer("/data/links/url")
+        }
+        "superbed"
+            if value.get("success").and_then(Value::as_bool) == Some(true)
+                && value.get("total").and_then(Value::as_u64) == Some(1)
+                && value.get("succeed").and_then(Value::as_u64) == Some(1)
+                && value.get("failed").and_then(Value::as_u64) == Some(0) =>
+        {
+            value.pointer("/files/0/url")
+        }
+        "superbed" if value.get("err").and_then(Value::as_i64) == Some(0) => value.get("url"),
+        "beeimg_cn" | "boltp" if value.get("status").and_then(Value::as_str) == Some("success") => {
+            value.pointer("/data/public_url")
+        }
+        _ => return Err("图床拒绝上传或响应结构无效".into()),
+    }
+    .and_then(Value::as_str)
+    .ok_or_else(|| "图床响应缺少图片链接".to_string())?;
+    validate_image_url(url)
+}
+
+/// 校验 HTTP(S) 链接语法，拒绝用户信息和控制字符。
+fn validate_image_url(value: &str) -> Result<String, String> {
+    let value = value
+        .trim_matches(|c: char| matches!(c, ' ' | '\t' | '\r' | '\n' | '\u{000b}' | '\u{000c}'));
+    if value
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || "<>\\\"".contains(c))
+    {
+        return Err("图床返回的图片链接无效".into());
+    }
+    let parsed = reqwest::Url::parse(value).map_err(|_| "图床返回的图片链接无效".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err("图床返回的图片链接无效".into());
+    }
+    Ok(value.to_owned())
+}
+
+/// 解析直接凭证或单一环境变量引用，不展开混合文本。
+fn resolve_token(value: Option<&Value>) -> Result<String, String> {
+    let Some(token) = value else {
+        return Ok(String::new());
+    };
+    let token = token.as_str().ok_or("图床凭证必须是字符串")?;
+    if let Some(name) = token.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
+        if name.is_empty()
+            || !name
+                .chars()
+                .enumerate()
+                .all(|(i, c)| c == '_' || c.is_ascii_alphabetic() || (i > 0 && c.is_ascii_digit()))
+        {
+            return Err("图床环境变量引用无效".into());
+        }
+        return std::env::var(name)
+            .ok()
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| "图床凭证环境变量缺失或为空".into());
+    }
+    if token.contains("${") {
+        return Err("图床环境变量引用无效".into());
+    }
+    Ok(token.to_owned())
+}
+
+/// 运行参数解析、捕获、可选保存与图床上传。
+fn run_cli(args: &[String], program_dir: &Path) -> Result<(), String> {
+    let (src, target, output, upload) = parse_cli_args(args)?;
+    let bytes = match src.as_str() {
+        "adb" => capture_adb(&target, "png")?,
+        "window" => capture_window(&target, "png")?,
+        _ => unreachable!(),
+    };
+    if let Some(path) = output {
+        let path = if path.as_os_str().is_empty() {
+            program_dir.join("screenshot.png")
+        } else {
+            path
+        };
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|_| "无法创建输出目录".to_string())?;
+        }
+        save_new_file(&path, &bytes)?;
+    }
+    if let Some(hosts) = upload {
+        println!("{}", upload_with_fallback(&hosts, bytes, "screenshot.png")?);
+    }
+    Ok(())
+}
+
+type ScreenshotOptions = (String, String, Option<PathBuf>, Option<Vec<Value>>);
+
+/// 解析 screenshot 参数，不执行捕获、文件写入或网络请求。
+fn parse_cli_args(args: &[String]) -> Result<ScreenshotOptions, String> {
+    let mut source = None;
+    let mut target = None;
+    let mut output = None;
+    let mut upload = None;
+    let mut it = args.iter().peekable();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--source" => {
+                if source.is_some() {
+                    return Err("--source 不能重复".into());
+                }
+                source = Some(
+                    it.next()
+                        .filter(|value| !value.starts_with('-'))
+                        .cloned()
+                        .ok_or("--source 缺少取值")?,
+                );
+            }
+            "--target" => {
+                if target.is_some() {
+                    return Err("--target 不能重复".into());
+                }
+                target = Some(
+                    it.next()
+                        .filter(|value| !value.starts_with('-'))
+                        .cloned()
+                        .ok_or("--target 缺少取值")?,
+                );
+            }
+            "--output" => {
+                if output.is_some() {
+                    return Err("--output 不能重复".into());
+                }
+                let path = if it.peek().is_some_and(|value| !value.starts_with('-')) {
+                    PathBuf::from(it.next().unwrap().as_str())
+                } else {
+                    PathBuf::from("")
+                };
+                output = Some(path)
+            }
+            "--upload" => {
+                if upload.is_some() {
+                    return Err("--upload 不能重复".into());
+                }
+                let text = it
+                    .next()
+                    .filter(|value| !value.starts_with('-'))
+                    .ok_or("--upload 缺少图床映射")?;
+                upload = Some(parse_inline_hosts(text)?);
+            }
+            _ if arg.starts_with('-') => return Err("截图参数无效".into()),
+            _ => {
+                if target.is_none() {
+                    target = Some(arg.clone());
+                } else {
+                    return Err("截图参数无效".into());
+                }
+            }
+        }
+    }
+    let mut src = "window";
+    if let Some(value) = source.as_deref() {
+        if let Some((provider, inline_target)) = value.split_once(':') {
+            if !matches!(provider, "adb" | "window")
+                || inline_target.trim().is_empty()
+                || target.is_some()
+            {
+                return Err("截图来源无效".into());
+            }
+            src = provider;
+            target = Some(if provider == "adb" {
+                inline_target.trim().to_string()
+            } else {
+                inline_target.to_string()
+            });
+        } else if matches!(value, "adb" | "window") {
+            src = value;
+        } else {
+            target = Some(value.to_string());
+        }
+    }
+    let target = target.ok_or_else(|| "必须提供截图目标".to_string())?;
+    if output.is_none() && upload.is_none() {
+        return Err("需要输出或上传".into());
+    }
+    Ok((src.to_string(), target, output, upload))
+}
+
+/// 仅新建输出文件，避免覆盖调用方已有截图。
+fn save_new_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|_| "输出文件已存在或无法创建".to_string())?;
+    file.write_all(bytes)
+        .map_err(|_| "截图写入失败".to_string())
 }
 
 #[cfg(windows)]
@@ -265,6 +1035,105 @@ mod tests {
         assert!(encode(&png, "jpeg").unwrap().starts_with(&[0xff, 0xd8]));
         assert!(encode(&png, "webp").unwrap().starts_with(b"RIFF"));
         assert!(encode(&png, "raw").is_err());
+    }
+
+    /// 配置校验允许缺省项并拒绝不完整目标。
+    #[test]
+    fn validates_target_shape() {
+        assert!(validate(&json!({})).is_ok());
+        assert!(
+            validate(&json!({"push":{"screenshot":{"targets":[{"provider":"adb"}]}}})).is_err()
+        );
+        assert!(
+            validate(&json!({"push":{"screenshot":{"image_host":[{"provider":"beeimg_cn"}]}}}))
+                .is_err()
+        );
+    }
+
+    /// 不启用支持图床时 prepare 不发起上传请求。
+    #[test]
+    fn prepare_without_host_is_local_only() {
+        let values = prepare(
+            &json!({"push":{"screenshot":{"targets":[{"provider":"unsupported","target":"local","out":"image"}]}}}),
+            Path::new("."),
+        );
+        assert_eq!(values["image"], "");
+        assert_eq!(values["screenshot"], "");
+    }
+
+    /// 图床返回值须为有效图片链接，拒绝登录信息和非 HTTP 协议。
+    #[test]
+    fn host_response_validation() {
+        assert_eq!(
+            response_url(
+                "beeimg",
+                r#"{"files":{"status":"Success","url":"https://img.invalid/shot.png"}}"#
+            )
+            .unwrap(),
+            "https://img.invalid/shot.png"
+        );
+        for input in [
+            "javascript:void(0)",
+            "https://user:pw@host.invalid/a",
+            "https://a.invalid/b\nbody",
+        ] {
+            assert!(response_url("catbox", input).is_err());
+        }
+    }
+
+    /// 用本地回调检查失败回退和成功即停止的约束。
+    #[test]
+    fn fallback_only_uses_requested_hosts() {
+        let hosts =
+            parse_inline_hosts("provider: catbox; provider: beeimg; provider: catbox").unwrap();
+        let mut tried = Vec::new();
+        let url = upload_chain_with(&hosts, |host| {
+            tried.push(host["provider"].clone());
+            if tried.len() == 1 {
+                Err("失败".into())
+            } else {
+                Ok("https://img.invalid/a.png".into())
+            }
+        })
+        .unwrap();
+        assert_eq!(url, "https://img.invalid/a.png");
+        assert_eq!(tried, vec![json!("catbox"), json!("beeimg")]);
+        assert!(parse_inline_hosts("provider: bogus").is_err());
+    }
+
+    /// 输出操作拒绝覆盖已有文件。
+    #[test]
+    fn output_does_not_overwrite() {
+        let path =
+            std::env::temp_dir().join(format!("rpm-capture-{}-existing.png", std::process::id()));
+        fs::write(&path, b"keep").unwrap();
+        assert!(save_new_file(&path, b"replace").is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"keep");
+        fs::remove_file(path).unwrap();
+    }
+
+    /// 验证 source、output、upload 选项解析不执行捕获或上传。
+    #[test]
+    fn cli_parses_flags_without_network_side_effects() {
+        let args = [
+            "--source".to_string(),
+            "adb:fixture".to_string(),
+            "--output".to_string(),
+            "--upload".to_string(),
+            "provider: catbox".to_string(),
+        ];
+        let (source, target, output, upload) = parse_cli_args(&args).unwrap();
+        assert_eq!(source, "adb");
+        assert_eq!(target, "fixture");
+        assert_eq!(output.unwrap(), PathBuf::from(""));
+        assert_eq!(upload.unwrap()[0]["provider"], "catbox");
+        let duplicate = [
+            "--source".to_string(),
+            "adb".to_string(),
+            "--source".to_string(),
+            "window".to_string(),
+        ];
+        assert_eq!(parse_cli_args(&duplicate).unwrap_err(), "--source 不能重复");
     }
 
     /// 通过本机假 ADB Server 检查协议请求，不访问已连接设备或外部服务。
