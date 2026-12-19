@@ -101,8 +101,10 @@ const documentIdentity = computed(() => {
 })
 
 const isLaunch = computed(() => modeValue.value === 'launch')
-const targetLabel = computed(
-  () => (targetKind.value === 'task' ? '计划任务完整路径' : '目标位置'))
+const targetLabel = computed(() => {
+  if (targetKind.value === 'process') return '当前进程名（只读）'
+  return targetKind.value === 'task' ? '计划任务完整路径' : '目标位置'
+})
 const targetPlaceholder = computed(
   () => (targetKind.value === 'file' ? '程序文件绝对路径' : ''))
 const showTargetPicker = computed(() => targetKind.value === 'file')
@@ -182,6 +184,13 @@ async function setTargetKind(kind: 'file' | 'task'): Promise<void> {
   }
 }
 
+/** 输入不完整的路径时保留当前类型，避免中途识别成进程名而锁住输入。 */
+function editTarget(value: string): void {
+  userChosen.value = true
+  target.setInput(value)
+}
+
+/** 在文件选择器中更换监视程序。 */
 function selectTargetFile(): void {
   void run('select_path', {
     purpose: 'file',
@@ -219,6 +228,7 @@ useFieldFocus({ page: 'monitor', root, prepare: prepareFocus })
         <button
           class="segment-button"
           :class="{ active: modeValue === 'watch' }"
+          :aria-pressed="modeValue === 'watch'"
           type="button"
           data-mode="watch"
           @click="mode.setInput('watch')"
@@ -228,6 +238,7 @@ useFieldFocus({ page: 'monitor', root, prepare: prepareFocus })
         <button
           class="segment-button"
           :class="{ active: modeValue === 'launch' }"
+          :aria-pressed="modeValue === 'launch'"
           type="button"
           data-mode="launch"
           @click="mode.setInput('launch')"
@@ -242,6 +253,7 @@ useFieldFocus({ page: 'monitor', root, prepare: prepareFocus })
         <button
           class="segment-button"
           :class="{ active: targetKind === 'file' }"
+          :aria-pressed="targetKind === 'file'"
           type="button"
           data-action="monitor_target_kind"
           data-kind="file"
@@ -252,6 +264,7 @@ useFieldFocus({ page: 'monitor', root, prepare: prepareFocus })
         <button
           class="segment-button"
           :class="{ active: targetKind === 'task' }"
+          :aria-pressed="targetKind === 'task'"
           type="button"
           data-action="monitor_target_kind"
           data-kind="task"
@@ -261,7 +274,7 @@ useFieldFocus({ page: 'monitor', root, prepare: prepareFocus })
         </button>
       </div>
       <p v-if="targetKind !== toLocalKind(summaryKind)" class="hint">
-        当前配置仍为{{ summaryKind === 'file' ? '程序文件' : '原目标类型' }}，请填写新目标。
+        当前配置仍为{{ summaryKind === 'file' ? '程序文件' : summaryKind === 'process' ? '进程名' : '原目标类型' }}，请填写新目标。
       </p>
 
       <PathInput
@@ -270,14 +283,15 @@ useFieldFocus({ page: 'monitor', root, prepare: prepareFocus })
         :model-value="targetText"
         :placeholder="targetPlaceholder"
         :show-picker="showTargetPicker"
-        @input="target.setInput"
+        :readonly="showProcessHint"
+        @input="editTarget"
         @compositionstart="target.beginComposition"
         @compositionend="target.endComposition"
         @select="selectTargetFile"
-        @clear="target.setInput('')"
+        @clear="editTarget('')"
       />
       <p v-if="showProcessHint" class="hint">
-        此目标需在 YAML 中编辑。
+        此目标需在 YAML 中编辑。要更换目标，请先选择「程序文件」或「计划任务」。
       </p>
 
       <template v-if="isLaunch && targetKind === 'file'">
@@ -300,7 +314,7 @@ useFieldFocus({ page: 'monitor', root, prepare: prepareFocus })
       </p>
     </CollapsibleCard>
 
-    <section class="card">
+    <section class="card field-grid">
       <h2 class="card-title">时间设置</h2>
       <RawInput
         label="最长等待时间"

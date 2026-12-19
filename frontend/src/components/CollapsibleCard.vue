@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   title: string
   defaultOpen?: boolean
-}>()
+}>(), { defaultOpen: true })
 
-const open = ref(props.defaultOpen ?? true)
+const open = ref(props.defaultOpen)
 
 function toggle(): void {
   open.value = !open.value

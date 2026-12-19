@@ -751,6 +751,14 @@ describe('监视页', () => {
     const page = wrapper.find('[data-page-root="monitor"]')
 
     expect(page.text()).toContain('此目标需在 YAML 中编辑')
+    const input = page.get<HTMLInputElement>('input[data-field="monitor.target"]')
+    expect(input.element.readOnly).toBe(true)
+    expect(page.find('button[data-action="clear_path"]').exists()).toBe(false)
+    await page.get('button[data-kind="file"]').trigger('click')
+    await settle()
+    expect(input.element.readOnly).toBe(false)
+    expect(page.find('button[data-action="select_path"]').exists()).toBe(true)
+    expect(page.text()).toContain('当前配置仍为进程名')
   })
 })
 

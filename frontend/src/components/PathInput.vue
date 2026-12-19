@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import AppIcon from './AppIcon.vue'
+
 withDefaults(defineProps<{
   modelValue: string
   label: string
@@ -6,6 +8,7 @@ withDefaults(defineProps<{
   hint?: string
   placeholder?: string
   disabled?: boolean
+  readonly?: boolean
   showPicker?: boolean
 }>(), {
   showPicker: true,
@@ -35,16 +38,18 @@ function onCompositionEnd(event: CompositionEvent): void {
       <input
         class="control"
         type="text"
+        :aria-label="label"
         :data-field="field"
         :value="modelValue"
         :placeholder="placeholder"
+        :readonly="readonly"
         :disabled="disabled"
         @input="onInput"
         @compositionstart="emit('compositionstart')"
         @compositionend="onCompositionEnd"
       />
       <button
-        v-if="showPicker"
+        v-if="showPicker && !readonly"
         class="path-action"
         type="button"
         data-action="select_path"
@@ -53,9 +58,10 @@ function onCompositionEnd(event: CompositionEvent): void {
         :disabled="disabled"
         @click="emit('select')"
       >
-        ⌕
+        <AppIcon name="folder" />
       </button>
       <button
+        v-if="!readonly"
         class="path-action"
         type="button"
         data-action="clear_path"
