@@ -206,12 +206,25 @@ pub fn capture_adb(serial: &str, format: &str) -> Result<Vec<u8>, String> {
     if serial.trim().is_empty() || serial.chars().any(char::is_whitespace) {
         return Err("ADB 序列号无效".into());
     }
-    let png = read_adb_png("127.0.0.1:5037".parse().unwrap(), serial)?;
+    let address = "127.0.0.1:5037".parse().unwrap();
+    if format == "raw" {
+        let raw = read_adb_response(address, serial, false)?;
+        let (width, height, pixels) = parse_adb_raw(&raw)?;
+        let image = image::RgbaImage::from_raw(width, height, pixels.to_vec())
+            .ok_or_else(|| "ADB raw 像素数据无效".to_string())?;
+        return encode_dynamic(DynamicImage::ImageRgba8(image), format);
+    }
+    let png = read_adb_png(address, serial)?;
     encode(&png, format)
 }
 
 /// 从已运行的 ADB Server 获取屏幕 PNG，不启动外部进程或服务。
 fn read_adb_png(address: SocketAddr, serial: &str) -> Result<Vec<u8>, String> {
+    read_adb_response(address, serial, true)
+}
+
+/// 从已有 ADB Server 获取 screencap PNG 或 raw 响应。
+fn read_adb_response(address: SocketAddr, serial: &str, png: bool) -> Result<Vec<u8>, String> {
     let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(5))
         .map_err(|_| "无法连接已有本机 ADB Server".to_string())?;
     stream
@@ -221,7 +234,14 @@ fn read_adb_png(address: SocketAddr, serial: &str) -> Result<Vec<u8>, String> {
         .set_write_timeout(Some(Duration::from_secs(5)))
         .map_err(|_| "ADB 连接失败".to_string())?;
     adb_request(&mut stream, &format!("host:transport:{serial}"))?;
-    adb_request(&mut stream, "exec:screencap -p")?;
+    adb_request(
+        &mut stream,
+        if png {
+            "exec:screencap -p"
+        } else {
+            "exec:screencap"
+        },
+    )?;
     let mut png = Vec::new();
     let mut buffer = [0u8; 32768];
     loop {
@@ -237,6 +257,27 @@ fn read_adb_png(address: SocketAddr, serial: &str) -> Result<Vec<u8>, String> {
         png.extend_from_slice(&buffer[..count]);
     }
     Ok(png)
+}
+
+/// 解析 adb screencap raw 响应，仅接受 RGBA_8888 和完整像素缓冲区。
+fn parse_adb_raw(data: &[u8]) -> Result<(u32, u32, &[u8]), String> {
+    if data.len() < 12 {
+        return Err("ADB raw 图像头无效".into());
+    }
+    let width = u32::from_le_bytes(data[0..4].try_into().unwrap());
+    let height = u32::from_le_bytes(data[4..8].try_into().unwrap());
+    let format = u32::from_le_bytes(data[8..12].try_into().unwrap());
+    let pixels = (width as u64) * (height as u64);
+    if width == 0 || height == 0 || pixels > 89_478_485 || format != 1 {
+        return Err("ADB raw 图像头无效".into());
+    }
+    let pixel_bytes = usize::try_from(pixels * 4).map_err(|_| "ADB raw 图像超限")?;
+    for offset in [12usize, 16] {
+        if data.len() == offset + pixel_bytes {
+            return Ok((width, height, &data[offset..]));
+        }
+    }
+    Err("ADB raw 像素数据长度无效".into())
 }
 
 /// 发送 ADB 长度前缀命令并核对 OKAY 状态。
@@ -261,6 +302,23 @@ fn adb_request(stream: &mut TcpStream, request: &str) -> Result<(), String> {
 pub fn encode(png: &[u8], format: &str) -> Result<Vec<u8>, String> {
     let image = image::load_from_memory_with_format(png, ImageFormat::Png)
         .map_err(|_| "图像数据无效".to_string())?;
+    encode_dynamic(image, format)
+}
+
+/// 将已解码图像编码为指定格式，包括带固定头部的 2RAW。
+fn encode_dynamic(image: DynamicImage, format: &str) -> Result<Vec<u8>, String> {
+    if format == "raw" {
+        let rgba = image.to_rgba8();
+        let (width, height) = rgba.dimensions();
+        let mut bytes = Vec::with_capacity(20 + rgba.len());
+        bytes.extend_from_slice(b"2RAW");
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&width.to_le_bytes());
+        bytes.extend_from_slice(&height.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(rgba.as_raw());
+        return Ok(bytes);
+    }
     let mut output = Cursor::new(Vec::new());
     let (converted, codec) = match format {
         "png" => (image, ImageFormat::Png),
@@ -796,9 +854,16 @@ fn resolve_token(value: Option<&Value>) -> Result<String, String> {
 /// 截图一次，保存失败时仍逐一尝试显式指定的上传目标。
 fn run_cli(options: ScreenshotOptions, program_dir: &Path) -> Result<(), String> {
     let (src, target, output, hosts) = options;
+    let format = output
+        .as_ref()
+        .and_then(|path| path.extension())
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .filter(|ext| matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "raw"))
+        .unwrap_or_else(|| "png".into());
     let bytes = match src.as_str() {
-        "adb" => capture_adb(&target, "png")?,
-        "window" => capture_window(&target, "png")?,
+        "adb" => capture_adb(&target, &format)?,
+        "window" => capture_window(&target, &format)?,
         _ => unreachable!(),
     };
     if let Some(path) = output {
@@ -838,11 +903,16 @@ fn save_output(path: &Path, root: &Path, png: &[u8]) -> Result<PathBuf, String> 
         .and_then(|v| v.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    if !path.is_dir() && matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
+    if !path.is_dir() && matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "raw") {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|_| "无法创建输出目录")?;
         }
-        save_new_file(&path, &encode(png, &ext)?)?;
+        let bytes = if ext == "raw" {
+            png.to_vec()
+        } else {
+            encode(png, &ext)?
+        };
+        save_new_file(&path, &bytes)?;
         return Ok(path);
     }
     fs::create_dir_all(&path).map_err(|_| "无法创建输出目录")?;
@@ -952,12 +1022,12 @@ fn parse_cli_args(args: &[String]) -> Result<ScreenshotOptions, String> {
     let target = target
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| "必须提供截图目标".to_string())?;
-    if output
+    let raw_output = output
         .as_ref()
         .and_then(|path| path.extension())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("raw"))
-    {
-        return Err("此版本不支持原始截图，请使用 PNG、JPEG 或 WebP".into());
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("raw"));
+    if raw_output && upload.is_some() {
+        return Err("raw 截图不能同时上传".into());
     }
     if output.is_none() && upload.is_none() {
         return Err("需要输出或上传".into());
@@ -1137,7 +1207,79 @@ mod tests {
         assert_eq!(&encode(&png, "png").unwrap()[..8], b"\x89PNG\r\n\x1a\n");
         assert!(encode(&png, "jpeg").unwrap().starts_with(&[0xff, 0xd8]));
         assert!(encode(&png, "webp").unwrap().starts_with(b"RIFF"));
-        assert!(encode(&png, "raw").is_err());
+        assert!(encode(&png, "bmp").is_err());
+    }
+
+    /// 校验 ADB RGBA 原始截图头部的尺寸、格式、偏移和像素长度。
+    #[test]
+    fn parses_adb_raw_rgba8888_frames() {
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&2u32.to_le_bytes());
+        frame.extend_from_slice(&1u32.to_le_bytes());
+        frame.extend_from_slice(&1u32.to_le_bytes());
+        frame.extend_from_slice(&[10, 20, 30, 255, 40, 50, 60, 255]);
+        let (width, height, pixels) = parse_adb_raw(&frame).unwrap();
+        assert_eq!((width, height), (2, 1));
+        assert_eq!(pixels, &frame[12..]);
+
+        let mut padded = frame[..12].to_vec();
+        padded.extend_from_slice(&0u32.to_le_bytes());
+        padded.extend_from_slice(&frame[12..]);
+        assert_eq!(parse_adb_raw(&padded).unwrap().2, &padded[16..]);
+        for malformed in [
+            frame[..11].to_vec(),
+            {
+                let mut value = frame.clone();
+                value[8..12].copy_from_slice(&2u32.to_le_bytes());
+                value
+            },
+            {
+                let mut value = frame.clone();
+                value.pop();
+                value
+            },
+            {
+                let mut value = frame.clone();
+                value[0..4].copy_from_slice(&0u32.to_le_bytes());
+                value
+            },
+        ] {
+            assert!(parse_adb_raw(&malformed).is_err());
+        }
+    }
+
+    /// raw 输出使用固定 2RAW 头部和紧随其后的 RGBA 像素。
+    #[test]
+    fn encodes_raw_with_internal_header() {
+        let bytes = encode(&sample_png(), "raw").unwrap();
+        assert_eq!(&bytes[..4], b"2RAW");
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(bytes[16..20].try_into().unwrap()), 1);
+        assert_eq!(bytes.len(), 20 + 2 * 2 * 4);
+    }
+
+    /// CLI 接受 raw 文件输出，并拒绝 raw 与图床上传同时使用。
+    #[test]
+    fn cli_allows_raw_file_without_upload() {
+        let accepted = ["--source", "adb:fixture", "--output", "shot.raw"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        assert!(parse_cli_args(&accepted).is_ok());
+        let rejected = [
+            "--source",
+            "adb:fixture",
+            "--output",
+            "shot.raw",
+            "--upload",
+            "provider: catbox",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+        assert!(parse_cli_args(&rejected).is_err());
     }
 
     /// 配置校验允许缺省项并拒绝不完整目标。
@@ -1292,7 +1434,6 @@ mod tests {
             vec!["--target", "fixture", "--output"],
             vec!["--source", "fixture", "--target", "duplicate", "--output"],
             vec!["--source", "window", "--target", "", "--output"],
-            vec!["--source", "adb:fixture", "--output", "image.raw"],
         ] {
             let args: Vec<_> = args.into_iter().map(str::to_owned).collect();
             assert!(parse_cli_args(&args).is_err(), "{args:?}");
@@ -1318,6 +1459,33 @@ mod tests {
             socket.write_all(&png).unwrap();
         });
         let received = read_adb_png(address, "fixture-serial").unwrap();
+        server.join().unwrap();
+        assert_eq!(received, expected);
+    }
+
+    /// 通过本机假 ADB Server 验证 raw 使用不带 -p 的 screencap 命令。
+    #[test]
+    fn adb_reads_raw_from_local_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.extend_from_slice(&[1, 2, 3, 255]);
+        let expected = raw.clone();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            assert_eq!(
+                read_fixture_request(&mut socket),
+                "host:transport:fixture-serial"
+            );
+            socket.write_all(b"OKAY").unwrap();
+            assert_eq!(read_fixture_request(&mut socket), "exec:screencap");
+            socket.write_all(b"OKAY").unwrap();
+            socket.write_all(&raw).unwrap();
+        });
+        let received = read_adb_response(address, "fixture-serial", false).unwrap();
         server.join().unwrap();
         assert_eq!(received, expected);
     }
