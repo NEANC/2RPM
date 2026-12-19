@@ -42,6 +42,7 @@ interface UpdateErrorView {
 }
 
 interface UpdateView {
+  install_enabled?: boolean
   generation: number
   plan_id: string | null
   phase: string
@@ -143,10 +144,14 @@ const canCancel = computed(() => CANCELLABLE_PHASES.includes(updatePhase.value)
 const selectedList = computed<ComponentName[]>(() => COMPONENT_NAMES.filter(
   (name) => selected.value[name] && componentView(name).candidate !== null,
 ))
-const canPrepare = computed(() => updatePhase.value === 'available'
+const installEnabled = computed(() => update.value?.install_enabled !== false)
+const canSelect = computed(() => installEnabled.value && updatePhase.value === 'available')
+const hasCandidate = computed(() => COMPONENT_NAMES.some(
+  (name) => componentView(name).candidate !== null))
+const canPrepare = computed(() => installEnabled.value && updatePhase.value === 'available'
   && selectedList.value.length > 0
   && !installFailed.value)
-const canConfirm = computed(() => updatePhase.value === 'confirming'
+const canConfirm = computed(() => installEnabled.value && updatePhase.value === 'confirming'
   && Boolean(update.value?.plan_id)
   && !installFailed.value)
 
@@ -164,10 +169,10 @@ const progressPercent = computed(() => {
 })
 
 watch(
-  () => [
-    update.value?.generation ?? 0,
-    componentView('gui').candidate,
-    componentView('cli').candidate,
+  [
+    () => update.value?.generation ?? 0,
+    () => componentView('gui').candidate,
+    () => componentView('cli').candidate,
   ],
   () => {
     selected.value = {
@@ -257,6 +262,19 @@ async function runUpdate(
   }
 }
 
+/** 仅在用户主动点击时，经宿主打开项目发布页。 */
+async function openReleases(): Promise<void> {
+  notice.value = ''
+  try {
+    const reply = await props.client.runAction('open_external', {
+      url: 'https://github.com/NEANC/2RPM/releases',
+    })
+    if (reply.status !== 'ok') notice.value = '无法打开发布页，请检查默认浏览器设置。'
+  } catch {
+    notice.value = '无法打开发布页，请稍后重试。'
+  }
+}
+
 function onCheck(): void {
   void runUpdate('check_updates', {})
 }
@@ -307,6 +325,7 @@ useFieldFocus({ page: 'settings', root })
     </section>
     <section class="card">
       <h2 class="card-title">编辑与保存</h2>
+      <p class="hint">在任意页面按 Ctrl+S 可保存当前配置。</p>
       <label class="switch-row">
         <span>自动保存</span>
         <input
@@ -327,12 +346,14 @@ useFieldFocus({ page: 'settings', root })
     </section>
     <section class="card">
       <h2 class="card-title">更新</h2>
+      <p v-if="!installEnabled" class="hint">自动安装未启用。可在发布页下载所需版本。</p>
       <label class="switch-row">
         <span>预发布版本</span>
         <input
           class="switch"
           type="checkbox"
           data-preference="allow_prerelease"
+          :disabled="BUSY_PHASES.includes(updatePhase)"
           :checked="preferences.allow_prerelease"
           @change="onPrereleaseChange"
         />
@@ -353,19 +374,20 @@ useFieldFocus({ page: 'settings', root })
         <input
           class="switch"
           type="checkbox"
+          v-if="installEnabled"
           :data-update-component="name"
-          :disabled="componentView(name).candidate === null"
+          :disabled="!canSelect || componentView(name).candidate === null"
           :checked="selected[name]"
           @change="onComponentChange(name, $event)"
         />
       </label>
-      <label class="switch-row">
-        <span>更新前重新启动界面</span>
+      <label v-if="installEnabled" class="switch-row">
+        <span>安装完成后重新启动界面</span>
         <input
           class="switch"
           type="checkbox"
           data-update-restart
-          :disabled="!selected.gui"
+          :disabled="!canSelect || !selected.gui"
           :checked="restartGui"
           @change="onRestartChange"
         />
@@ -380,9 +402,12 @@ useFieldFocus({ page: 'settings', root })
         >
           检查更新
         </button>
+        <button v-if="!installEnabled" class="button button-secondary" type="button"
+          data-action="open_releases" @click="openReleases">打开发布页</button>
         <button
           class="button"
           type="button"
+          v-if="installEnabled"
           data-update="prepare"
           :disabled="!canPrepare"
           @click="onPrepare"
@@ -392,6 +417,7 @@ useFieldFocus({ page: 'settings', root })
         <button
           class="button"
           type="button"
+          v-if="installEnabled"
           data-update="confirm"
           :disabled="!canConfirm"
           @click="onConfirm"
@@ -401,6 +427,7 @@ useFieldFocus({ page: 'settings', root })
         <button
           class="button button-secondary"
           type="button"
+          v-if="installEnabled"
           data-update="cancel"
           :disabled="!canCancel"
           @click="onCancel"
@@ -408,51 +435,54 @@ useFieldFocus({ page: 'settings', root })
           取消更新
         </button>
       </div>
-      <p v-if="updatePhase === 'checking'" class="hint">正在检查更新…</p>
-      <p v-else-if="updatePhase === 'revalidating'" class="hint">
-        正在复核候选…
-      </p>
-      <p v-else-if="updatePhase === 'cancelling'" class="hint">
-        正在取消…
-      </p>
-      <p
-        v-else-if="updatePhase === 'installing'"
-        class="hint"
-        data-update-status="installing"
-      >
-        正在安装，请稍后重启界面
-      </p>
-      <p
-        v-else-if="updatePhase === 'installed'"
-        class="hint"
-        data-update-status="installed"
-      >
-        更新完成，请重新启动相应程序
-      </p>
-      <p
-        v-else-if="updatePhase === 'cancelled'"
-        class="hint"
-        data-update-status="cancelled"
-      >
-        已取消更新。
-      </p>
-      <p
-        v-else-if="updatePhase === 'failed'"
-        class="hint"
-        data-update-status="failed"
-      >
-        更新未完成：{{ updateError?.message ?? '请稍后重试。' }}
-      </p>
-      <p
-        v-else-if="updatePhase === 'ready'"
-        class="hint"
-        data-update-status="ready"
-      >
-        下载完成，等待安装
-      </p>
-      <p v-else-if="updatePhase === 'available'" class="hint">
-        选择要更新的组件后生成确认摘要。
-      </p>
+      <div class="update-feedback" role="status">
+        <p v-if="updatePhase === 'checking'" class="hint">正在检查更新…</p>
+        <p v-else-if="updatePhase === 'revalidating'" class="hint">
+          正在复核候选…
+        </p>
+        <p v-else-if="updatePhase === 'cancelling'" class="hint">
+          正在取消…
+        </p>
+        <p
+          v-else-if="updatePhase === 'installing'"
+          class="hint"
+          data-update-status="installing"
+        >
+          正在安装，请稍后重启界面
+        </p>
+        <p
+          v-else-if="updatePhase === 'installed'"
+          class="hint"
+          data-update-status="installed"
+        >
+          更新完成，请重新启动相应程序
+        </p>
+        <p
+          v-else-if="updatePhase === 'cancelled'"
+          class="hint"
+          data-update-status="cancelled"
+        >
+          已取消更新。
+        </p>
+        <p
+          v-else-if="updatePhase === 'failed'"
+          class="hint"
+          data-update-status="failed"
+        >
+          更新未完成：{{ updateError?.message ?? '请稍后重试。' }}
+        </p>
+        <p
+          v-else-if="updatePhase === 'ready'"
+          class="hint"
+          data-update-status="ready"
+        >
+          下载完成，等待安装
+        </p>
+        <p v-else-if="updatePhase === 'available'" class="hint">
+          {{ !hasCandidate ? '未发现可用更新。' : installEnabled
+            ? '选择要更新的组件后生成确认摘要。' : '发现可用更新，请按上方版本信息手动更新。' }}
+        </p>
+      </div>
       <section
         v-if="confirmation"
         class="update-summary"
@@ -469,7 +499,7 @@ useFieldFocus({ page: 'settings', root })
         </ul>
         <p class="hint">
           {{ confirmation.restart_gui
-            ? '确认后重新启动界面并安装更新。'
+            ? '确认后下载更新，安装完成后重新启动界面。'
             : '确认后下载更新，安装前需关闭程序。' }}
         </p>
       </section>
@@ -483,7 +513,8 @@ useFieldFocus({ page: 'settings', root })
           <span v-if="updatePhase === 'verifying'">正在校验</span>
         </div>
         <template v-if="progress.total_bytes !== null">
-          <div class="update-progress-track">
+          <div class="update-progress-track" role="progressbar" aria-label="下载进度"
+            :aria-valuenow="progressPercent">
             <div
               class="update-progress-fill"
               :style="{ width: `${progressPercent}%` }"
@@ -506,6 +537,10 @@ useFieldFocus({ page: 'settings', root })
 </template>
 
 <style scoped>
+.update-feedback:not(:empty) {
+  margin-top: 12px;
+}
+
 .update-summary {
   margin: 12px 0;
   color: var(--text-secondary);

@@ -193,6 +193,36 @@ describe('设置页', () => {
       .toEqual({ allow_prerelease: true })
   })
 
+  it('安装关闭时只检查更新并按用户点击打开发布页', async () => {
+    const { wrapper, calls } = await mountApp({ state: makeState({
+      update: makeUpdate({ install_enabled: false, phase: 'available' }),
+    }) })
+    const page = wrapper.find('[data-page-root="settings"]')
+    expect(page.text()).toContain('未发现可用更新')
+    expect(page.find('[data-update="prepare"]').exists()).toBe(false)
+    expect(page.find('[data-update="confirm"]').exists()).toBe(false)
+    expect(namedActions(calls, 'open_external')).toHaveLength(0)
+    await page.find('[data-action="open_releases"]').trigger('click')
+    await settle()
+    expect(namedActions(calls, 'open_external')[0].payload)
+      .toEqual({ url: 'https://github.com/NEANC/2RPM/releases' })
+  })
+
+  it('无关快照刷新保留用户的组件勾选', async () => {
+    const { wrapper } = await mountApp({ state: makeState({
+      update: makeUpdate({
+        generation: 1, phase: 'available',
+        components: { gui: { current: 'v4.0.0', candidate: 'v4.0.1' } },
+      }),
+    }) })
+    const checkbox = wrapper.find('[data-update-component="gui"]')
+    await checkbox.setValue(false)
+    await wrapper.find('input[data-field="log.max_log_files"]').setValue('31')
+    await settle()
+    expect(checkbox.element).toHaveProperty('checked', false)
+    expect(wrapper.find('[data-update="prepare"]').attributes('disabled')).toBeDefined()
+  })
+
   it('检查、准备与确认按后端状态发送指定负载', async () => {
     const plan = 'a'.repeat(32)
     const { wrapper, calls } = await mountApp({

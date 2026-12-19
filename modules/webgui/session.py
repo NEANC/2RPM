@@ -528,7 +528,10 @@ class Session:
             path=None if self.path is None else str(self.path),
             page_data=self._page_data(),
             launch=self._launch_service.state(),
-            update=self._update_flow.state(),
+            update={
+                **self._update_flow.state(),
+                'install_enabled': update_install.PRODUCTION_INSTALL_ENABLED,
+            },
         )
 
     def touch(self):
@@ -1067,6 +1070,9 @@ class Session:
         """下载完成后按组件选择进入关闭事务或直接安装 CLI。"""
         components = self._update_flow.selected_components()
         if not components:
+            return
+        if not update_install.PRODUCTION_INSTALL_ENABLED:
+            self._update_flow.fail_install('install_disabled')
             return
         if 'gui' in components:
             command = ActionCommand(

@@ -1057,19 +1057,21 @@ def test_gui_install_not_ready_keeps_window(
     assert final['error']['code'] == 'install_failed'
 
 
-def test_gui_gate_disabled_exits_without_install(updater, install_stub):
-    _make_dirty(updater)
+@pytest.mark.parametrize('dirty', [False, True])
+def test_gui_gate_disabled_keeps_window_and_draft(updater, install_stub, dirty):
+    """安装关闭时，下载完成不能替用户发起退出或丢弃草稿。"""
+    if dirty:
+        _make_dirty(updater)
     _confirm_download(updater, ('gui',))
-    transaction = _wait_transaction(updater)
 
-    reply = _answer_close(updater, transaction, 'discard')
+    final = updater.wait_phase('failed')
 
-    assert reply.status == 'ok'
-    assert install_stub.events == []
-    assert updater.session.exit_requested is True
-    final = updater.update()
-    assert final['phase'] == 'failed'
     assert final['error']['code'] == 'install_disabled'
+    assert install_stub.events == []
+    assert updater.session.exit_requested is False
+    assert updater.dispatcher.snapshot().transaction is None
+    assert updater.dispatcher.snapshot().dirty is dirty
+    assert updater.session.update_flow.downloaded_members() == ()
 
 
 def test_cli_only_installs_without_exit(

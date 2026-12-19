@@ -264,7 +264,8 @@ def test_update_actions_and_state_field(h):
 
     assert set(state['update']) == {
         'generation', 'plan_id', 'phase', 'components', 'confirmation',
-        'cancellable', 'error', 'progress', 'recovery'}
+        'cancellable', 'error', 'progress', 'recovery', 'install_enabled'}
+    assert state['update']['install_enabled'] is False
     assert state['update']['phase'] == 'idle'
     assert state['update']['generation'] == 0
 
