@@ -987,6 +987,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpm-gui"
+version = "5.0.0-alpha.1"
+dependencies = [
+ "rpm-capture",
+ "rpm-core",
+ "rpm-notification",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "rpm-monitor"
 version = "5.0.0-alpha.1"
 dependencies = [

@@ -1,0 +1,12 @@
+[package]
+name = "rpm-gui"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+rpm-core = { path = "../../crates/core" }
+rpm-notification = { path = "../../crates/notification" }
+rpm-capture = { path = "../../crates/capture" }
+serde_json = "1"
+[dev-dependencies]
+tempfile = "3"
