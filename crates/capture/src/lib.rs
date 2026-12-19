@@ -217,9 +217,14 @@ struct StorageInfo {
 
 /// 从本机缓存读取或查询 v2 组的首个可用存储编号。
 fn discover_storage(provider: &str, token: &str) -> Result<StorageInfo, String> {
-    let local = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .ok_or_else(|| "v2 图床存储缓存不可用".to_string())?;
+    let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else {
+        return parse_storage_metadata(&fetch_storage_group(provider, token)?).map(
+            |(ids, file_expire_seconds)| StorageInfo {
+                storage_id: ids[0],
+                file_expire_seconds,
+            },
+        );
+    };
     let root = local.join("2RPM/image_host");
     discover_storage_at(provider, token, &root)
 }
@@ -229,6 +234,81 @@ fn discover_storage_at(provider: &str, token: &str, root: &Path) -> Result<Stora
     discover_storage_with(provider, token, root, || {
         fetch_storage_group(provider, token)
     })
+}
+
+/// 加载或排他生成存储缓存的 128 位密钥。
+fn storage_cache_key(root: &Path) -> Result<(u64, u64), String> {
+    fs::create_dir_all(root).map_err(|_| "v2 图床存储缓存不可用")?;
+    let path = root.join(".storage-key");
+    let existing = fs::OpenOptions::new().read(true).open(&path);
+    let key = match existing {
+        Ok(mut file) => {
+            let mut bytes = [0u8; 17];
+            let count = file.read(&mut bytes).map_err(|_| "v2 图床存储缓存不可用")?;
+            if count != 16 {
+                return Err("v2 图床存储缓存不可用".into());
+            }
+            bytes[..16].try_into().unwrap()
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let mut bytes = [0u8; 16];
+            fill_random(&mut bytes)?;
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    file.write_all(&bytes)
+                        .map_err(|_| "v2 图床存储缓存不可用")?;
+                    bytes
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    return storage_cache_key(root);
+                }
+                Err(_) => return Err("v2 图床存储缓存不可用".into()),
+            }
+        }
+        Err(_) => return Err("v2 图床存储缓存不可用".into()),
+    };
+    Ok((
+        u64::from_le_bytes(key[..8].try_into().unwrap()),
+        u64::from_le_bytes(key[8..].try_into().unwrap()),
+    ))
+}
+
+/// 通过系统随机源生成缓存密钥材料。
+#[cfg(windows)]
+fn fill_random(bytes: &mut [u8]) -> Result<(), String> {
+    #[link(name = "bcrypt")]
+    unsafe extern "system" {
+        fn BCryptGenRandom(
+            algorithm: *mut std::ffi::c_void,
+            buffer: *mut u8,
+            length: u32,
+            flags: u32,
+        ) -> i32;
+    }
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            bytes.as_mut_ptr(),
+            bytes.len() as u32,
+            2,
+        )
+    };
+    if status < 0 {
+        return Err("v2 图床存储缓存不可用".into());
+    }
+    Ok(())
+}
+
+/// 通过系统随机源生成缓存密钥材料。
+#[cfg(not(windows))]
+fn fill_random(bytes: &mut [u8]) -> Result<(), String> {
+    fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(bytes))
+        .map_err(|_| "v2 图床存储缓存不可用".into())
 }
 
 /// 通过可注入查询函数加载缓存或更新组存储快照。
@@ -245,7 +325,18 @@ where
     if !matches!(provider, "beeimg_cn" | "boltp") {
         return Err("v2 图床提供方无效".into());
     }
-    let mut identity = std::collections::hash_map::DefaultHasher::new();
+    let (key0, key1) = match storage_cache_key(root) {
+        Ok(key) => key,
+        Err(_) => {
+            let (ids, file_expire_seconds) = parse_storage_metadata(&fetch()?)?;
+            return Ok(StorageInfo {
+                storage_id: ids[0],
+                file_expire_seconds,
+            });
+        }
+    };
+    #[allow(deprecated)]
+    let mut identity = std::hash::SipHasher::new_with_keys(key0, key1);
     provider.hash(&mut identity);
     token.hash(&mut identity);
     let path = root.join(format!("{provider}-{:016x}.json", identity.finish()));
@@ -1694,6 +1785,10 @@ mod tests {
         .unwrap();
         assert_eq!(result.storage_id, 9);
         assert_eq!(result.file_expire_seconds, Some(3600));
+        assert_eq!(
+            fs::metadata(dir.path().join(".storage-key")).unwrap().len(),
+            16
+        );
         let cached =
             discover_storage_with("boltp", "token-a", dir.path(), || panic!("缓存应命中")).unwrap();
         assert_eq!(cached.storage_id, 9);
