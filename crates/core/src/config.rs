@@ -48,6 +48,12 @@ pub fn read(path: &Path) -> Result<String, String> {
     fs::read_to_string(path).map_err(|_| "配置不存在或无法按 UTF-8 读取".into())
 }
 
+/// 摘要覆盖整份 UTF-8 原文，用于核对 GUI 启动时选择的版本。
+pub fn fingerprint(source: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(source.as_bytes()))
+}
+
 /// 解析原始映射并拒绝旧监控布局，缺失目标不可隐式回退成监视记事本。
 pub fn parse(source: &str) -> Result<Value, String> {
     let raw: Value = oneyaml::from_str(source.trim_start_matches('\u{feff}'))

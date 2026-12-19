@@ -23,12 +23,22 @@ fn execute(exe: &Path, args: &[String]) -> Result<i32, String> {
     let mut positional = None;
     let mut option = None;
     let mut check = false;
+    let mut expected_config = None;
     let mut it = args.iter().map(String::as_str);
     while let Some(arg) = it.next() {
         let (name, inline) = arg
             .split_once('=')
             .map_or((arg, None), |(k, v)| (k, Some(v)));
         match name {
+            "--config-sha256" if expected_config.is_none() => {
+                let Some(value) = inline
+                    .or_else(|| it.next())
+                    .filter(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+                else {
+                    return Ok(2);
+                };
+                expected_config = Some(value);
+            }
             "--check" if inline.is_none() => check = true,
             "--help" | "-h" => {
                 println!("{USAGE}");
@@ -52,6 +62,9 @@ fn execute(exe: &Path, args: &[String]) -> Result<i32, String> {
         }
     }
     let specified = positional.or(option);
+    if expected_config.is_some() && specified.is_none() {
+        return Ok(2);
+    }
     let path = config::config_path(root, specified.unwrap_or("config.yaml"));
     if !check && specified.is_none() && !path.try_exists().map_err(|_| "无法访问配置目录")?
     {
@@ -59,7 +72,13 @@ fn execute(exe: &Path, args: &[String]) -> Result<i32, String> {
         println!("已生成配置文件 {}，请编辑后再次运行。", path.display());
         return Ok(0);
     }
-    let raw = config::parse(&config::read(&path)?)?;
+    let source = config::read(&path)?;
+    if expected_config
+        .is_some_and(|digest| !config::fingerprint(&source).eq_ignore_ascii_case(digest))
+    {
+        return Err("配置在启动期间已被修改，请返回界面重新载入并确认。".into());
+    }
+    let raw = config::parse(&source)?;
     let effective = config::effective(&raw);
     let dir = path.parent().ok_or("配置路径无效")?;
     config::validate(&effective, dir)?;

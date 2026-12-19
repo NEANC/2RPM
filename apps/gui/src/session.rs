@@ -505,6 +505,8 @@ impl Session {
         Command::new(exe)
             .arg("-c")
             .arg(self.doc.path().unwrap())
+            .arg("--config-sha256")
+            .arg(self.doc.fingerprint())
             .current_dir(&self.root)
             .creation_flags(0x10)
             .spawn()

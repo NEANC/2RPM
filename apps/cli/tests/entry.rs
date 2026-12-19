@@ -123,6 +123,36 @@ fn screenshot_argument_errors_return_two() {
     assert!(!dir.path().join("config.yaml").exists());
 }
 
+/// 在 GUI 核对文件后、CLI 读入前替换配置也必须中止运行。
+#[test]
+fn gui_snapshot_is_verified_before_monitoring() {
+    let (dir, cmd) = sandbox();
+    let path = dir.path().join("launch.yaml");
+    let original = "monitor: {target: original.exe}\n";
+    let digest = format!("{:x}", Sha256::digest(original.as_bytes()));
+    fs::write(&path, original).unwrap();
+    let check = Command::new(cmd.get_program())
+        .arg("-c")
+        .arg(&path)
+        .args(["--config-sha256", &digest, "--check"])
+        .output()
+        .unwrap();
+    assert!(check.status.success(), "{check:?}");
+    fs::write(
+        &path,
+        "monitor: {target: replacement.exe, common: {max_wait: 0s}}\n",
+    )
+    .unwrap();
+    let changed = Command::new(cmd.get_program())
+        .arg("-c")
+        .arg(&path)
+        .args(["--config-sha256", &digest])
+        .output()
+        .unwrap();
+    assert_eq!(changed.status.code(), Some(1));
+    assert!(!dir.path().join("logs").exists());
+}
+
 /// 清理仅限程序自己的历史文件，目录中其他文件应保持原样。
 #[test]
 fn retention_only_touches_managed_files() {

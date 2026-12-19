@@ -43,6 +43,11 @@ impl Document {
         self.path.as_deref()
     }
 
+    /// 返回当前保存基线的摘要，不再次从磁盘取值。
+    pub fn fingerprint(&self) -> String {
+        config::fingerprint(&self.source)
+    }
+
     /// 回到原始取值时不要求再次保存。
     pub fn dirty(&self) -> bool {
         self.data != self.initial
