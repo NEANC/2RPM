@@ -1,6 +1,8 @@
 name: Windows Rust 与 Vue
 
 on:
+  push:
+    tags: ['v5.*']
   workflow_dispatch:
   pull_request:
     paths:
@@ -78,3 +80,35 @@ jobs:
           name: 2RPM-Windows-x64
           if-no-files-found: error
           path: target/dist/*
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v5.')
+    needs: windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: 2RPM-Windows-x64
+          path: dist
+
+      - name: 复核版本和文件摘要
+        working-directory: dist
+        run: |
+          sha256sum --check SHA256SUMS.txt
+          test "v$(jq -r '.Assets[0].Version' releases.win.json)" = "$GITHUB_REF_NAME"
+          test -f "$(jq -r '.Assets[0].FileName' releases.win.json)"
+
+      - name: 同时发布应用与 Velopack 更新源
+        uses: softprops/action-gh-release@v3
+        with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/NEANC.2RPM-win-Setup.exe
+            dist/NEANC.2RPM-win-Portable.zip
+            dist/NEANC.2RPM-*-full.nupkg
+            dist/releases.win.json
+            dist/SHA256SUMS.txt

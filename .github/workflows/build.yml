@@ -3,7 +3,7 @@ name: Build
 on:
   push:
     tags:
-      - 'v*'  # 版本号标记
+      - 'v4.*'  # 仅处理旧版本
   pull_request:
     branches: [ v4 ]
   workflow_dispatch:
