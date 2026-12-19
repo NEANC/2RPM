@@ -7,11 +7,11 @@ const USAGE: &str = "2RPM Windows 进程监视器
       2RPM screenshot --source <来源> [--output 路径] [--upload 图床]
       2RPM --version
 --check  只读校验配置，不启动目标、不发送通知、不写入文件
-相对配置路径基于程序目录，位置参数优先于 -c。";
+相对配置路径基于应用根目录，位置参数优先于 -c。";
 
 /// 先分流更新校验和截图，避免初始化普通监控流程。
 fn execute(exe: &Path, args: &[String]) -> Result<i32, String> {
-    let root = exe.parent().ok_or("无法解析程序目录")?;
+    let root = rpm_core::data_directory(exe.parent().ok_or("无法解析程序目录")?);
     if args.iter().any(|s| s == "--self-update-verify") {
         return Ok(rpm_core::verify(exe, args, "cli"));
     }

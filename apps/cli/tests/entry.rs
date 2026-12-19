@@ -22,6 +22,33 @@ fn first_run_is_in_executable_directory() {
     assert!(!dir.path().join("logs").exists());
 }
 
+/// 安装包和便携包只替换 current，配置和日志必须位于受管版本目录之外。
+#[test]
+fn managed_packages_use_persistent_data_directory() {
+    for portable in [false, true] {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let current = root.join("current");
+        fs::create_dir(&current).unwrap();
+        fs::write(root.join("Update.exe"), []).unwrap();
+        fs::write(current.join("sq.version"), []).unwrap();
+        if portable {
+            fs::write(root.join(".portable"), []).unwrap();
+        }
+        let exe = current.join("2RPM.exe");
+        fs::copy(env!("CARGO_BIN_EXE_2RPM"), &exe).unwrap();
+        assert!(Command::new(&exe).output().unwrap().status.success());
+        assert!(root.join("config.yaml").is_file());
+        assert!(!current.join("config.yaml").exists());
+        let checked = Command::new(&exe)
+            .args(["--check", "-c", "config"])
+            .output()
+            .unwrap();
+        assert!(checked.status.success());
+        assert!(!root.join("logs").exists());
+    }
+}
+
 /// 显式指定的路径不存在时，不允许回退成默认配置。
 #[test]
 fn missing_explicit_path_does_not_generate() {

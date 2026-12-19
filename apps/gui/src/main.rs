@@ -13,7 +13,8 @@ struct Host {
 
 /// 文件路径只能来自原生选择器。
 fn choose(purpose: &str) -> Option<PathBuf> {
-    let dialog = rfd::FileDialog::new();
+    let exe = env::current_exe().ok()?;
+    let dialog = rfd::FileDialog::new().set_directory(rpm_core::data_directory(exe.parent()?));
     match purpose {
         "open" => dialog.add_filter("YAML", &["yaml", "yml"]).pick_file(),
         "save" => dialog
@@ -91,7 +92,7 @@ fn main() {
     let path = if smoke {
         None
     } else {
-        startup_path(root, &args).unwrap_or_else(|message| {
+        startup_path(rpm_core::data_directory(root), &args).unwrap_or_else(|message| {
             rfd::MessageDialog::new()
                 .set_title("2RPM 配置")
                 .set_description(message)

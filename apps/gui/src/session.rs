@@ -14,6 +14,7 @@ use std::{
 };
 
 pub struct Session {
+    bin: PathBuf,
     root: PathBuf,
     doc: Document,
     editor: Editor,
@@ -37,7 +38,8 @@ pub struct Session {
 
 impl Session {
     /// 打开指定文档，加载失败时保留错误并使用未绑定路径的草稿。
-    pub fn new(root: PathBuf, path: Option<PathBuf>, picker: fn(&str) -> Option<PathBuf>) -> Self {
+    pub fn new(bin: PathBuf, path: Option<PathBuf>, picker: fn(&str) -> Option<PathBuf>) -> Self {
+        let root = rpm_core::data_directory(&bin).to_owned();
         let mut diagnostics = vec![];
         let doc = path
             .as_deref()
@@ -54,6 +56,7 @@ impl Session {
             .filter(|v| v.is_object())
             .unwrap_or_else(|| json!({"theme":"dark","auto_save":false,"allow_prerelease":false}));
         Self {
+            bin,
             root,
             editor: Editor::new(&doc.data),
             doc,
@@ -498,7 +501,7 @@ impl Session {
             self.report_conflict();
             return Err("launch_stale");
         }
-        let exe = self.root.join("2RPM.exe");
+        let exe = self.bin.join("2RPM.exe");
         if !exe.is_file() {
             return Err("cli_not_found");
         }
