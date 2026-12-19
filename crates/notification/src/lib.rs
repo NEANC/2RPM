@@ -1,4 +1,16 @@
+//! Rust notification rendering, provider metadata, and delivery.
+
+use base64::Engine;
+use native_tls::TlsConnector;
+use reqwest::blocking::Client;
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpStream,
+    time::Duration,
+};
+
 /// Describes the configuration fields accepted by each implemented provider.
 pub fn providers() -> Value {
     json!([
@@ -96,6 +108,85 @@ pub fn validate(config: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// Renders event templates, enriches host and time variables, then sends each configured channel.
+pub fn send(config: &Value, event: &str, variables: &Value) -> Result<(), String> {
+    validate(config)?;
+    let push = &config["push"];
+    let template = push
+        .get("templates")
+        .and_then(|v| v.get(event))
+        .ok_or_else(|| format!("未配置通知模板：{event}"))?;
+    if template.get("enable").and_then(Value::as_bool) == Some(false) {
+        return Ok(());
+    }
+    let mut vars = variables.as_object().cloned().unwrap_or_default();
+    vars.insert(
+        "host_name".into(),
+        json!(
+            std::env::var("COMPUTERNAME")
+                .or_else(|_| std::env::var("HOSTNAME"))
+                .unwrap_or_else(|_| "localhost".into())
+        ),
+    );
+    let now = chrono::Local::now();
+    vars.insert(
+        "current_time".into(),
+        json!(now.format("%Y/%m/%d %H:%M:%S").to_string()),
+    );
+    vars.insert(
+        "short_current_time".into(),
+        json!(now.format("%H:%M:%S").to_string()),
+    );
+    let title = render(
+        template.get("title").and_then(Value::as_str).unwrap_or(""),
+        &vars,
+    )?;
+    let content = render(
+        template
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+        &vars,
+    )?;
+    let channels = push
+        .pointer("/push_channel_settings/channels")
+        .and_then(Value::as_array)
+        .ok_or("推送通道必须是数组")?;
+    let retry = push.get("retry").unwrap_or(&Value::Null);
+    let count = retry
+        .get("max_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(3)
+        .clamp(1, 10);
+    let interval = retry
+        .get("interval")
+        .and_then(Value::as_str)
+        .and_then(parse_duration)
+        .unwrap_or(Duration::from_secs(3));
+    let mut failures = Vec::new();
+    for channel in channels {
+        let provider = channel["provider"].as_str().unwrap_or("unknown");
+        let mut last = Err("发送失败".to_string());
+        for attempt in 0..count {
+            last = deliver(provider, channel, &title, &content);
+            if last.is_ok() {
+                break;
+            }
+            if attempt + 1 < count {
+                std::thread::sleep(interval);
+            }
+        }
+        if let Err(reason) = last {
+            failures.push(format!("{provider}：{reason}"));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("；"))
+    }
+}
+
 /// Produces a side-effect-free preview from the event template and supplied variables.
 pub fn preview(config: &Value, event: &str, variables: &Value) -> Result<(String, String), String> {
     let push = config.get("push").ok_or("缺少 push 配置")?;
@@ -190,9 +281,696 @@ fn supported(provider: &str) -> bool {
     )
 }
 
+/// Sends one HTTP request using provider-specific payload conventions.
+fn deliver(provider: &str, c: &Value, title: &str, content: &str) -> Result<(), String> {
+    if provider == "smtp" {
+        return deliver_smtp(c, title, content);
+    }
+    let client = Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|_| "HTTP 客户端初始化失败".to_string())?;
+    let s = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or("");
+    let (url, method, body, headers) = match provider {
+        "serverchan" => (
+            format!("https://sctapi.ftqq.com/{}.send", s("sckey")),
+            "POST",
+            json!({"title":title,"desp":content}),
+            vec![],
+        ),
+        "serverchanturbo" => (
+            format!("https://sctapi.ftqq.com/{}.send", s("sctkey")),
+            "POST",
+            json!({"text":title,"desp":content,"channel":c.get("channel"),"openid":c.get("openid")}),
+            vec![],
+        ),
+        "bark" => (
+            format!(
+                "{}/push",
+                match s("base_url").trim_end_matches('/') {
+                    "" => "https://api.day.app",
+                    url => url,
+                }
+            ),
+            "POST",
+            json!({"device_key":if !s("token").is_empty(){s("token")}else if !s("key").is_empty(){s("key")}else{s("device_key")},"title":title,"body":content}),
+            vec![],
+        ),
+        "custom" => {
+            let data = c
+                .get("data")
+                .cloned()
+                .unwrap_or(json!({"title":title,"content":content}));
+            let method = match s("method").to_ascii_uppercase().as_str() {
+                "GET" => "GET",
+                "PUT" => "PUT",
+                "DELETE" => "DELETE",
+                _ => "POST",
+            };
+            (s("url").to_string(), method, data, vec![])
+        }
+        "dingtalk" => {
+            let mut endpoint = if !s("webhook").is_empty() {
+                s("webhook").to_string()
+            } else {
+                format!(
+                    "https://oapi.dingtalk.com/robot/send?access_token={}",
+                    s("token")
+                )
+            };
+            if !s("secret").is_empty() {
+                let timestamp = chrono::Utc::now().timestamp_millis().to_string();
+                let signature = base64::engine::general_purpose::STANDARD.encode(hmac_sha256(
+                    s("secret").as_bytes(),
+                    format!("{timestamp}\n{}", s("secret")).as_bytes(),
+                ));
+                let mut parsed =
+                    reqwest::Url::parse(&endpoint).map_err(|_| "钉钉地址无效".to_string())?;
+                parsed
+                    .query_pairs_mut()
+                    .append_pair("timestamp", &timestamp)
+                    .append_pair("sign", &signature);
+                endpoint = parsed.into();
+            }
+            let payload = if c.get("markdown").and_then(Value::as_bool) == Some(true) {
+                json!({"msgtype":"markdown","markdown":{"title":title,"text":content}})
+            } else {
+                json!({"msgtype":"text","text":{"content":format!("{title}\n\n{content}")}})
+            };
+            (endpoint, "POST", payload, vec![])
+        }
+        "discord" => (
+            s("webhook").to_string(),
+            "POST",
+            json!({"embeds":[{"title":title,"description":content,"color":16478873}]}),
+            vec![],
+        ),
+        "lark" => {
+            let mut payload =
+                json!({"msg_type":"text","content":{"text":format!("{title}\n\n{content}")}});
+            if !s("sign").is_empty() {
+                let timestamp = chrono::Utc::now().timestamp().to_string();
+                let signature = base64::engine::general_purpose::STANDARD.encode(hmac_sha256(
+                    format!("{timestamp}\n{}", s("sign")).as_bytes(),
+                    b"",
+                ));
+                payload["timestamp"] = json!(timestamp);
+                payload["sign"] = json!(signature);
+            }
+            (s("webhook").to_string(), "POST", payload, vec![])
+        }
+        "wechatworkbot" => (
+            if s("key").starts_with("http://") || s("key").starts_with("https://") {
+                s("key").to_string()
+            } else {
+                format!(
+                    "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key={}",
+                    s("key")
+                )
+            },
+            "POST",
+            json!({"msgtype":"markdown","markdown":{"content":format!("# {title}\n\n{content}")}}),
+            vec![],
+        ),
+        "qmsg" => (
+            format!(
+                "https://qmsg.zendee.cn/{}/{}",
+                c.get("mode").and_then(Value::as_str).unwrap_or("send"),
+                s("key")
+            ),
+            "POST",
+            json!({"msg":format!("{title}\n\n{content}"),"qq":c.get("qq")}),
+            vec![],
+        ),
+        "gocqhttp" => {
+            let endpoint = s("endpoint");
+            let endpoint = if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
+                endpoint.to_string()
+            } else {
+                format!("http://{endpoint}")
+            };
+            let endpoint = format!(
+                "{}{}",
+                endpoint.trim_end_matches('/'),
+                c.get("path").and_then(Value::as_str).unwrap_or("/send_msg")
+            );
+            let mut url =
+                reqwest::Url::parse(&endpoint).map_err(|_| "go-cqhttp 地址无效".to_string())?;
+            let message = format_message(title, content);
+            {
+                let mut pairs = url.query_pairs_mut();
+                for key in [
+                    "token",
+                    "message_type",
+                    "user_id",
+                    "group_id",
+                    "auto_escape",
+                ] {
+                    if let Some(value) = c.get(key) {
+                        pairs.append_pair(
+                            match key {
+                                "token" => "access_token",
+                                _ => key,
+                            },
+                            &value_string(value),
+                        );
+                    }
+                }
+                pairs.append_pair("message", &message);
+            }
+            (url.into(), "GET", Value::Null, vec![])
+        }
+        "wechatworkapp" => {
+            let base = c
+                .get("custom_url")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("https://qyapi.weixin.qq.com")
+                .trim_end_matches('/');
+            let token_url = format!("{base}/cgi-bin/gettoken");
+            let token_response = client
+                .get(token_url)
+                .query(&[("corpid", s("corpid")), ("corpsecret", s("corpsecret"))])
+                .send()
+                .map_err(|_| "企业微信认证请求失败".to_string())?;
+            if !token_response.status().is_success() {
+                return Err(format!("HTTP {}", token_response.status().as_u16()));
+            }
+            let token_json: Value = token_response
+                .json()
+                .map_err(|_| "企业微信认证响应无效".to_string())?;
+            check_business_response("wechatworkapp", &token_json)?;
+            let access_token = token_json
+                .get("access_token")
+                .and_then(Value::as_str)
+                .ok_or("企业微信认证响应缺少访问令牌")?;
+            let message = if c
+                .get("media_id")
+                .and_then(Value::as_str)
+                .is_some_and(|v| !v.is_empty())
+            {
+                json!({"touser":c.get("touser").and_then(Value::as_str).unwrap_or("@all"),"msgtype":"mpnews","agentid":c["agentid"],"mpnews":{"articles":[{"title":title,"thumb_media_id":c["media_id"],"content_source_url":"","content":content.replace('\n',"<br/>"),"digest":content}]},"safe":0})
+            } else {
+                let msgtype = if c.get("markdown").and_then(Value::as_bool) == Some(true) {
+                    "markdown"
+                } else {
+                    "text"
+                };
+                json!({"touser":c.get("touser").and_then(Value::as_str).unwrap_or("@all"),"msgtype":msgtype,"agentid":c["agentid"],msgtype:{"content":format_message(title,content)}})
+            };
+            (
+                format!("{base}/cgi-bin/message/send?access_token={access_token}"),
+                "POST",
+                message,
+                vec![],
+            )
+        }
+        "wpush" => (
+            "https://api.wpush.cn/api/v1/send".into(),
+            "POST",
+            json!({"apikey":s("apikey"),"title":if title.is_empty(){content}else{title},"content":content,"channel":c.get("channel").and_then(Value::as_str).unwrap_or("wechat"),"topic_code":c.get("topic_code")}),
+            vec![],
+        ),
+        "telegram" => (
+            format!("https://api.telegram.org/bot{}/sendMessage", s("token")),
+            "POST",
+            json!({"chat_id":s("chat_id"),"text":format!("{title}\n\n{content}")}),
+            vec![],
+        ),
+        "pushplus" => (
+            "https://www.pushplus.plus/send".into(),
+            "POST",
+            json!({"token":s("token"),"title":title,"content":content}),
+            vec![],
+        ),
+        "pushdeer" => (
+            format!(
+                "{}/message/push",
+                if s("base_url").is_empty() {
+                    "https://api2.pushdeer.com"
+                } else {
+                    s("base_url")
+                }
+            ),
+            "POST",
+            json!({"pushkey":s("pushkey"),"text":title,"desp":content,"type":"markdown"}),
+            vec![],
+        ),
+        "gotify" => (
+            format!(
+                "{}/message?token={}",
+                s("url").trim_end_matches('/'),
+                s("token")
+            ),
+            "POST",
+            json!({"title":title,"message":content,"priority":c.get("priority").and_then(Value::as_i64).unwrap_or(5)}),
+            vec![],
+        ),
+        "ntfy" => (
+            format!(
+                "{}/{}",
+                c.get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or("https://ntfy.sh")
+                    .trim_end_matches('/'),
+                s("topic")
+            ),
+            "POST",
+            json!(content),
+            vec![("Title", title.to_string())],
+        ),
+        _ => return Err(format!("暂不支持推送通道：{provider}")),
+    };
+    let mut req = match method {
+        "GET" => client.get(url),
+        "PUT" => client.put(url),
+        "DELETE" => client.delete(url),
+        _ => client.post(url),
+    };
+    for (k, v) in headers {
+        req = req.header(k, v);
+    }
+    let response = if method == "GET" {
+        req.send()
+    } else if body.is_string() {
+        req.body(body.as_str().unwrap_or("").to_owned()).send()
+    } else {
+        req.json(&body).send()
+    }
+    .map_err(|_| "网络请求失败".to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("HTTP {}", response.status().as_u16()));
+    }
+    let text = response.text().unwrap_or_default();
+    if let Ok(v) = serde_json::from_str::<Value>(&text) {
+        check_business_response(provider, &v)?;
+    }
+    Ok(())
+}
+
+/// Rejects provider business errors without returning response bodies or credentials.
+fn check_business_response(provider: &str, value: &Value) -> Result<(), String> {
+    if provider == "wpush" {
+        if value.get("code").and_then(Value::as_i64) != Some(0) {
+            return Err("服务端拒绝请求".into());
+        }
+        return Ok(());
+    }
+    if value
+        .get("errcode")
+        .and_then(Value::as_i64)
+        .is_some_and(|code| code != 0)
+        || value
+            .get("code")
+            .and_then(Value::as_i64)
+            .is_some_and(|code| code != 0 && code != 200)
+        || value
+            .get("retcode")
+            .and_then(Value::as_i64)
+            .is_some_and(|code| code != 0)
+        || value.get("success") == Some(&Value::Bool(false))
+        || value
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|status| status.eq_ignore_ascii_case("failed"))
+    {
+        return Err("服务端拒绝请求".into());
+    }
+    Ok(())
+}
+
+/// Computes HMAC-SHA256 for signed webhook payloads.
+fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    let mut normalized = [0u8; 64];
+    if key.len() > 64 {
+        normalized[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        normalized[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Vec::with_capacity(64 + message.len());
+    let mut outer = Vec::with_capacity(96);
+    for byte in normalized {
+        inner.push(byte ^ 0x36);
+        outer.push(byte ^ 0x5c);
+    }
+    inner.extend_from_slice(message);
+    outer.extend_from_slice(&Sha256::digest(inner));
+    Sha256::digest(outer).into()
+}
+
+/// Joins title and message using OnePush's standard message convention.
+fn format_message(title: &str, content: &str) -> String {
+    match (title.is_empty(), content.is_empty()) {
+        (false, false) => format!("{title}\n\n{content}"),
+        (false, true) => title.to_string(),
+        _ => content.to_string(),
+    }
+}
+
+/// Converts a JSON scalar into the query-string representation used by go-cqhttp.
+fn value_string(value: &Value) -> String {
+    value
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| value.to_string())
+}
+
+/// Sends a message over SMTP with optional implicit TLS or STARTTLS.
+fn deliver_smtp(config: &Value, title: &str, content: &str) -> Result<(), String> {
+    let host = config["host"].as_str().unwrap_or("");
+    let user = config["user"].as_str().unwrap_or("");
+    let password = config["password"].as_str().unwrap_or("");
+    let port = config["port"]
+        .as_u64()
+        .unwrap_or_else(|| if config["ssl"] == true { 465 } else { 25 }) as u16;
+    let ssl = config
+        .get("ssl")
+        .and_then(Value::as_bool)
+        .unwrap_or(port == 465);
+    let starttls = config
+        .get("starttls")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let sender = config
+        .get("From")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(user);
+    let recipients = config
+        .get("To")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(user);
+    let recipient_list = recipients
+        .split([',', ';'])
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .collect::<Vec<_>>();
+    let message = config.get("msg").and_then(Value::as_str).map(str::to_owned).unwrap_or_else(|| {
+        format!("From: {}\r\nTo: {}\r\nSubject: {}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{}\r\n",
+            safe_header(sender), safe_header(recipients), safe_header(config.get("subject").and_then(Value::as_str).unwrap_or(title)), content.replace('\n', "\r\n"))
+    });
+    let tcp = TcpStream::connect((host, port)).map_err(|_| "SMTP 连接失败".to_string())?;
+    tcp.set_read_timeout(Some(Duration::from_secs(15)))
+        .map_err(|_| "SMTP 连接失败".to_string())?;
+    tcp.set_write_timeout(Some(Duration::from_secs(15)))
+        .map_err(|_| "SMTP 连接失败".to_string())?;
+    let connector = TlsConnector::new().map_err(|_| "SMTP TLS 初始化失败".to_string())?;
+    if ssl {
+        let tls = connector
+            .connect(host, tcp)
+            .map_err(|_| "SMTP TLS 握手失败".to_string())?;
+        smtp_session(
+            &mut BufReader::new(tls),
+            user,
+            password,
+            sender,
+            &recipient_list,
+            &message,
+            false,
+        )
+    } else if starttls {
+        let mut plain = BufReader::new(tcp);
+        smtp_expect(&mut plain, &[220])?;
+        smtp_command(&mut plain, &format!("EHLO {}", hostname()), &[250])?;
+        smtp_command(&mut plain, "STARTTLS", &[220])?;
+        let tcp = plain.into_inner();
+        let tls = connector
+            .connect(host, tcp)
+            .map_err(|_| "SMTP TLS 握手失败".to_string())?;
+        smtp_session(
+            &mut BufReader::new(tls),
+            user,
+            password,
+            sender,
+            &recipient_list,
+            &message,
+            true,
+        )
+    } else {
+        smtp_session(
+            &mut BufReader::new(tcp),
+            user,
+            password,
+            sender,
+            &recipient_list,
+            &message,
+            false,
+        )
+    }
+}
+
+/// Implements authenticated SMTP commands over either a plain or TLS stream.
+fn smtp_session<S: Read + Write>(
+    stream: &mut BufReader<S>,
+    user: &str,
+    password: &str,
+    sender: &str,
+    recipients: &[&str],
+    message: &str,
+    greeting_consumed: bool,
+) -> Result<(), String> {
+    if !greeting_consumed {
+        smtp_expect(stream, &[220])?;
+    }
+    smtp_command(stream, &format!("EHLO {}", hostname()), &[250])?;
+    smtp_command(stream, "AUTH LOGIN", &[334])?;
+    let engine = base64::engine::general_purpose::STANDARD;
+    smtp_command(stream, &engine.encode(user), &[334])?;
+    smtp_command(stream, &engine.encode(password), &[235])?;
+    smtp_command(
+        stream,
+        &format!("MAIL FROM:<{}>", safe_header(sender)),
+        &[250],
+    )?;
+    let mut accepted = false;
+    for recipient in recipients {
+        if smtp_command(
+            stream,
+            &format!("RCPT TO:<{}>", safe_header(recipient)),
+            &[250, 251],
+        )
+        .is_ok()
+        {
+            accepted = true;
+        }
+    }
+    if !accepted {
+        return Err("SMTP 收件人均被拒绝".into());
+    }
+    smtp_command(stream, "DATA", &[354])?;
+    let escaped = message
+        .replace("\r\n", "\n")
+        .replace("\n.", "\n..")
+        .replace('\n', "\r\n");
+    let data = format!("{}\r\n.\r\n", escaped.trim_end_matches(['\r', '\n']));
+    stream
+        .get_mut()
+        .write_all(data.as_bytes())
+        .map_err(|_| "SMTP 发送失败".to_string())?;
+    stream
+        .get_mut()
+        .flush()
+        .map_err(|_| "SMTP 发送失败".to_string())?;
+    smtp_expect(stream, &[250])?;
+    let _ = smtp_command(stream, "QUIT", &[221]);
+    Ok(())
+}
+
+/// Writes one SMTP command and checks the server's numeric response code.
+fn smtp_command<S: Read + Write>(
+    stream: &mut BufReader<S>,
+    command: &str,
+    expected: &[u16],
+) -> Result<(), String> {
+    stream
+        .get_mut()
+        .write_all(format!("{command}\r\n").as_bytes())
+        .map_err(|_| "SMTP 发送失败".to_string())?;
+    stream
+        .get_mut()
+        .flush()
+        .map_err(|_| "SMTP 发送失败".to_string())?;
+    smtp_expect(stream, expected)
+}
+
+/// Reads a complete SMTP response and validates its code without exposing server text.
+fn smtp_expect<S: Read>(stream: &mut BufReader<S>, expected: &[u16]) -> Result<(), String> {
+    let mut line = String::new();
+    let code = loop {
+        line.clear();
+        if stream
+            .read_line(&mut line)
+            .map_err(|_| "SMTP 响应读取失败".to_string())?
+            == 0
+        {
+            return Err("SMTP 响应中断".into());
+        }
+        let code = line
+            .get(..3)
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(0);
+        if line.as_bytes().get(3) != Some(&b'-') {
+            break code;
+        }
+    };
+    if expected.contains(&code) {
+        Ok(())
+    } else {
+        Err("SMTP 服务拒绝请求".into())
+    }
+}
+
+/// Removes line breaks from values placed in SMTP headers.
+fn safe_header(value: &str) -> String {
+    value.replace(['\r', '\n'], " ")
+}
+
+/// Returns the current system hostname for SMTP EHLO.
+fn hostname() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "localhost".into())
+}
+
+/// Parses common duration strings into a retry delay.
+fn parse_duration(s: &str) -> Option<Duration> {
+    let s = s.trim();
+    let split = s.find(|c: char| !c.is_ascii_digit())?;
+    let n = s[..split].parse::<u64>().ok()?;
+    match s[split..].trim() {
+        "s" | "sec" | "seconds" => Some(Duration::from_secs(n)),
+        "m" | "min" | "minutes" => Some(Duration::from_secs(n.checked_mul(60)?)),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        thread,
+    };
+
+    /// Starts a loopback HTTP server that captures one request and returns a fixed response.
+    fn local_server(status: &str, response_body: &str) -> (String, thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let status = status.to_string();
+        let response_body = response_body.to_string();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0; 8192];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            write!(
+                stream,
+                "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status,
+                response_body.len(),
+                response_body
+            )
+            .unwrap();
+            req
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    /// Starts a local HTTP server that returns a token response followed by an API response.
+    fn local_two_response_server() -> (String, thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let mut captured = Vec::new();
+            for body in [
+                r#"{"errcode":0,"access_token":"loopback-token"}"#,
+                r#"{"errcode":0}"#,
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0; 8192];
+                let n = stream.read(&mut buf).unwrap();
+                captured.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
+            }
+            captured
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    /// Starts a minimal local SMTP server that accepts AUTH LOGIN and one message.
+    fn local_smtp_server() -> (u16, thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut message = String::new();
+            let mut receiving_body = false;
+            reader.get_mut().write_all(b"220 local smtp\r\n").unwrap();
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                let command = line.trim_end().to_string();
+                if receiving_body && command != "." {
+                    message.push_str(&line);
+                    continue;
+                }
+                let reply = if command.starts_with("EHLO") {
+                    "250-local\r\n250 AUTH LOGIN\r\n"
+                } else if command == "AUTH LOGIN" {
+                    "334 user\r\n"
+                } else if command == base64::engine::general_purpose::STANDARD.encode("local-user")
+                {
+                    "334 password\r\n"
+                } else if command
+                    == base64::engine::general_purpose::STANDARD.encode("local-password")
+                {
+                    "235 authenticated\r\n"
+                } else if command.starts_with("MAIL FROM:") || command.starts_with("RCPT TO:") {
+                    "250 accepted\r\n"
+                } else if command == "DATA" {
+                    receiving_body = true;
+                    "354 continue\r\n"
+                } else if command == "." {
+                    receiving_body = false;
+                    "250 queued\r\n"
+                } else if command == "QUIT" {
+                    "221 bye\r\n"
+                } else {
+                    "250 ok\r\n"
+                };
+                if command != "." && command != "QUIT" && !command.starts_with("EHLO") {
+                    message.push_str(&line);
+                }
+                reader.get_mut().write_all(reply.as_bytes()).unwrap();
+                if command == "QUIT" {
+                    break;
+                }
+            }
+            message
+        });
+        (port, handle)
+    }
+
+    /// Confirms rendered content reaches a local custom endpoint.
+    #[test]
+    fn custom_provider_posts_rendered_body_to_localhost() {
+        let (url, handle) = local_server("200 OK", "{}");
+        let cfg = json!({"push":{"templates":{"done":{"title":"Hello {process_name}","content":"Ended"}},"push_channel_settings":{"channels":[{"provider":"custom","url":url,"method":"POST"}]},"retry":{"max_count":1}}});
+        send(&cfg, "done", &json!({"process_name":"demo.exe"})).unwrap();
+        let req = handle.join().unwrap();
+        assert!(req.contains("Hello demo.exe"));
+        assert!(req.contains("Ended"));
+    }
+
     /// Keeps credentials out of transport error text.
     #[test]
     fn validation_rejects_missing_fields_and_unknown_channels() {
@@ -245,5 +1023,101 @@ mod tests {
                 .iter()
                 .all(|entry| supported(entry["provider"].as_str().unwrap()))
         );
+    }
+
+    /// Rejects an HTTP 200 business failure without exposing the response body.
+    #[test]
+    fn http_business_failure_is_safe_and_not_reported_as_success() {
+        let (url, handle) =
+            local_server("200 OK", r#"{"errcode":400,"errmsg":"credential-secret"}"#);
+        let cfg = json!({"push":{"templates":{"done":{"title":"T","content":"C"}},"push_channel_settings":{"channels":[{"provider":"custom","url":url}]},"retry":{"max_count":1}}});
+        let error = send(&cfg, "done", &json!({})).unwrap_err();
+        assert!(error.contains("服务端拒绝请求"));
+        assert!(!error.contains("credential-secret"));
+        let _request = handle.join().unwrap();
+    }
+
+    /// Delivers webhook providers to loopback servers and checks their JSON payloads.
+    #[test]
+    fn webhook_providers_send_to_local_http_receivers() {
+        for (provider, field_name, expected) in [
+            ("dingtalk", "webhook", "markdown"),
+            ("discord", "webhook", "embeds"),
+            ("lark", "webhook", "msg_type"),
+            ("wechatworkbot", "key", "markdown"),
+        ] {
+            let (url, handle) = local_server("200 OK", "{}");
+            let mut channel = Map::new();
+            channel.insert("provider".into(), json!(provider));
+            channel.insert(field_name.into(), json!(url));
+            channel.insert("markdown".into(), json!(true));
+            let config = json!({
+                "push": {
+                    "templates": {"done": {"title":"Loopback", "content":"Local only"}},
+                    "push_channel_settings": {"channels":[Value::Object(channel)]},
+                    "retry": {"max_count":1}
+                }
+            });
+            send(&config, "done", &json!({})).unwrap();
+            let request = handle.join().unwrap();
+            assert!(
+                request.contains(expected),
+                "{provider} payload missing {expected}"
+            );
+            assert!(request.contains("Local only"));
+        }
+    }
+
+    /// Uses only loopback requests for go-cqhttp and the two-step WeCom API.
+    #[test]
+    fn gocqhttp_and_wecom_app_use_local_http_endpoints() {
+        let (url, handle) = local_server("200 OK", r#"{"status":"ok","retcode":0}"#);
+        let config = json!({"push":{"templates":{"done":{"title":"Title","content":"Body"}},"push_channel_settings":{"channels":[{"provider":"gocqhttp","endpoint":url,"token":"local-token","user_id":7}]},"retry":{"max_count":1}}});
+        send(&config, "done", &json!({})).unwrap();
+        let request = handle.join().unwrap();
+        assert!(request.starts_with("GET /send_msg?"));
+        assert!(request.contains("access_token=local-token"));
+        assert!(request.contains("message=Title"));
+
+        let (url, handle) = local_two_response_server();
+        let config = json!({"push":{"templates":{"done":{"title":"Title","content":"Body"}},"push_channel_settings":{"channels":[{"provider":"wechatworkapp","corpid":"local-corp","corpsecret":"local-secret","agentid":12,"custom_url":url}]},"retry":{"max_count":1}}});
+        send(&config, "done", &json!({})).unwrap();
+        let requests = handle.join().unwrap();
+        assert!(
+            requests[0].contains("/cgi-bin/gettoken?corpid=local-corp&corpsecret=local-secret")
+        );
+        assert!(requests[1].contains("access_token=loopback-token"));
+        assert!(requests[1].contains("\"agentid\":12"));
+    }
+
+    /// Sends SMTP through a local server and checks message and login handling.
+    #[test]
+    fn smtp_sends_authenticated_message_to_local_server() {
+        let (port, handle) = local_smtp_server();
+        let config = json!({"push":{"templates":{"done":{"title":"Mail title","content":"Mail body"}},"push_channel_settings":{"channels":[{"provider":"smtp","host":"127.0.0.1","port":port,"ssl":false,"user":"local-user","password":"local-password","To":"recipient@example.invalid"}]},"retry":{"max_count":1}}});
+        send(&config, "done", &json!({})).unwrap();
+        let message = handle.join().unwrap();
+        assert!(message.contains("MAIL FROM:<local-user>"));
+        assert!(message.contains("RCPT TO:<recipient@example.invalid>"));
+        assert!(message.contains("Subject: Mail title"));
+        assert!(message.contains("Mail body"));
+    }
+
+    /// Includes signatures whenever signed webhook fields are configured.
+    #[test]
+    fn dingtalk_and_lark_signatures_are_sent_to_loopback() {
+        let (url, handle) = local_server("200 OK", r#"{"errcode":0}"#);
+        let config = json!({"push":{"templates":{"done":{"title":"Title","content":"Body"}},"push_channel_settings":{"channels":[{"provider":"dingtalk","webhook":url,"secret":"local-secret"}]},"retry":{"max_count":1}}});
+        send(&config, "done", &json!({})).unwrap();
+        let request = handle.join().unwrap();
+        assert!(request.contains("timestamp="));
+        assert!(request.contains("sign="));
+
+        let (url, handle) = local_server("200 OK", r#"{"code":0}"#);
+        let config = json!({"push":{"templates":{"done":{"title":"Title","content":"Body"}},"push_channel_settings":{"channels":[{"provider":"lark","webhook":url,"sign":"local-secret"}]},"retry":{"max_count":1}}});
+        send(&config, "done", &json!({})).unwrap();
+        let request = handle.join().unwrap();
+        assert!(request.contains("\"timestamp\""));
+        assert!(request.contains("\"sign\""));
     }
 }
