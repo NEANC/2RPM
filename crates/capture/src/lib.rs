@@ -14,12 +14,26 @@ struct WindowTarget {
     versioned: bool,
 }
 
+/// 找出标题中可能是版本标记的起点。
+fn window_marker_positions(text: &str) -> Vec<usize> {
+    text.match_indices("@{")
+        .filter_map(|(position, _)| {
+            let candidate = text[position + 2..].trim_start();
+            candidate
+                .get(..7)
+                .filter(|word| word.eq_ignore_ascii_case("version"))
+                .map(|_| position)
+        })
+        .collect()
+}
+
 /// 解析可选的尾随窗口版本标记，拒绝位置错误或重复标记。
 fn parse_window_target(text: &str) -> Result<WindowTarget, String> {
     if text.trim().is_empty() {
         return Err("窗口目标无效".into());
     }
-    let Some(position) = text.find("@{") else {
+    let candidates = window_marker_positions(text);
+    let Some(position) = candidates.first().copied() else {
         return Ok(WindowTarget {
             text: text.into(),
             base: text.into(),
@@ -27,7 +41,7 @@ fn parse_window_target(text: &str) -> Result<WindowTarget, String> {
         });
     };
     let marker = &text[position..];
-    if text[position + 2..].contains("@{")
+    if candidates.len() != 1
         || position == 0
         || text[..position].trim().is_empty()
         || !matches!(marker, "@{version}" | "@{VERSION}" | "@{Version}")
@@ -100,7 +114,7 @@ fn valid_window_suffix(suffix: &str) -> bool {
 
 /// 检测 ADB 标识符中疑似窗口版本标记的输入。
 fn has_window_marker_candidate(text: &str) -> bool {
-    text.to_ascii_lowercase().contains("@{version")
+    !window_marker_positions(text).is_empty()
 }
 
 /// 将降序且不重复的期限表达式解析为经过秒数。
@@ -911,12 +925,40 @@ fn parse_inline_hosts(text: &str) -> Result<Vec<Value>, String> {
     let mut brackets = 0i32;
     let mut quote = None;
     let chars: Vec<char> = text.chars().collect();
-    for (index, ch) in chars.iter().copied().enumerate() {
+    let mut index = 0usize;
+    while index < chars.len() {
+        let ch = chars[index];
         if let Some(mark) = quote {
+            if ch == '\\' && mark == '"' {
+                if index + 1 >= chars.len() {
+                    return Err("--upload YAML 语法无效".into());
+                }
+                index += 2;
+                continue;
+            }
+            if ch == '\'' && mark == '\'' && chars.get(index + 1) == Some(&'\'') {
+                index += 2;
+                continue;
+            }
             if ch == mark {
                 quote = None;
-            } else if ch == '\\' && mark == '"' {
-                continue;
+            }
+            index += 1;
+            continue;
+        }
+        if ch == '#'
+            && (index == 0
+                || chars[index - 1].is_whitespace()
+                || matches!(chars[index - 1], '{' | '[' | ',' | ':'))
+        {
+            index += 1;
+            while index < chars.len()
+                && !matches!(
+                    chars[index],
+                    '\r' | '\n' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+                )
+            {
+                index += 1;
             }
             continue;
         }
@@ -943,6 +985,7 @@ fn parse_inline_hosts(text: &str) -> Result<Vec<Value>, String> {
             }
             _ => (),
         }
+        index += 1;
     }
     if quote.is_some() || braces != 0 || brackets != 0 {
         return Err("--upload YAML 语法无效".into());
@@ -1595,6 +1638,8 @@ mod tests {
         let exact = parse_window_target("Game").unwrap();
         assert!(matches_window_title(&exact, "Game"));
         assert!(!matches_window_title(&exact, "game"));
+        assert!(parse_window_target("Game @{other}").is_ok());
+        assert!(parse_window_target("Game@{ VERSION }").is_err());
         assert!(parse_window_target("Game@{version} extra").is_err());
         assert!(parse_window_target("Game@{version} @{version}").is_err());
     }
@@ -1824,6 +1869,19 @@ mod tests {
         assert_eq!(url, "https://img.invalid/a.png");
         assert_eq!(tried, vec![json!("catbox"), json!("beeimg")]);
         assert!(parse_inline_hosts("provider: bogus").is_err());
+    }
+
+    /// --upload 顶层分隔器保留引号内分号、转义引号和注释内容。
+    #[test]
+    fn inline_upload_respects_yaml_quoted_values_and_comments() {
+        let hosts = parse_inline_hosts(
+            r#"provider: catbox, token: "a\\;b"; provider: beeimg # ; ignored
+        "#,
+        )
+        .unwrap();
+        assert_eq!(hosts.len(), 2);
+        assert_eq!(hosts[0]["token"], "a\\;b");
+        assert_eq!(hosts[1]["provider"], "beeimg");
     }
 
     /// 本地合成图片覆盖多格式和默认目录，连续运行不得覆盖旧图。
