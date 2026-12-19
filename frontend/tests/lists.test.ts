@@ -409,6 +409,20 @@ describe('稳定列表', () => {
     expect(edits[0].raw).toBe('10.0.0.2:6666')
   })
 
+  it('ADB 地址组合结束后保留端口且可继续保存', async () => {
+    const { wrapper, calls } = await mountApp({ state: makeState() })
+    await openPage(wrapper, 'screenshot')
+    const address = wrapper.find('input[data-field="push.screenshot.targets[tgt2].target"]')
+    await address.trigger('compositionstart')
+    await address.setValue('device')
+    await address.trigger('compositionend')
+    await settle()
+    expect(editCalls(calls).at(-1)?.raw).toBe('device:5555')
+    await wrapper.find('[data-action="save"]').trigger('click')
+    await settle()
+    expect(calls.at(-1)).toMatchObject({ name: 'save' })
+  })
+
   it('非法端口不改变草稿且回写当前端口', async () => {
     const { wrapper, calls } = await mountApp({ state: makeState() })
     await openPage(wrapper, 'screenshot')

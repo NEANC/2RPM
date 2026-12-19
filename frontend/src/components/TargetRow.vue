@@ -118,19 +118,21 @@ function onWindowCompositionEnd(event: CompositionEvent): void {
   targetDraft.endComposition((event.target as HTMLInputElement).value)
 }
 
-function onAddressInput(event: Event): void {
+/** 粘贴完整地址时按整体写入，单独修改地址时保留原端口。 */
+function addressValue(event: Event): string {
   const value = (event.target as HTMLInputElement).value
-  // 粘贴完整地址时按整体写入，避免二次拼接端口。
-  if (ADB_TARGET.test(value)) {
-    targetDraft.setInput(value)
-    return
-  }
   const parts = adb.value
-  targetDraft.setInput(parts === null ? value : `${value}:${parts.port}`)
+  return parts === null || ADB_TARGET.test(value) ? value : value + ':' + parts.port
 }
 
+/** 普通输入与组合结束共用地址拼接规则。 */
+function onAddressInput(event: Event): void {
+  targetDraft.setInput(addressValue(event))
+}
+
+/** 结束全局输入法状态后提交完整目标。 */
 function onAddressCompositionEnd(event: CompositionEvent): void {
-  onAddressInput(event)
+  targetDraft.endComposition(addressValue(event))
 }
 
 function onPortInput(event: Event): void {
@@ -250,6 +252,7 @@ function clearTarget(): void {
             :disabled="adb === null"
             aria-label="端口"
             @input="onPortInput"
+            @blur="incompletePort = null"
           />
           <div class="stepper-arrows">
             <button
@@ -277,6 +280,7 @@ function clearTarget(): void {
           </div>
         </div>
       </div>
+      <p v-if="incompletePort !== null" class="field-hint">请输入端口，离开输入框将恢复原值。</p>
       <p v-if="adb === null" class="field-hint">
         当前目标无法拆分端口，编辑地址时将原样保存。
       </p>
@@ -291,6 +295,7 @@ function clearTarget(): void {
             type="text"
             :data-field="targetKey"
             :value="targetText"
+            aria-label="窗口标题"
             placeholder="窗口标题，可搜索"
             @input="onWindowInput"
             @compositionstart="targetDraft.beginComposition"
