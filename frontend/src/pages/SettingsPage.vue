@@ -42,6 +42,7 @@ interface UpdateErrorView {
 }
 
 interface UpdateView {
+  package_kind?: 'installed' | 'portable' | null
   check_enabled?: boolean
   install_enabled?: boolean
   generation: number
@@ -81,7 +82,10 @@ const CANCELLABLE_PHASES = [
 ]
 
 const UPDATE_MESSAGES: Record<string, string> = {
-  busy: '更新操作进行中，请稍后再试。',
+  busy: '请先完成当前操作或结束测试，再继续更新。',
+  package_busy: '请先关闭同一目录下正在运行的 CLI 和其他配置窗口，再确认安装。',
+  unsaved_changes: '请先保存或放弃配置修改，再确认安装。',
+  conflict: '磁盘配置已改变，请先处理冲突。',
   stale_generation: '更新状态已变化，请重新检查。',
   no_candidate: '所选组件没有可用更新。',
   invalid_command: '操作无效，请重试。',
@@ -137,6 +141,7 @@ const updateError = computed(() => update.value?.error ?? null)
 const installFailed = computed(() => INSTALL_FAILURE_CODES.includes(
   updateError.value?.code ?? ''))
 
+const bundled = computed(() => Boolean(update.value?.package_kind))
 const checkEnabled = computed(() => update.value?.check_enabled !== false)
 const canCheck = computed(() => checkEnabled.value && !BUSY_PHASES.includes(updatePhase.value)
   && !installFailed.value)
@@ -153,7 +158,8 @@ const hasCandidate = computed(() => COMPONENT_NAMES.some(
 const canPrepare = computed(() => installEnabled.value && updatePhase.value === 'available'
   && selectedList.value.length > 0
   && !installFailed.value)
-const canConfirm = computed(() => installEnabled.value && updatePhase.value === 'confirming'
+const canConfirm = computed(() => installEnabled.value
+  && updatePhase.value === (bundled.value ? 'ready' : 'confirming')
   && Boolean(update.value?.plan_id)
   && !installFailed.value)
 
@@ -190,7 +196,9 @@ function componentView(name: ComponentName): UpdateComponentView {
   return value ?? { current: null, candidate: null }
 }
 
+/** 进度来自单个完整包，版本列表仍分别标识两端。 */
 function componentLabel(name: string): string {
+  if (name === 'bundle') return '完整应用'
   return name === 'cli' ? 'CLI' : 'GUI'
 }
 
@@ -348,6 +356,10 @@ useFieldFocus({ page: 'settings', root })
     </section>
     <section class="card">
       <h2 class="card-title">更新</h2>
+      <p v-if="bundled" class="hint">
+        {{ update?.package_kind === 'portable' ? '便携版' : '安装版' }} · GUI 和 CLI 将一起更新。
+        下载和校验完成后，请保存配置并关闭正在运行的 CLI，再确认安装。
+      </p>
       <p v-if="!checkEnabled" class="hint">此版本暂不支持应用内更新。请前往发布页查看新版本。</p>
       <p v-else-if="!installEnabled" class="hint">自动安装未启用。可在发布页下载所需版本。</p>
       <label v-if="checkEnabled" class="switch-row">
@@ -377,7 +389,7 @@ useFieldFocus({ page: 'settings', root })
         <input
           class="switch"
           type="checkbox"
-          v-if="installEnabled"
+          v-if="installEnabled && !bundled"
           :data-update-component="name"
           :disabled="!canSelect || componentView(name).candidate === null"
           :checked="selected[name]"
@@ -416,7 +428,7 @@ useFieldFocus({ page: 'settings', root })
           :disabled="!canPrepare"
           @click="onPrepare"
         >
-          准备更新
+          {{ bundled ? '下载更新' : '准备更新' }}
         </button>
         <button
           class="button"
@@ -426,7 +438,7 @@ useFieldFocus({ page: 'settings', root })
           :disabled="!canConfirm"
           @click="onConfirm"
         >
-          确认更新
+          {{ bundled ? '确认安装' : '确认更新' }}
         </button>
         <button
           class="button button-secondary"
@@ -445,7 +457,7 @@ useFieldFocus({ page: 'settings', root })
           正在复核候选…
         </p>
         <p v-else-if="updatePhase === 'cancelling'" class="hint">
-          正在取消…
+          正在取消，传输结束后将丢弃本次安装计划。
         </p>
         <p
           v-else-if="updatePhase === 'installing'"
@@ -483,7 +495,8 @@ useFieldFocus({ page: 'settings', root })
           下载完成，等待安装
         </p>
         <p v-else-if="updatePhase === 'available'" class="hint">
-          {{ !hasCandidate ? '未发现可用更新。' : installEnabled
+          {{ !hasCandidate ? '未发现可用更新。' : bundled
+            ? '新版本可用。点击“下载更新”获取完整应用。' : installEnabled
             ? '选择要更新的组件后生成确认摘要。' : '发现可用更新，请按上方版本信息手动更新。' }}
         </p>
       </div>
@@ -501,7 +514,12 @@ useFieldFocus({ page: 'settings', root })
             → {{ item.candidate ?? '未知' }}
           </li>
         </ul>
-        <p class="hint">
+        <p v-if="bundled" class="hint">
+          {{ confirmation.restart_gui
+            ? '确认安装后将关闭配置窗口，更新完成后重新打开。'
+            : '确认安装后将关闭配置窗口，更新完成后请手动打开。' }}
+        </p>
+        <p v-else class="hint">
           {{ confirmation.restart_gui
             ? '确认后下载更新，安装完成后重新启动界面。'
             : '确认后下载更新，安装前需关闭程序。' }}

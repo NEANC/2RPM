@@ -193,6 +193,37 @@ describe('设置页', () => {
       .toEqual({ allow_prerelease: true })
   })
 
+  it.each([['portable', '便携版'], ['installed', '安装版']])(
+    '%s 只下载整包，下载完成后才允许确认安装', async (kind, label) => {
+      const components = {
+        gui: { current: '5.0.0', candidate: '5.0.1' },
+        cli: { current: '5.0.0', candidate: '5.0.1' },
+      }
+      const base = { package_kind: kind, generation: 3, components }
+      const { wrapper, calls } = await mountApp({
+        state: makeState({ update: makeUpdate({ ...base, phase: 'available' }) }),
+        onAction: command => command.type === 'action' && command.name === 'prepare_update'
+          ? { update: makeUpdate({ ...base, plan_id: 'bundle-3', phase: 'ready', cancellable: true }) }
+          : null,
+      })
+      const page = wrapper.find('[data-page-root="settings"]')
+      expect(page.text()).toContain(label)
+      expect(page.find('[data-update-component]').exists()).toBe(false)
+      const confirm = page.find('[data-update="confirm"]')
+      expect(confirm.attributes('disabled')).toBeDefined()
+      await page.find('[data-update="prepare"]').trigger('click')
+      await settle()
+      expect(namedActions(calls, 'prepare_update').at(-1)?.payload).toEqual({
+        generation: 3, components: ['gui', 'cli'], restart_gui: true,
+      })
+      expect(confirm.attributes('disabled')).toBeUndefined()
+      await confirm.trigger('click')
+      await settle()
+      expect(namedActions(calls, 'confirm_update').at(-1)?.payload)
+        .toEqual({ generation: 3, plan_id: 'bundle-3' })
+    },
+  )
+
   it('宿主未提供更新检查时只展示发布页入口', async () => {
     const { wrapper } = await mountApp({ state: makeState({
       update: makeUpdate({ install_enabled: false, check_enabled: false }),
