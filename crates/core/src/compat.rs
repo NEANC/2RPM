@@ -4,10 +4,10 @@ use serde_json::{Map, Value, json};
 
 /// 在运行时副本中归一化旧通道格式和可恢复的数值文本。
 pub(super) fn normalize_effective(config: &mut Value) {
-    if let Some(raw) = config.pointer_mut("/push/push_channel_settings/channels") {
-        if let Some(channels) = parse_channels(raw) {
-            *raw = Value::Array(channels);
-        }
+    if let Some(raw) = config.pointer_mut("/push/push_channel_settings/channels")
+        && let Some(channels) = parse_channels(raw)
+    {
+        *raw = Value::Array(channels);
     }
     normalize_numeric_values(config);
 }
@@ -21,21 +21,23 @@ fn parse_channels(raw: &Value) -> Option<Vec<Value>> {
         let text = strip_quotes(text);
         let mut channels = Vec::new();
         for fragment in text.split(';').map(str::trim).filter(|s| !s.is_empty()) {
-            if fragment.starts_with('{') && fragment.ends_with('}') {
-                if let Some(channel) = channel_from_flow_map(&fragment[1..fragment.len() - 1]) {
-                    channels.push(channel);
-                    continue;
-                }
+            if fragment.starts_with('{')
+                && fragment.ends_with('}')
+                && let Some(channel) = channel_from_flow_map(&fragment[1..fragment.len() - 1])
+            {
+                channels.push(channel);
+                continue;
             }
             let value = oneyaml::from_str::<Value>(fragment).unwrap_or_else(|_| json!(fragment));
             channels.push(channel_from_value(&value)?);
         }
         return Some(channels);
     }
-    if let Some(list) = raw.as_array() {
-        if !list.is_empty() && list.iter().all(Value::is_object) {
-            return list.iter().map(channel_from_value).collect();
-        }
+    if let Some(list) = raw.as_array()
+        && !list.is_empty()
+        && list.iter().all(Value::is_object)
+    {
+        return list.iter().map(channel_from_value).collect();
     }
     Some(channel_from_value(raw).into_iter().collect())
 }
@@ -171,12 +173,11 @@ fn channel_from_items(items: Vec<(String, Value)>) -> Option<Value> {
         "pushdeer" => Some(("key", "pushkey")),
         _ => None,
     };
-    if let Some((old, new)) = alias {
-        if !named.contains_key(new) {
-            if let Some(value) = named.remove(old) {
-                named.insert(new.to_owned(), value);
-            }
-        }
+    if let Some((old, new)) = alias
+        && !named.contains_key(new)
+        && let Some(value) = named.remove(old)
+    {
+        named.insert(new.to_owned(), value);
     }
     let mut channel = Map::new();
     channel.insert("provider".into(), Value::String(provider));
@@ -301,10 +302,10 @@ fn normalize_numeric_values(config: &mut Value) {
         ("/log/max_log_files", "integer"),
         ("/log/retention_days", "integer"),
     ] {
-        if let Some(value) = config.pointer_mut(path) {
-            if let Some(normalized) = normalize_number(value, kind) {
-                *value = normalized;
-            }
+        if let Some(value) = config.pointer_mut(path)
+            && let Some(normalized) = normalize_number(value, kind)
+        {
+            *value = normalized;
         }
     }
 }
