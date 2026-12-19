@@ -229,7 +229,7 @@ async function runPreview(): Promise<void> {
         @compositionend="contentDraft.endComposition"
       />
       <div class="variable-bar">
-        <select v-model="selectedVariable" class="control" data-variable-select>
+        <select v-model="selectedVariable" aria-label="消息变量" class="control" data-variable-select>
           <option value="">选择变量</option>
           <option
             v-for="entry in variableOptions"

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ModalDialog from './ModalDialog.vue'
 import { computed, onMounted, ref } from 'vue'
 
 import { BridgeError, type BridgeClient } from '../bridge/client'
@@ -151,11 +152,12 @@ async function restore(): Promise<boolean> {
   if (!current.active && current.result === null) {
     return false
   }
-  dismissedRequestId.value = null
   const reply = await props.client.runAction('show_result')
   if (reply.status !== 'ok') {
-    return false
+    message.value = '无法打开之前的测试结果，请稍后重试。'
+    return true
   }
+  dismissedRequestId.value = null
   closeTest()
   return true
 }
@@ -171,11 +173,9 @@ async function begin(): Promise<void> {
     }
     return
   }
-  if (await restore()) {
-    return
-  }
   message.value = ''
   try {
+    if (await restore()) return
     const reply = await props.client.runAction('prepare_test', {
       kind: props.kind,
     })
@@ -270,9 +270,14 @@ async function cancel(): Promise<void> {
       && current.kind === props.kind
       && current.transaction_id === preparationId) {
     try {
-      await props.client.runAction('cancel_test', {
+      const reply = await props.client.runAction('cancel_test', {
         transaction_id: preparationId,
       })
+      if (reply.status !== 'ok' && test.value?.transaction_id === preparationId) {
+        message.value = '取消失败，请稍后重试'
+        cancelling = false
+        return
+      }
     } catch {
       message.value = '取消失败，请稍后重试'
       cancelling = false
@@ -286,129 +291,122 @@ const view = computed<TestView | null>(() => test.value)
 </script>
 
 <template>
-  <div class="modal-backdrop">
-    <div
-      class="modal test-dialog"
-      role="dialog"
-      aria-modal="true"
-      :aria-label="title"
-      :data-test-dialog="kind"
-    >
-      <div class="modal-head">
-        <h2 class="modal-title">{{ title }}</h2>
+  <ModalDialog class="test-dialog" :aria-label="title"
+      :data-test-dialog="kind" @dismiss="cancel">
+    <div class="modal-head">
+      <h2 class="modal-title">{{ title }}</h2>
+      <button
+        class="icon-button"
+        type="button"
+        data-test-cancel
+        title="关闭"
+        aria-label="关闭"
+        @click="cancel"
+      >
+        ×
+      </button>
+    </div>
+
+    <template v-if="awaitingParameters && kind === 'capture'">
+      <div class="segment" data-test-source-group>
         <button
-          class="icon-button"
+          class="segment-button"
+          :class="{ active: source === 'window' }"
           type="button"
-          data-test-cancel
-          title="关闭"
-          aria-label="关闭"
-          @click="cancel"
+          data-test-source="window"
+          @click="source = 'window'"
         >
-          ×
+          窗口
+        </button>
+        <button
+          class="segment-button"
+          :class="{ active: source === 'adb' }"
+          type="button"
+          data-test-source="adb"
+          @click="source = 'adb'"
+        >
+          ADB
         </button>
       </div>
+      <label class="field">
+        <span class="field-label">{{ sourcePrompt }}</span>
+        <input
+          v-model="target"
+          class="control"
+          type="text"
+          data-test-target
+        >
+      </label>
+    </template>
 
-      <template v-if="awaitingParameters && kind === 'capture'">
-        <div class="segment" data-test-source-group>
-          <button
-            class="segment-button"
-            :class="{ active: source === 'window' }"
-            type="button"
-            data-test-source="window"
-            @click="source = 'window'"
-          >
-            窗口
-          </button>
-          <button
-            class="segment-button"
-            :class="{ active: source === 'adb' }"
-            type="button"
-            data-test-source="adb"
-            @click="source = 'adb'"
-          >
-            ADB
-          </button>
-        </div>
-        <label class="field">
-          <span class="field-label">{{ sourcePrompt }}</span>
+    <template v-else-if="awaitingParameters && kind === 'upload'">
+      <p class="modal-message">选择单个图床与本地 PNG/JPG/JPEG 图片。</p>
+      <div class="test-host-list">
+        <label
+          v-for="(itemId, index) in imageHostIds"
+          :key="itemId"
+          class="test-host-option"
+        >
           <input
-            v-model="target"
-            class="control"
-            type="text"
-            data-test-target
+            v-model="hostId"
+            class="test-host-radio"
+            type="radio"
+            :value="itemId"
+            :data-test-host="itemId"
           >
+          <span>{{ hostLabel(itemId, index) }}</span>
         </label>
-      </template>
-
-      <template v-else-if="awaitingParameters && kind === 'upload'">
-        <p class="modal-message">选择单个图床与本地 PNG/JPG/JPEG 图片。</p>
-        <div class="test-host-list">
-          <label
-            v-for="(itemId, index) in imageHostIds"
-            :key="itemId"
-            class="test-host-option"
-          >
-            <input
-              v-model="hostId"
-              class="test-host-radio"
-              type="radio"
-              :value="itemId"
-              :data-test-host="itemId"
-            >
-            <span>{{ hostLabel(itemId, index) }}</span>
-          </label>
-          <p v-if="imageHostIds.length === 0" class="hint">
-            尚未添加图床，请先在截图设置中添加。
-          </p>
-        </div>
-        <div class="test-image-row" data-test-image>
-          <button
-            class="button button-secondary"
-            type="button"
-            data-test-image-button
-            @click="chooseImage"
-          >
-            选择图片
-          </button>
-          <span v-if="imageName !== ''" class="test-image-name">
-            {{ imageName }}
-          </span>
-        </div>
-      </template>
-
-      <template v-else-if="awaitingParameters && kind === 'notify'">
-        <p class="modal-message">
-          将向全部配置通道发送固定测试消息，无法撤回。
+        <p v-if="imageHostIds.length === 0" class="hint">
+          尚未添加图床，请先在截图设置中添加。
         </p>
-      </template>
-
-      <p v-else class="modal-message">{{ waitingText }}</p>
-
-      <p v-if="message" class="notice" role="status">{{ message }}</p>
-
-      <div class="modal-actions">
+      </div>
+      <div class="test-image-row" data-test-image>
         <button
           class="button button-secondary"
           type="button"
-          data-test-cancel
-          @click="cancel"
+          data-test-image-button
+          @click="chooseImage"
         >
-          取消
+          选择图片
         </button>
-        <button
-          v-if="awaitingParameters"
-          class="button"
-          type="button"
-          data-test-start
-          :disabled="startDisabled"
-          @click="start"
-        >
-          开始测试
-        </button>
+        <span v-if="imageName !== ''" class="test-image-name">
+          {{ imageName }}
+        </span>
       </div>
-      <p v-if="!ownPreparation && view !== null" class="hint">
-        测试状态已变化，请关闭后重试。
+    </template>
+
+    <template v-else-if="awaitingParameters && kind === 'notify'">
+      <p class="modal-message">
+        将向全部配置通道发送固定测试消息，无法撤回。
       </p>
+    </template>
+
+    <p v-else class="modal-message">{{ waitingText }}</p>
+
+    <p v-if="message" class="notice" role="status">{{ message }}</p>
+
+    <div class="modal-actions">
+      <button
+        class="button button-secondary"
+        type="button"
+        data-test-cancel
+        @click="cancel"
+      >
+        取消
+      </button>
+      <button
+        v-if="awaitingParameters"
+        class="button"
+        type="button"
+        data-test-start
+        :disabled="startDisabled"
+        @click="start"
+      >
+        开始测试
+      </button>
     </div>
-  </div>
+    <p v-if="!ownPreparation && view !== null" class="hint">
+      测试状态已变化，请关闭后重试。
+    </p>
+  </ModalDialog>
 </template>

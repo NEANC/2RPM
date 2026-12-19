@@ -159,6 +159,7 @@ function asTestView(
     transaction_id: typeof value.transaction_id === 'string'
       ? value.transaction_id
       : null,
+    path: typeof value.path === 'string' ? value.path : null,
     phase: typeof value.phase === 'string' ? value.phase : null,
     options: Array.isArray(value.options)
       ? value.options.filter(
@@ -272,7 +273,7 @@ const testTransaction = computed<TransactionView | null>(() => {
     choice: null,
     expected_fingerprint: null,
     options: [...current.options],
-    path: null,
+    path: current.path ?? null,
   }
 })
 

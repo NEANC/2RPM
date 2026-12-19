@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ModalDialog from './ModalDialog.vue'
 import { computed, ref, watch } from 'vue'
 
 import type { BridgeClient } from '../bridge/client'
@@ -24,6 +25,7 @@ const STATUS_LABELS: Record<string, string> = {
 const previewSrc = ref<string | null>(null)
 const previewFailed = ref(false)
 const retryPending = ref(false)
+const message = ref('')
 
 const result = computed(() => props.view.result)
 const running = computed(
@@ -95,9 +97,15 @@ function channelStatus(status: string): string {
 
 /** 运行中请求取消当前测试。 */
 async function cancelTest(): Promise<void> {
-  await props.client.runAction('cancel_test', {
-    active_request_id: props.view.request_id,
-  })
+  message.value = ''
+  try {
+    const reply = await props.client.runAction('cancel_test', {
+      active_request_id: props.view.request_id,
+    })
+    if (reply.status !== 'ok') message.value = '取消未完成，请检查测试状态。'
+  } catch {
+    message.value = '取消失败，请稍后重试。'
+  }
 }
 
 /** 回到选择弹窗重新确认参数，不复用旧选择。 */
@@ -109,14 +117,18 @@ async function retry(): Promise<void> {
   if (kind !== 'capture' && kind !== 'upload') {
     return
   }
+  message.value = ''
   retryPending.value = true
   try {
     const reply = await props.client.runAction('retry_test')
     if (reply.status !== 'ok') {
+      message.value = '无法重新测试，请检查当前配置。'
       return
     }
     dismissedRequestId.value = null
     openTest(kind)
+  } catch {
+    message.value = '无法重新测试，请稍后重试。'
   } finally {
     retryPending.value = false
   }
@@ -124,93 +136,88 @@ async function retry(): Promise<void> {
 </script>
 
 <template>
-  <div class="modal-backdrop">
-    <div
-      class="modal test-result"
-      role="dialog"
-      aria-modal="true"
-      aria-label="测试结果"
+  <ModalDialog class="test-result" aria-label="测试结果"
       data-test-result
-      :data-test-kind="view.kind ?? ''"
-    >
-      <div class="modal-head">
-        <h2 class="modal-title">测试结果</h2>
-        <button
-          class="icon-button"
-          type="button"
-          data-test-close
-          :disabled="retryPending"
-          title="关闭"
-          aria-label="关闭"
-          @click="emit('close')"
-        >
-          ×
-        </button>
-      </div>
-
-      <p class="modal-message" data-test-status>{{ statusText }}</p>
-
-      <template v-if="!running && result !== null">
-        <p v-if="stale" class="hint" data-test-stale>对应先前草稿</p>
-        <p v-if="result.problem !== ''" class="notice" data-test-problem>
-          {{ result.problem }}
-        </p>
-        <p v-if="result.solution !== ''" class="hint" data-test-solution>
-          解决方案：{{ result.solution }}
-        </p>
-        <p v-if="showUrl" class="summary-row" data-test-url>
-          <span>回调地址</span>
-          <span class="summary-value">{{ result.upload_url }}</span>
-        </p>
-        <img
-          v-if="previewSrc !== null"
-          class="test-preview"
-          data-test-preview
-          :src="previewSrc"
-          alt="测试截图"
-        >
-        <p v-else-if="previewFailed" class="hint">预览不可用</p>
-        <ul
-          v-if="result.channels.length > 0"
-          class="test-channels"
-        >
-          <li
-            v-for="(channel, index) in result.channels"
-            :key="`${channel.provider}-${index}`"
-            class="test-channel"
-            data-test-channel
-          >
-            <span class="test-channel-name">{{ channel.provider }}</span>
-            <span class="test-channel-status">
-              {{ channelStatus(channel.status) }}
-            </span>
-            <span v-if="channel.reason !== ''" class="test-channel-reason">
-              {{ channel.reason }}
-            </span>
-          </li>
-        </ul>
-      </template>
-
-      <div class="modal-actions">
-        <button
-          v-if="running"
-          class="button button-secondary"
-          type="button"
-          data-test-cancel
-          @click="cancelTest"
-        >
-          取消测试
-        </button>
-        <button
-          v-else-if="retryable"
-          class="button"
-          type="button"
-          data-test-retry
-          @click="retry"
-        >
-          重新测试
-        </button>
-      </div>
+      :data-test-kind="view.kind ?? ''" @dismiss="!retryPending && emit('close')">
+    <div class="modal-head">
+      <h2 class="modal-title">测试结果</h2>
+      <button
+        class="icon-button"
+        type="button"
+        data-test-close
+        :disabled="retryPending"
+        title="关闭"
+        aria-label="关闭"
+        @click="emit('close')"
+      >
+        ×
+      </button>
     </div>
-  </div>
+
+    <p class="modal-message" data-test-status>{{ statusText }}</p>
+
+    <template v-if="!running && result !== null">
+      <p v-if="stale" class="hint" data-test-stale>对应先前草稿</p>
+      <p v-if="result.problem !== ''" class="notice" data-test-problem>
+        {{ result.problem }}
+      </p>
+      <p v-if="result.solution !== ''" class="hint" data-test-solution>
+        解决方案：{{ result.solution }}
+      </p>
+      <p v-if="showUrl" class="summary-row" data-test-url>
+        <span>回调地址</span>
+        <span class="summary-value">{{ result.upload_url }}</span>
+      </p>
+      <img
+        v-if="previewSrc !== null"
+        class="test-preview"
+        data-test-preview
+        :src="previewSrc"
+        alt="测试截图"
+      >
+      <p v-else-if="previewFailed" class="hint">预览不可用</p>
+      <ul
+        v-if="result.channels.length > 0"
+        class="test-channels"
+      >
+        <li
+          v-for="(channel, index) in result.channels"
+          :key="`${channel.provider}-${index}`"
+          class="test-channel"
+          data-test-channel
+        >
+          <span class="test-channel-name">{{ channel.provider }}</span>
+          <span class="test-channel-status">
+            {{ channelStatus(channel.status) }}
+          </span>
+          <span v-if="channel.reason !== ''" class="test-channel-reason">
+            {{ channel.reason }}
+          </span>
+        </li>
+      </ul>
+    </template>
+
+    <p v-if="message" class="notice" role="alert">{{ message }}</p>
+    <div class="modal-actions">
+      <button
+        v-if="running"
+        class="button button-secondary"
+        type="button"
+        :disabled="view.stage === 'reaping'"
+        data-test-cancel
+        @click="cancelTest"
+      >
+        取消测试
+      </button>
+      <button
+        v-else-if="retryable"
+        class="button"
+        type="button"
+        data-test-retry
+        @click="retry"
+      >
+        重新测试
+      </button>
+    </div>
+  </ModalDialog>
 </template>

@@ -203,6 +203,9 @@ class TestService:
             'transaction_id': None if prep is None else prep.id,
             'phase': None if prep is None else prep.phase,
             'options': [] if prep is None else list(prep.options),
+            'path': (str(prep.target) if prep and prep.phase == AWAITING_PATH_CONFIRM
+                     else str(prep.path) if prep and prep.phase == AWAITING_OVERWRITE
+                     else None),
             'request_id': request_id,
             'result': copy.deepcopy(self._result),
             'visible': self._visible,

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ModalDialog from './ModalDialog.vue'
 import { computed } from 'vue'
 
 import type { TransactionView } from '../bridge/contracts'
@@ -27,6 +28,10 @@ const CHOICE_LABELS: Record<string, string> = {
 }
 
 const title = computed(() => {
+  if (props.transaction.phase === 'awaiting_overwrite') return '确认覆盖文件'
+  if (props.transaction.kind === 'open') return '打开配置'
+  if (props.transaction.kind === 'new') return '新建配置'
+  if (props.transaction.kind === 'save_as') return '另存为'
   if (props.transaction.kind === 'close') {
     return '退出确认'
   }
@@ -42,6 +47,15 @@ const title = computed(() => {
   return '确认'
 })
 
+const safeChoice = computed(() => props.transaction.options.includes('cancel')
+  ? 'cancel' : props.transaction.options.includes('defer') ? 'defer' : null)
+
+/** Esc 只允许取消或暂缓，不能默认同意覆盖或外发。 */
+function dismiss(): void {
+  if (safeChoice.value) emit('confirm', safeChoice.value)
+}
+
+/** 为退出动作明确标注操作结果。 */
 function labelFor(choice: string): string {
   if (props.transaction.kind === 'close') {
     if (choice === 'save') {
@@ -56,22 +70,26 @@ function labelFor(choice: string): string {
 </script>
 
 <template>
-  <div class="modal-backdrop">
-    <div class="modal" role="dialog" aria-modal="true" :aria-label="title">
-      <h2 class="modal-title">{{ title }}</h2>
-      <p class="modal-message">{{ message }}</p>
-      <p v-if="error" class="modal-message" role="alert">{{ error }}</p>
-      <div class="modal-actions">
-        <button
-          v-for="choice in transaction.options"
-          :key="choice"
-          class="button"
-          type="button"
-          @click="emit('confirm', choice)"
-        >
-          {{ labelFor(choice) }}
-        </button>
-      </div>
+  <ModalDialog :aria-label="title" @dismiss="dismiss">
+    <h2 class="modal-title">{{ title }}</h2>
+    <p class="modal-message">{{ message }}</p>
+    <p v-if="transaction.path" class="dialog-path">{{ transaction.path }}</p>
+    <p v-if="error" class="modal-message" role="alert">{{ error }}</p>
+    <div class="modal-actions">
+      <button
+        v-for="choice in transaction.options"
+        :key="choice"
+        class="button"
+        :class="{
+          'button-secondary': ['cancel', 'defer', 'save_as'].includes(choice),
+          'button-danger': ['discard', 'overwrite', 'reload', 'end_test'].includes(choice),
+        }"
+        :autofocus="choice === safeChoice"
+        type="button"
+        @click="emit('confirm', choice)"
+      >
+        {{ labelFor(choice) }}
+      </button>
     </div>
-  </div>
+  </ModalDialog>
 </template>

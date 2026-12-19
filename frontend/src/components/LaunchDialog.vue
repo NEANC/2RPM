@@ -1,10 +1,12 @@
 <script setup lang="ts">
+import ModalDialog from './ModalDialog.vue'
 import { computed } from 'vue'
 
 import type { LaunchChange, LaunchView } from '../bridge/contracts'
 
 const props = defineProps<{
   view: LaunchView
+  error?: string
 }>()
 
 const emit = defineEmits<{
@@ -25,52 +27,46 @@ function operationLabel(operation: string): string {
 </script>
 
 <template>
-  <div class="modal-backdrop">
-    <div
-      class="modal launch-dialog"
-      role="dialog"
-      aria-modal="true"
-      aria-label="规范化配置"
-      data-launch-dialog
-    >
-      <h2 class="modal-title">规范化配置</h2>
-      <p class="modal-message">
-        启动前需要把配置规范化为当前版本，以下为安全差异摘要。
-      </p>
-      <ul class="launch-changes">
-        <li
-          v-for="(change, index) in changes"
-          :key="`${change.path}-${index}`"
-          class="launch-change"
-          data-launch-change
-        >
-          <span class="launch-path">{{ change.path }}</span>
-          <span class="launch-operation">
-            {{ operationLabel(change.operation) }}
-          </span>
-          <span class="launch-values">
-            {{ change.before }} → {{ change.after }}
-          </span>
-        </li>
-      </ul>
-      <div class="modal-actions">
-        <button
-          class="button button-secondary"
-          type="button"
-          data-action="cancel_launch"
-          @click="emit('confirm', 'cancel')"
-        >
-          取消
-        </button>
-        <button
-          class="button"
-          type="button"
-          data-action="confirm_launch"
-          @click="emit('confirm', 'confirm')"
-        >
-          确认
-        </button>
-      </div>
+  <ModalDialog class="launch-dialog" aria-label="规范化配置"
+      data-launch-dialog @dismiss="emit('confirm', 'cancel')">
+    <h2 class="modal-title">规范化配置</h2>
+    <p class="modal-message">
+      启动前需要把配置规范化为当前版本，以下为安全差异摘要。
+    </p>
+    <ul class="launch-changes">
+      <li
+        v-for="(change, index) in changes"
+        :key="`${change.path}-${index}`"
+        class="launch-change"
+        data-launch-change
+      >
+        <span class="launch-path">{{ change.path }}</span>
+        <span class="launch-operation">
+          {{ operationLabel(change.operation) }}
+        </span>
+        <span class="launch-values">
+          {{ change.before }} → {{ change.after }}
+        </span>
+      </li>
+    </ul>
+    <p v-if="error" class="notice" role="alert">{{ error }}</p>
+    <div class="modal-actions">
+      <button
+        class="button button-secondary"
+        type="button"
+        data-action="cancel_launch"
+        @click="emit('confirm', 'cancel')"
+      >
+        取消
+      </button>
+      <button
+        class="button"
+        type="button"
+        data-action="confirm_launch"
+        @click="emit('confirm', 'confirm')"
+      >
+        确认
+      </button>
     </div>
-  </div>
+  </ModalDialog>
 </template>

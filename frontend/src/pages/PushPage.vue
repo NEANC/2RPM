@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ModalDialog from '../components/ModalDialog.vue'
 import {
   computed,
   onBeforeUnmount,
@@ -224,7 +225,11 @@ function startNotifyTest(): void {
   openTest('notify')
 }
 
+const adding = ref(false)
+
+/** 新增通道前清空上次的选择和错误。 */
 function openAddChannel(): void {
+  notice.value = ''
   selectedProvider.value = ''
   addOpen.value = true
   pageModalOpen.value = true
@@ -240,8 +245,11 @@ async function confirmAddChannel(): Promise<void> {
   if (provider === '') {
     return
   }
+  if (adding.value) return
+  adding.value = true
   await runList('list_add', { list: 'channels', provider })
-  closeAddChannel()
+  adding.value = false
+  if (!notice.value) closeAddChannel()
 }
 
 function onRetryIntervalInput(value: string): void {
@@ -314,7 +322,7 @@ onBeforeUnmount(() => {
       </div>
     </header>
     <p v-if="notice" class="notice" role="status">{{ notice }}</p>
-    <p v-if="testNotice" class="notice" role="status">{{ testNotice }}</p>
+    <p v-if="testNotice" class="notice success" role="status">{{ testNotice }}</p>
     <p v-if="retryError" class="notice" role="status">{{ retryError }}</p>
 
     <section class="card" data-card="channels">
@@ -370,7 +378,7 @@ onBeforeUnmount(() => {
       />
     </section>
 
-    <section class="card" data-card="retry">
+    <section class="card field-grid" data-card="retry">
       <h2 class="card-title">错误处理</h2>
       <RawInput
         label="重试间隔"
@@ -391,56 +399,57 @@ onBeforeUnmount(() => {
       />
     </section>
 
-    <div v-if="addOpen" class="modal-backdrop">
-      <div class="modal" role="dialog" aria-modal="true" aria-label="添加通道">
-        <div class="modal-head">
-          <h2 class="modal-title">添加通道</h2>
-          <button
-            class="icon-button"
-            type="button"
-            data-action="close_channel_dialog"
-            title="关闭"
-            aria-label="关闭"
-            @click="closeAddChannel"
-          >
-            ×
-          </button>
-        </div>
-        <p class="modal-message">选择通道后，在列表中展开填写参数。</p>
-        <select
-          v-model="selectedProvider"
-          class="control modal-select"
-          data-channel-select
+    <ModalDialog v-if="addOpen" aria-label="添加通道" @dismiss="closeAddChannel">
+      <div class="modal-head">
+        <h2 class="modal-title">添加通道</h2>
+        <button
+          class="icon-button"
+          type="button"
+          data-action="close_channel_dialog"
+          title="关闭"
+          aria-label="关闭"
+          @click="closeAddChannel"
         >
-          <option value="">请选择通道</option>
-          <option
-            v-for="entry in catalog"
-            :key="entry.provider"
-            :value="entry.provider"
-          >
-            {{ entry.label }}
-          </option>
-        </select>
-        <div class="modal-actions">
-          <button
-            class="button button-secondary"
-            type="button"
-            data-action="close_channel_dialog"
-            @click="closeAddChannel"
-          >
-            取消
-          </button>
-          <button
-            class="button"
-            type="button"
-            data-action="list_add"
-            :disabled="selectedProvider === ''"
-            @click="confirmAddChannel"
-          >
-            添加
-          </button>
-        </div>
+          ×
+        </button>
       </div>
-    </div>
+      <p class="modal-message">选择通道后，在列表中展开填写参数。</p>
+      <select
+        v-model="selectedProvider"
+        class="control modal-select"
+        autofocus
+        aria-label="推送通道"
+        data-channel-select
+      >
+        <option value="">请选择通道</option>
+        <option
+          v-for="entry in catalog"
+          :key="entry.provider"
+          :value="entry.provider"
+        >
+          {{ entry.label }}
+        </option>
+      </select>
+      <p v-if="notice" class="notice" role="alert">{{ notice }}</p>
+      <div class="modal-actions">
+        <button
+          class="button button-secondary"
+          type="button"
+          data-action="close_channel_dialog"
+          @click="closeAddChannel"
+        >
+          取消
+        </button>
+        <button
+          class="button"
+          type="button"
+          data-action="list_add"
+          :disabled="adding || selectedProvider === ''"
+          @click="confirmAddChannel"
+        >
+          添加
+        </button>
+      </div>
+    </ModalDialog>
   </section>
 </template>

@@ -572,6 +572,21 @@ def test_test_prepare_save_dialog_proceeds(tmp_path, make_no_path_harness):
     assert h.state.test['active'] is True
 
 
+def test_test_prepare_overwrite_exposes_only_destination(tmp_path, make_no_path_harness):
+    """测试前保存发生覆盖时，确认信息应包含实际写入路径。"""
+    window = ProgrammableWindow()
+    target = tmp_path / 'existing.yaml'
+    target.write_text('original', encoding='utf-8')
+    window.selection = str(target)
+    h = make_no_path_harness(window)
+    h.action('set_preferences', auto_save=True)
+    h.action('prepare_test', kind='capture')
+    _wait_until(lambda: h.state.test is not None
+                and h.state.test.get('phase') == 'awaiting_overwrite')
+    assert h.state.test['path'] == str(target)
+    assert target.read_text(encoding='utf-8') == 'original'
+
+
 def test_test_prepare_save_dialog_cancel_aborts(tmp_path, make_no_path_harness):
     window = ProgrammableWindow()
     window.selection = None

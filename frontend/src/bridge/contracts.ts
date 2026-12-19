@@ -145,6 +145,7 @@ export interface TestView {
   document: DocumentKey | null
   revision: number
   transaction_id: string | null
+  path?: string | null
   phase: string | null
   options: string[]
   request_id: string | null
