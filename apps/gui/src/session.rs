@@ -427,6 +427,13 @@ impl Session {
     /// 已有文件走原文基线检查，另存为依赖系统覆盖确认并复核目标快照。
     fn save(&mut self, as_new: bool) -> Outcome {
         self.save_at = None;
+        if self.doc.data["monitor"]["target"]
+            .as_str()
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            self.diagnostics = vec![issue("请先在监视设置中填写监视目标。")];
+            return Err("validation_failed");
+        }
         let result = if as_new || self.doc.path().is_none() {
             let Some(mut file) = (self.picker)("save") else {
                 return Ok("cancelled");

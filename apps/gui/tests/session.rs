@@ -58,6 +58,17 @@ fn launch_requires_cli_identity() {
     );
 }
 
+/// 空目标必须在弹出保存对话框之前提示，不能生成演示文件。
+#[test]
+fn blank_target_is_reported_before_save_dialog() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::new(dir.path().to_owned(), None, |_| panic!("不应调用选择器"));
+    let reply = act(&mut s, "save", json!({}));
+    assert_eq!(reply["code"], "validation_failed");
+    assert_eq!(reply["state"]["diagnostics"][0]["page"], "monitor");
+    assert!(!dir.path().join("config.yaml").exists());
+}
+
 /// 首次进入和从已有文件新建都从未绑定、无演示业务内容的草稿开始。
 #[test]
 fn new_document_has_no_demo_values() {

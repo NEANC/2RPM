@@ -434,6 +434,7 @@ async function onHostClose(): Promise<void> {
 
 const confirmationErrors: Record<string, string> = {
   incomplete: '输入尚未完成，请取消并补全配置后重试。',
+  validation_failed: '请先在监视设置中填写监视目标。',
   failed: '操作失败，已保留当前草稿。请检查文件和目录权限。',
   conflict: '磁盘文件已变化，请取消并处理外部冲突。',
   test_active: '测试仍在运行，请稍后处理冲突。',
