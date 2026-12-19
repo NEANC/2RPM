@@ -9,13 +9,13 @@ export default defineConfig({
   reporter: [['list']],
   use: {
     ...devices['Desktop Chrome'],
-    baseURL: 'http://127.0.0.1:4173',
+    baseURL: 'http://127.0.0.1:5187',
     headless: true,
     trace: 'off',
   },
   webServer: {
-    command: 'npm run preview -- --host 127.0.0.1 --port 4173',
-    url: 'http://127.0.0.1:4173',
+    command: 'npm run preview -- --host 127.0.0.1 --port 5187',
+    url: 'http://127.0.0.1:5187',
     reuseExistingServer: false,
     timeout: 120000,
   },

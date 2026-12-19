@@ -12,10 +12,10 @@ const PAGES = [
   { key: 'settings', title: '设置', control: '[data-preference="theme"]' },
 ] as const
 
-const ALLOWED_ORIGIN = 'http://127.0.0.1:4173'
+const ALLOWED_ORIGIN = 'http://127.0.0.1:5187'
 
 // 外部请求判定：数据 URL 直接允许，其余必须逐字符比对 origin，
-// 避免 http://127.0.0.1:41730/... 这类前缀伪装被字符串前缀放行。
+// 避免 http://127.0.0.1:51870/... 这类前缀伪装被字符串前缀放行。
 function isAllowedRequest(url: string): boolean {
   if (url.startsWith('data:')) {
     return true
@@ -24,7 +24,7 @@ function isAllowedRequest(url: string): boolean {
     const parsed = new URL(url)
     // 带 userinfo 的来源伪装即使 origin 解析后与允许来源相同，
     // 也一律按外部请求拒绝：username 或 password 任一非空都拒绝，
-    // 避免 http://127.0.0.1:4173@... 与 http://:pass@... 被放行。
+    // 避免 http://127.0.0.1:5187@... 与 http://:pass@... 被放行。
     return parsed.username === '' && parsed.password === '' &&
       parsed.origin === ALLOWED_ORIGIN
   } catch {
@@ -119,17 +119,17 @@ test('端口前缀伪装请求被判定为外部请求', async ({ page }) => {
       external.push(request.url())
     }
   })
-  // 41730 端口是允许来源的前缀扩展，字符串前缀相同但 origin 不同，
+  // 51870 端口是允许来源的前缀扩展，字符串前缀相同但 origin 不同，
   // 必须被判定为外部请求而不是放行。
-  await page.route('http://127.0.0.1:41730/**', (route) => {
+  await page.route('http://127.0.0.1:51870/**', (route) => {
     route.fulfill({ status: 200, contentType: 'text/plain', body: 'ok' })
   })
   await installFakeBridge(page)
   await page.goto('/')
-  await page.evaluate(() => fetch('http://127.0.0.1:41730/probe'))
+  await page.evaluate(() => fetch('http://127.0.0.1:51870/probe'))
   await expect(page.locator('button[data-page]')).toHaveCount(7)
 
-  expect(external).toContain('http://127.0.0.1:41730/probe')
+  expect(external).toContain('http://127.0.0.1:51870/probe')
 })
 
 test('userinfo 伪装请求被判定为外部请求', async ({ page }) => {
@@ -139,10 +139,10 @@ test('userinfo 伪装请求被判定为外部请求', async ({ page }) => {
       external.push(request.url())
     }
   })
-  // 带 userinfo 的来源伪装：http://127.0.0.1:4173@127.0.0.1:4173
+  // 带 userinfo 的来源伪装：http://127.0.0.1:5187@127.0.0.1:5187
   // 解析后的 origin 与允许来源相同，但 userinfo 使地址可被伪造，
   // 防护判定必须保守拒绝，不得因 origin 相同而放行。
-  const masked = 'http://127.0.0.1:4173@127.0.0.1:4173/probe'
+  const masked = 'http://127.0.0.1:5187@127.0.0.1:5187/probe'
   await page.route('**/probe', (route) => {
     route.fulfill({ status: 200, contentType: 'text/plain', body: 'ok' })
   })
@@ -168,10 +168,10 @@ test('password-only 伪装请求被判定为外部请求', async ({ page }) => {
       external.push(request.url())
     }
   })
-  // 仅带密码的 userinfo 伪装：http://:pass@127.0.0.1:4173 解析后
+  // 仅带密码的 userinfo 伪装：http://:pass@127.0.0.1:5187 解析后
   // username 为空但 password 非空，origin 与允许来源相同，
   // 防护判定必须同样保守拒绝，不得因 username 为空而放行。
-  const masked = 'http://:pass@127.0.0.1:4173/probe'
+  const masked = 'http://:pass@127.0.0.1:5187/probe'
   await page.route('**/probe', (route) => {
     route.fulfill({ status: 200, contentType: 'text/plain', body: 'ok' })
   })
@@ -221,4 +221,36 @@ test('超长文件路径不撑破固定状态栏', async ({ page }) => {
   expect(style.whiteSpace).toBe('nowrap')
   expect(style.textOverflow).toBe('ellipsis')
   expect(style.overflow).toBe('hidden')
+})
+
+test('通道弹窗限制背景焦点，Esc 返回触发按钮', async ({ page }) => {
+  await installFakeBridge(page)
+  await page.goto('/')
+  await page.locator('[data-page="push"]').click()
+  const add = page.locator('[data-action="add_channel"]')
+  await add.click()
+  const dialog = page.getByRole('dialog', { name: '添加通道' })
+  await expect(dialog).toBeVisible()
+  await expect(dialog.locator('select')).toBeFocused()
+  await page.locator('[data-page="home"]').evaluate((el: HTMLElement) => el.focus())
+  await expect(dialog.locator('select')).toBeFocused()
+  await page.keyboard.press('Escape')
+  await expect(dialog).toHaveCount(0)
+  await expect(add).toBeFocused()
+})
+
+test('覆盖提示可核对完整路径，默认焦点放在取消', async ({ page }) => {
+  const state = buildState()
+  const path = 'D:/' + '长目录/'.repeat(45) + 'config.yaml'
+  state.transaction = {
+    id: 'overwrite-1', kind: 'save_as', phase: 'awaiting_overwrite', path,
+    document: state.document, revision: 0, options: ['overwrite', 'cancel'],
+  }
+  await installFakeBridge(page, state)
+  await page.setViewportSize({ width: 464, height: 320 })
+  await page.goto('/')
+  const dialog = page.getByRole('dialog', { name: '确认覆盖文件' })
+  await expect(dialog.locator('.dialog-path')).toHaveText(path)
+  await expect(dialog.getByText('取消')).toBeFocused()
+  expect(await dialog.evaluate(el => el.scrollWidth - el.clientWidth)).toBe(0)
 })
