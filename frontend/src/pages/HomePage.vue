@@ -10,6 +10,11 @@ const props = defineProps<{
   client: BridgeClient
 }>()
 
+const emit = defineEmits<{
+  (event: 'save'): void
+  (event: 'resolve-conflict'): void
+}>()
+
 interface SummaryPath {
   text: string
   full: string
@@ -216,14 +221,21 @@ const notices = computed(() => (state.value?.diagnostics ?? [])
 const showNoIssues = computed(() => validated.value !== null
   && validated.value.revision === (state.value?.revision ?? -1)
   && validated.value.document === documentIdentity.value
+  && !props.client.hasPendingInput.value
   && issues.value.length === 0)
 
 async function run(name: ActionName): Promise<void> {
   notice.value = ''
+  if (name === 'validate') validated.value = null
+  if (state.value?.transaction?.kind === 'conflict' && name !== 'validate') {
+    emit('resolve-conflict')
+    return
+  }
   try {
     const reply = await props.client.runAction(name)
     if (reply.status !== 'ok') {
-      notice.value = '操作未完成，请按状态栏提示处理。'
+      notice.value = reply.code === 'validation_unavailable'
+        ? '' : '操作未完成，请按状态栏提示处理。'
     }
     if (name === 'validate' && reply.status === 'ok') {
       validated.value = {
@@ -245,6 +257,10 @@ function jump(entry: DiagnosticEntry): void {
 /** 请求启动独立 CLI，并按结果码显示安全提示。 */
 async function runLaunch(): Promise<void> {
   notice.value = ''
+  if (state.value?.transaction?.kind === 'conflict') {
+    emit('resolve-conflict')
+    return
+  }
   try {
     const reply = await props.client.runAction('launch_cli')
     if (reply.status !== 'ok') {
@@ -305,7 +321,7 @@ function eventReason(entry: SummaryEvent): string {
             class="button"
             type="button"
             data-action="save"
-            @click="run('save')"
+            :disabled="state?.save_status === 'saving'" @click="notice = ''; emit('save')"
           >
             保存
           </button>

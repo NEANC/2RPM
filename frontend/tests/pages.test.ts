@@ -1090,6 +1090,14 @@ describe('消息推送设置页', () => {
 })
 
 describe('Ctrl+S', () => {
+  it('后端保存期间按钮和快捷键都不重复提交', async () => {
+    const { wrapper, calls } = await mountApp({ state: makeState({ save_status: 'saving' }) })
+    expect(wrapper.find('[data-action="save"]').attributes('disabled')).toBeDefined()
+    pressCtrlS()
+    await settle()
+    expect(namedActions(calls, 'save')).toHaveLength(0)
+  })
+
   it('普通状态发出保存动作', async () => {
     const { calls } = await mountApp({ state: makeState() })
     const event = pressCtrlS()

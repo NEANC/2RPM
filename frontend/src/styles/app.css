@@ -593,6 +593,22 @@ body {
   line-height: 1.6;
 }
 
+.conflict-banner {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 14px;
+  border: 1px solid var(--warning);
+  color: var(--warning);
+  background: var(--surface);
+  padding: 10px 14px;
+  border-radius: 8px;
+}
+
 .diagnostic-group {
   margin-top: 12px;
 }

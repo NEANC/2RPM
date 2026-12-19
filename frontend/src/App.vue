@@ -32,6 +32,7 @@ import ScreenshotPage from './pages/ScreenshotPage.vue'
 import SettingsPage from './pages/SettingsPage.vue'
 import { activePage, pageModalOpen } from './shell'
 import {
+  closeTest,
   dismissedRequestId,
   requestedKind,
   testNotice,
@@ -64,6 +65,8 @@ const client = shallowRef<BridgeClient | null>(null)
 const bridgeMissing = ref(false)
 const configOpen = ref(true)
 const shellNotice = ref('')
+const deferredConflict = ref<string | null>(null)
+const confirming = ref(false)
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -217,26 +220,32 @@ const theme = computed<'dark' | 'light'>(() => {
     : {}
   return preferences.theme === 'light' ? 'light' : 'dark'
 })
-const statusCode = computed(() => state.value?.save_status ?? 'dirty')
-const statusLabel = computed(() => {
-  if (statusCode.value === 'saved'
-      && (client.value?.hasPendingInput.value ?? false)) {
-    return SAVE_STATUS_LABELS.dirty
-  }
-  return SAVE_STATUS_LABELS[statusCode.value] ?? SAVE_STATUS_LABELS.dirty
+const statusCode = computed(() => {
+  const status = state.value?.save_status ?? 'dirty'
+  return status === 'saved' && client.value?.hasPendingInput.value ? 'dirty' : status
 })
+const statusLabel = computed(() => SAVE_STATUS_LABELS[statusCode.value] ?? SAVE_STATUS_LABELS.dirty)
 const transaction = computed<TransactionView | null>(
   () => asTransaction(state.value?.transaction ?? null))
+const conflictKey = computed(() => {
+  const current = transaction.value
+  return current?.kind === 'conflict'
+    ? JSON.stringify([current.id, current.expected_fingerprint, statusCode.value])
+    : null
+})
+const deferred = computed(() => conflictKey.value !== null
+  && deferredConflict.value === conflictKey.value)
 const dialogMessage = computed(() => {
-  if (transaction.value?.kind === 'close') {
-    return '当前配置有未保存的修改，请选择处理方式。'
+  const current = transaction.value
+  if (current?.phase === 'awaiting_test') return '测试仍在运行。退出将结束当前测试，取消可继续等待结果。'
+  if (current?.phase === 'awaiting_overwrite') return '目标文件已存在。覆盖后将替换原有内容。'
+  if (current?.phase === 'awaiting_path') return '请在系统文件选择器中选择配置文件。'
+  if (current?.path) return '请确认以下配置文件路径。'
+  if (current?.kind === 'conflict') {
+    const message = state.value?.conflict?.message ?? '暂时无法读取磁盘上的配置文件。'
+    return message + ' 重新加载会放弃当前修改。要保留草稿，请另存为其他文件。'
   }
-  const conflict = state.value?.conflict
-  if (conflict !== null && conflict !== undefined
-      && typeof conflict.message === 'string') {
-    return conflict.message
-  }
-  return '请选择处理方式。'
+  return '当前配置有未保存的修改，请选择处理方式。'
 })
 
 const test = computed<TestView | null>(
@@ -333,7 +342,7 @@ watch(notifySuccessId, (requestId) => {
     return
   }
   testNotice.value = '测试消息已发送'
-  void client.value?.runAction('hide_result')
+  void hideResult()
 })
 
 watch(
@@ -367,6 +376,14 @@ onUnmounted(() => {
   client.value?.stopPolling()
 })
 
+// 切换文档或关闭弹窗后清除仅对上一阶段有效的反馈。
+watch(() => state.value?.document.generation, () => { shellNotice.value = '' })
+const modalBlockingSave = computed(() =>
+  (transaction.value !== null && !deferred.value) || pageModalOpen.value)
+watch(modalBlockingSave, (open) => {
+  if (!open && shellNotice.value === '请先处理当前对话框') shellNotice.value = ''
+})
+
 let closePending = false
 let earlyCloseRequested = false
 
@@ -386,7 +403,7 @@ async function onHostClose(): Promise<void> {
   if (closePending) {
     return
   }
-  if (transaction.value !== null) {
+  if (transaction.value !== null && !deferred.value) {
     shellNotice.value = '请先处理当前对话框'
     return
   }
@@ -405,39 +422,54 @@ async function onHostClose(): Promise<void> {
   }
 }
 
-async function onConfirm(choice: string): Promise<void> {
-  const active = transaction.value
-  if (active === null || client.value === null) {
-    return
-  }
+const confirmationErrors: Record<string, string> = {
+  incomplete: '输入尚未完成，请取消并补全配置后重试。',
+  failed: '操作失败，已保留当前草稿。请检查文件和目录权限。',
+  conflict: '磁盘文件已变化，请取消并处理外部冲突。',
+  test_active: '测试仍在运行，请稍后处理冲突。',
+  stale_revision: '草稿已经变化，请重新发起操作。',
+}
+
+/** 同一阶段只响应一次选择，暂缓冲突时保留后端事务供恢复。 */
+async function answer(active: TransactionView | null, choice: string): Promise<void> {
+  if (!active || !client.value || confirming.value) return
+  confirming.value = true
   shellNotice.value = ''
+  const key = conflictKey.value
   try {
-    await client.value.confirm(active, choice)
+    const reply = await client.value.confirm(active, choice)
+    if (reply.status !== 'ok') {
+      shellNotice.value = launchMessage(reply.code) || confirmationErrors[reply.code]
+        || '操作未完成，请稍后重试。'
+    } else if (active.kind === 'conflict' && choice === 'defer') {
+      deferredConflict.value = key
+    } else if (active.kind === 'test' && choice === 'cancel') {
+      closeTest()
+    } else if (active.kind === 'launch') {
+      shellNotice.value = launchMessage(reply.code)
+    }
   } catch (cause) {
     shellNotice.value = cause instanceof BridgeError
       ? cause.message : '操作未完成，请稍后重试。'
+  } finally {
+    confirming.value = false
+  }
+}
+
+/** 结果已在本地收起，通知失败时允许从测试入口重新打开。 */
+async function hideResult(): Promise<void> {
+  try {
+    const reply = await client.value?.runAction('hide_result')
+    if (reply?.status !== 'ok') shellNotice.value = '未能同步测试结果状态，请从测试入口重试。'
+  } catch {
+    shellNotice.value = '未能同步测试结果状态，请从测试入口重试。'
   }
 }
 
 /** 关闭结果弹窗只隐藏，不取消正在执行的测试。 */
 async function onHideResult(): Promise<void> {
   dismissedRequestId.value = currentTestRequestId.value
-  await client.value?.runAction('hide_result')
-}
-
-/** 处理测试准备阶段的外发、保存、路径与覆盖确认。 */
-async function onTestConfirm(choice: string): Promise<void> {
-  const active = testTransaction.value
-  if (active === null || client.value === null) {
-    return
-  }
-  shellNotice.value = ''
-  try {
-    await client.value.confirm(active, choice)
-  } catch (cause) {
-    shellNotice.value = cause instanceof BridgeError
-      ? cause.message : '操作未完成，请稍后重试。'
-  }
+  await hideResult()
 }
 
 /** 处理启动 CLI 的规范化差异确认，并反馈创建结果。 */
@@ -457,16 +489,16 @@ async function onLaunchConfirm(choice: string): Promise<void> {
     options: [...view.options],
     path: null,
   }
-  const reply = await client.value.confirm(transactionView, choice)
-  if (reply.status !== 'ok') {
-    shellNotice.value = launchMessage(reply.code)
-      || '操作未完成，请按状态栏提示处理。'
-    return
-  }
-  shellNotice.value = launchMessage(reply.code)
+  await answer(transactionView, choice)
 }
 
+/** 主页和 Ctrl+S 共享保存状态与冲突处理，写入期间不重复排队。 */
 async function saveNow(): Promise<void> {
+  if (deferred.value) {
+    deferredConflict.value = null
+    return
+  }
+  if (statusCode.value === 'saving') return
   if (client.value === null) {
     return
   }
@@ -474,7 +506,7 @@ async function saveNow(): Promise<void> {
   try {
     const reply = await client.value.runAction('save')
     if (reply.status !== 'ok') {
-      shellNotice.value = '保存未完成，请按状态栏提示处理。'
+      shellNotice.value = confirmationErrors[reply.code] || '保存未完成，请检查当前配置和文件权限。'
     }
   } catch (cause) {
     shellNotice.value = cause instanceof BridgeError
@@ -497,7 +529,7 @@ function onKeydown(event: KeyboardEvent): void {
     shellNotice.value = '请先完成输入'
     return
   }
-  if (transaction.value !== null || pageModalOpen.value) {
+  if (modalBlockingSave.value) {
     shellNotice.value = '请先处理当前对话框'
     return
   }
@@ -588,41 +620,48 @@ function onKeydown(event: KeyboardEvent): void {
         </button>
       </aside>
       <main class="content">
+        <div v-if="deferred" class="conflict-banner" role="status">
+          <span>{{ statusLabel }}，当前草稿暂时无法覆盖原文件。</span>
+          <button class="link-button" type="button" @click="deferredConflict = null">处理冲突</button>
+        </div>
+        <p v-if="!state && !bridgeMissing" class="hint" role="status">正在连接本地配置服务…</p>
         <p v-if="shellNotice" class="shell-notice" role="status">
           {{ shellNotice }}
         </p>
         <HomePage
-          v-if="client !== null"
+          v-if="client !== null && state"
           v-show="activePage === 'home'"
           :client="client"
+          @save="saveNow"
+          @resolve-conflict="deferredConflict = null"
         />
         <MonitorPage
-          v-if="client !== null"
+          v-if="client !== null && state"
           v-show="activePage === 'monitor'"
           :client="client"
         />
         <ScreenshotPage
-          v-if="client !== null"
+          v-if="client !== null && state"
           v-show="activePage === 'screenshot'"
           :client="client"
         />
         <PushPage
-          v-if="client !== null"
+          v-if="client !== null && state"
           v-show="activePage === 'push'"
           :client="client"
         />
         <ExternalPage
-          v-if="client !== null"
+          v-if="client !== null && state"
           v-show="activePage === 'external'"
           :client="client"
         />
         <LogsPage
-          v-if="client !== null"
+          v-if="client !== null && state"
           v-show="activePage === 'logs'"
           :client="client"
         />
         <SettingsPage
-          v-if="client !== null"
+          v-if="client !== null && state"
           v-show="activePage === 'settings'"
           :client="client"
         />
@@ -632,7 +671,7 @@ function onKeydown(event: KeyboardEvent): void {
       </main>
     </div>
     <footer class="status-bar" role="status">
-      <span class="status-file" :title="documentPath || undefined">
+      <span class="status-file" :title="documentPath || undefined" :aria-label="documentPath || documentLabel">
         {{ documentLabel }}
       </span>
       <span class="status-state" :data-status="statusCode" aria-live="polite">
@@ -640,11 +679,12 @@ function onKeydown(event: KeyboardEvent): void {
       </span>
     </footer>
     <ConfirmDialog
-      v-if="transaction !== null"
+      v-if="transaction !== null && !deferred"
+      :key="transaction.id + transaction.phase"
       :transaction="transaction"
       :message="dialogMessage"
       :error="shellNotice"
-      @confirm="onConfirm"
+      @confirm="answer(transaction, $event)"
     />
     <TestDialog
       v-if="client !== null && requestedKind !== null && !resultOpen"
@@ -659,14 +699,16 @@ function onKeydown(event: KeyboardEvent): void {
     />
     <ConfirmDialog
       v-if="testTransaction !== null"
+      :key="testTransaction.id + testTransaction.phase"
       :transaction="testTransaction"
       :message="testDialogMessage"
       :error="shellNotice"
-      @confirm="onTestConfirm"
+      @confirm="answer(testTransaction, $event)"
     />
     <LaunchDialog
       v-if="launch !== null && launch.phase === 'awaiting_normalize'"
       :view="launch"
+      :error="shellNotice"
       @confirm="onLaunchConfirm"
     />
   </div>

@@ -239,6 +239,25 @@ test('通道弹窗限制背景焦点，Esc 返回触发按钮', async ({ page })
   await expect(add).toBeFocused()
 })
 
+test('稍后处理允许回到草稿并能再次打开冲突确认', async ({ page }) => {
+  const state = buildState()
+  state.save_status = 'conflict'
+  state.transaction = {
+    id: 'conflict-1', kind: 'conflict', phase: 'awaiting_choice',
+    document: state.document, revision: 0, options: ['reload', 'save_as', 'defer'],
+  }
+  await installFakeBridge(page, state)
+  await page.goto('/')
+  const dialog = page.getByRole('dialog', { name: '外部冲突' })
+  await expect(dialog.getByText('稍后处理')).toBeFocused()
+  await page.keyboard.press('Escape')
+  await expect(dialog).toHaveCount(0)
+  await page.locator('[data-page="logs"]').click()
+  await expect(page.locator('.status-state')).toHaveText('外部冲突')
+  await page.getByText('处理冲突', { exact: true }).click()
+  await expect(dialog).toBeVisible()
+})
+
 test('覆盖提示可核对完整路径，默认焦点放在取消', async ({ page }) => {
   const state = buildState()
   const path = 'D:/' + '长目录/'.repeat(45) + 'config.yaml'
