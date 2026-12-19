@@ -89,6 +89,12 @@ fn main() {
         std::process::exit(rpm_core::verify(&exe, &args, "gui"));
     }
     let smoke = args == ["--smoke-test"];
+    if !smoke {
+        // 安装与升级回调必须早于参数解析。取消过的下载不能在下次启动时自动安装。
+        velopack::VelopackApp::build()
+            .set_auto_apply_on_startup(false)
+            .run();
+    }
     let path = if smoke {
         None
     } else {

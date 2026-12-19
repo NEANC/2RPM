@@ -3,4 +3,5 @@ mod editor;
 mod pages;
 pub mod session;
 mod test_flow;
+mod update;
 pub mod worker;

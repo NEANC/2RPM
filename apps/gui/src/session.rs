@@ -3,6 +3,7 @@ use crate::{
     editor::{Editor, Outcome},
     pages,
     test_flow::TestFlow,
+    update::Package,
 };
 use rpm_core::{config, document::Document};
 use serde_json::{Value, json};
@@ -23,6 +24,7 @@ pub struct Session {
     seq: u64,
     version: u64,
     prefs: Value,
+    update: Value,
     preview: Value,
     windows: Vec<String>,
     tests: TestFlow,
@@ -57,6 +59,7 @@ impl Session {
             .unwrap_or_else(|| json!({"theme":"dark","auto_save":false,"allow_prerelease":false}));
         Self {
             bin,
+            update: Package::view(Package::locate(&root).as_ref()),
             root,
             editor: Editor::new(&doc.data),
             doc,
@@ -95,11 +98,10 @@ impl Session {
         } else {
             "saved"
         };
-        let version = env!("CARGO_PKG_VERSION");
         let data = json!({"document":self.identity(),"revision":self.revision,"acknowledged_seq":self.seq,"state_version":self.version,
             "dirty":dirty,"save_status":status,"path":self.doc.path(),"conflict":self.conflict,"diagnostics":self.diagnostics,
             "transaction":self.transaction,"test":self.tests.view,"launch":null,"page_data":pages::view(&self.doc,&self.prefs,&self.preview,&self.windows),
-            "update":{"phase":"idle","install_enabled":false,"check_enabled":false,"components":{"gui":{"current":version,"candidate":null},"cli":{"current":null,"candidate":null}}}});
+            "update":self.update});
         state
             .as_object_mut()
             .unwrap()
