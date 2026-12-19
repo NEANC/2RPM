@@ -1,0 +1,60 @@
+# 2RPM 监视配置。相对程序路径以本配置所在目录为基准。
+monitor:
+  mode: watch  # watch 等待进程，launch 主动启动
+  target: notepad.exe
+  common:
+    timeout_interval: 15m
+    loop_interval: 1s
+    timeout_threshold: 3
+    max_wait: 30s
+    check_interval: 1s
+  launch:
+    args: null
+    cwd: null
+  watch:
+    lookback_minutes: 10
+
+push:
+  push_channel_settings:
+    # 例如 {provider: serverchan, sckey: '你的密钥'}。空列表关闭推送。
+    channels: []
+  retry:
+    interval: 3s
+    max_count: 3
+  screenshot:
+    # 只有模板引用截图变量时才会采集。
+    targets: []
+    image_host: []
+    retention: {enabled: false, max_days: 14}
+  templates:
+    on_end:
+      enable: true
+      capture_screenshot: true
+      title: 进程结束通报
+      content: '进程 {process_name} (PID {process_pid}) 已结束，运行时间 {process_run_time}'
+    on_timeout:
+      enable: true
+      capture_screenshot: true
+      title: 进程超时运行警告
+      content: '进程 {process_name} (PID {process_pid}) 已运行 {process_run_time}'
+    on_wait_timeout:
+      enable: true
+      capture_screenshot: true
+      title: 等待超时未运行报告
+      content: '等待 {process_name} 启动已超时，已等待 {process_wait_time}'
+    on_external:
+      enable: false
+      capture_screenshot: true
+      title: 外部程序执行通知
+      content: '已执行 {external_program_name}，路径 {external_program_path}'
+
+# 留空时不会启动外部程序。
+external:
+  on_end: ''
+  on_timeout: ''
+  on_wait_timeout: ''
+
+log:
+  log_directory: logs
+  max_log_files: 15
+  retention_days: 3
