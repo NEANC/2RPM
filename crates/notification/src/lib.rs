@@ -72,7 +72,7 @@ pub fn validate(config: &Value) -> Result<(), String> {
             "discord" | "lark" => &["webhook"],
             "wechatworkbot" => &["key"],
             "qmsg" => &["key"],
-            "telegram" => &["token", "chat_id"],
+            "telegram" => &["token"],
             "pushplus" => &["token"],
             "pushdeer" => &["pushkey"],
             "gotify" => &["url", "token"],
@@ -97,6 +97,13 @@ pub fn validate(config: &Value) -> Result<(), String> {
         {
             return Err("dingtalk 缺少必填参数 webhook".into());
         }
+        if provider == "telegram"
+            && !["chat_id", "userid"]
+                .iter()
+                .any(|key| channel.get(*key).is_some_and(nonempty))
+        {
+            return Err("telegram 缺少必填参数 chat_id".into());
+        }
         for name in required {
             if !channel.get(*name).is_some_and(|v| {
                 nonempty(v) || (matches!(*name, "agentid" | "chat_id") && v.is_number())
@@ -110,7 +117,6 @@ pub fn validate(config: &Value) -> Result<(), String> {
 
 /// Renders event templates, enriches host and time variables, then sends each configured channel.
 pub fn send(config: &Value, event: &str, variables: &Value) -> Result<(), String> {
-    validate(config)?;
     let push = &config["push"];
     let template = push
         .get("templates")
@@ -119,17 +125,21 @@ pub fn send(config: &Value, event: &str, variables: &Value) -> Result<(), String
     if template.get("enable").and_then(Value::as_bool) == Some(false) {
         return Ok(());
     }
-    let (title, content) = preview(config, event, variables)?;
     let channels = push
         .pointer("/push_channel_settings/channels")
         .and_then(Value::as_array)
         .ok_or("推送通道必须是数组")?;
+    if channels.is_empty() {
+        return Ok(());
+    }
+    validate(config)?;
+    let (title, content) = preview(config, event, variables)?;
     let retry = push.get("retry").unwrap_or(&Value::Null);
     let count = retry
         .get("max_count")
         .and_then(Value::as_u64)
         .unwrap_or(3)
-        .clamp(1, 10);
+        .max(1);
     let interval = retry
         .get("interval")
         .and_then(Value::as_str)
@@ -190,27 +200,29 @@ pub fn preview(config: &Value, event: &str, variables: &Value) -> Result<(String
             );
         }
     }
-    let format = |source: &str| {
-        expand(source, |name| {
-            let screenshot = screenshots.iter().any(|key| key == name)
-                || name.strip_prefix("screenshot_").is_some_and(|number| {
-                    !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
-                });
-            if screenshot && template["capture_screenshot"] == false {
-                return Ok(String::new());
-            }
-            if let Some(v) = vars.get(name) {
-                return Ok(value_string(v));
-            }
-            if screenshot {
-                return Ok("截图失败：未配置该截图目标".into());
-            }
-            Err(format!("通知模板缺少变量：{name}"))
-        })
+    let mut lookup = |name: &str, conversion, specification: &str| {
+        let screenshot = screenshots.iter().any(|key| key == name)
+            || name.strip_prefix("screenshot_").is_some_and(|number| {
+                !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
+            });
+        if screenshot && template["capture_screenshot"] == false {
+            return Ok(String::new());
+        }
+        if let Some(v) = vars.get(name) {
+            return format_template_value(v, conversion, specification);
+        }
+        if screenshot {
+            return format_template_value(
+                &json!("截图失败：未配置该截图目标"),
+                conversion,
+                specification,
+            );
+        }
+        Err(format!("通知模板缺少变量：{name}"))
     };
     Ok((
-        format(template["title"].as_str().unwrap_or(""))?,
-        format(template["content"].as_str().unwrap_or(""))?,
+        expand(template["title"].as_str().unwrap_or(""), &mut lookup)?,
+        expand(template["content"].as_str().unwrap_or(""), &mut lookup)?,
     ))
 }
 
@@ -218,10 +230,11 @@ pub fn preview(config: &Value, event: &str, variables: &Value) -> Result<(String
 pub fn references(template: &Value) -> Result<Vec<String>, String> {
     let mut names = Vec::new();
     for field in ["title", "content"] {
-        expand(template[field].as_str().unwrap_or(""), |name| {
+        let mut lookup = |name: &str, _: Option<char>, _: &str| {
             names.push(name.to_owned());
             Ok(String::new())
-        })?;
+        };
+        expand(template[field].as_str().unwrap_or(""), &mut lookup)?;
     }
     Ok(names)
 }
@@ -229,7 +242,7 @@ pub fn references(template: &Value) -> Result<Vec<String>, String> {
 /// 预览、发送和截图触发均使用同一个严格的命名占位符解析器。
 fn expand(
     source: &str,
-    mut lookup: impl FnMut(&str) -> Result<String, String>,
+    lookup: &mut dyn FnMut(&str, Option<char>, &str) -> Result<String, String>,
 ) -> Result<String, String> {
     let mut out = String::new();
     let mut chars = source.chars().peekable();
@@ -241,26 +254,167 @@ fn expand(
             }
             '{' => {
                 let mut name = String::new();
-                loop {
-                    match chars.next() {
-                        Some('}') if !name.is_empty() => break,
-                        Some(ch)
-                            if ch == '_'
-                                || ch.is_ascii_alphabetic()
-                                || (!name.is_empty() && ch.is_ascii_digit()) =>
-                        {
-                            name.push(ch)
-                        }
-                        _ => return Err("通知模板中的变量或花括号无效".into()),
+                while let Some(&ch) = chars.peek() {
+                    if ch == '!' || ch == ':' || ch == '}' {
+                        break;
+                    }
+                    if ch == '_' || ch.is_ascii_alphanumeric() {
+                        name.push(ch);
+                        chars.next();
+                    } else {
+                        return Err("通知模板中的变量或花括号无效".into());
                     }
                 }
-                out.push_str(&lookup(&name)?);
+                if name.is_empty() {
+                    return Err("通知模板中的变量或花括号无效".into());
+                }
+                let mut conversion = None;
+                if chars.peek() == Some(&'!') {
+                    chars.next();
+                    conversion = chars.next();
+                    if !matches!(conversion, Some('s' | 'r' | 'a')) {
+                        return Err("通知模板转换符无效".into());
+                    }
+                }
+                let mut specification = String::new();
+                if chars.peek() == Some(&':') {
+                    chars.next();
+                    let mut depth = 0usize;
+                    loop {
+                        match chars.next() {
+                            Some('{') => {
+                                depth += 1;
+                                specification.push('{');
+                            }
+                            Some('}') if depth > 0 => {
+                                depth -= 1;
+                                specification.push('}');
+                            }
+                            Some('}') => break,
+                            Some(ch) => specification.push(ch),
+                            None => return Err("通知模板中的花括号未配对".into()),
+                        }
+                    }
+                } else if chars.next() != Some('}') {
+                    return Err("通知模板中的花括号未配对".into());
+                }
+                let specification = expand(&specification, lookup)?;
+                out.push_str(&lookup(&name, conversion, &specification)?);
             }
             '}' => return Err("通知模板中的花括号未配对".into()),
             _ => out.push(c),
         }
     }
     Ok(out)
+}
+
+/// Applies the common Python format conversions and width rules used by templates.
+fn format_template_value(
+    value: &Value,
+    conversion: Option<char>,
+    specification: &str,
+) -> Result<String, String> {
+    let mut rendered = match (conversion, value) {
+        (Some('r'), Value::String(text)) => format!(
+            "'{}'",
+            text.replace('\\', "\\\\")
+                .replace('\'', "\\'")
+                .replace('\n', "\\n")
+        ),
+        (Some('a'), Value::String(text)) => text
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii() {
+                    ch.to_string()
+                } else {
+                    format!("\\u{{{:x}}}", ch as u32)
+                }
+            })
+            .collect(),
+        (_, _) => value_string(value),
+    };
+    if specification.is_empty() {
+        return Ok(rendered);
+    }
+    let (fill, align, rest) = if specification.chars().count() >= 2
+        && matches!(specification.chars().nth(1), Some('<' | '>' | '^'))
+    {
+        (
+            specification.chars().next().unwrap(),
+            specification.chars().nth(1).unwrap(),
+            &specification[2..],
+        )
+    } else if matches!(specification.chars().next(), Some('<' | '>' | '^')) {
+        (
+            ' ',
+            specification.chars().next().unwrap(),
+            &specification[1..],
+        )
+    } else {
+        (' ', '>', specification)
+    };
+    if rest.contains('{') || rest.contains('}') {
+        return Err("通知模板格式无效".into());
+    }
+    let mut width_text = rest.trim_start_matches('0');
+    let zero_pad = rest.starts_with('0');
+    let format_type = width_text
+        .chars()
+        .last()
+        .filter(|ch| ch.is_ascii_alphabetic());
+    if format_type.is_some() {
+        width_text = &width_text[..width_text.len() - format_type.unwrap().len_utf8()];
+    }
+    let width = width_text.parse::<usize>().unwrap_or(0);
+    if let Some(kind) = format_type {
+        if matches!(kind, 'd' | 'x' | 'X' | 'o' | 'b') {
+            let signed = value.as_i64();
+            let unsigned = value.as_u64();
+            rendered = match (kind, signed, unsigned) {
+                ('d', Some(n), _) => n.to_string(),
+                ('d', _, Some(n)) => n.to_string(),
+                ('x', Some(n), _) => format!("{:x}", n),
+                ('x', _, Some(n)) => format!("{:x}", n),
+                ('X', Some(n), _) => format!("{:X}", n),
+                ('X', _, Some(n)) => format!("{:X}", n),
+                ('o', Some(n), _) => format!("{:o}", n),
+                ('o', _, Some(n)) => format!("{:o}", n),
+                ('b', Some(n), _) => format!("{:b}", n),
+                ('b', _, Some(n)) => format!("{:b}", n),
+                _ => return Err("通知模板数字格式与变量类型不匹配".into()),
+            };
+        } else if kind != 's' {
+            return Err("通知模板格式类型无效".into());
+        }
+    }
+    if width <= rendered.chars().count() {
+        return Ok(rendered);
+    }
+    let pad_count = width - rendered.chars().count();
+    let padding = if zero_pad { '0' } else { fill }
+        .to_string()
+        .repeat(pad_count);
+    match align {
+        '<' => rendered.push_str(&padding),
+        '^' => {
+            let left = pad_count / 2;
+            rendered = format!(
+                "{}{}{}",
+                fill.to_string().repeat(left),
+                rendered,
+                fill.to_string().repeat(pad_count - left)
+            );
+        }
+        _ if zero_pad => {
+            if rendered.starts_with('-') {
+                rendered = format!("-{}{}", padding, &rendered[1..]);
+            } else {
+                rendered = format!("{padding}{rendered}");
+            }
+        }
+        _ => rendered = format!("{padding}{rendered}"),
+    }
+    Ok(rendered)
 }
 
 /// Returns whether a provider has a concrete delivery adapter.
@@ -499,9 +653,17 @@ fn deliver(provider: &str, c: &Value, title: &str, content: &str) -> Result<(), 
             vec![],
         ),
         "telegram" => (
-            format!("https://api.telegram.org/bot{}/sendMessage", s("token")),
+            format!(
+                "{}/bot{}/sendMessage",
+                c.get("api_url")
+                    .and_then(Value::as_str)
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or("https://api.telegram.org")
+                    .trim_end_matches('/'),
+                s("token")
+            ),
             "POST",
-            json!({"chat_id":s("chat_id"),"text":format!("{title}\n\n{content}")}),
+            json!({"chat_id":c.get("chat_id").filter(|v| !v.is_null()).unwrap_or(&c["userid"]),"text":format!("{title}\n\n{content}"),"disable_web_page_preview":true}),
             vec![],
         ),
         "pushplus" => (
@@ -842,14 +1004,30 @@ fn hostname() -> String {
 
 /// Parses common duration strings into a retry delay.
 fn parse_duration(s: &str) -> Option<Duration> {
-    let s = s.trim();
-    let split = s.find(|c: char| !c.is_ascii_digit())?;
-    let n = s[..split].parse::<u64>().ok()?;
-    match s[split..].trim() {
-        "s" | "sec" | "seconds" => Some(Duration::from_secs(n)),
-        "m" | "min" | "minutes" => Some(Duration::from_secs(n.checked_mul(60)?)),
-        _ => None,
+    let mut input = s.trim();
+    if input.is_empty() {
+        return None;
     }
+    let mut total = 0u64;
+    while !input.is_empty() {
+        let split = input.find(|c: char| !c.is_ascii_digit())?;
+        let amount = input[..split].parse::<u64>().ok()?;
+        input = &input[split..];
+        let unit_end = input
+            .find(|c: char| c.is_ascii_digit())
+            .unwrap_or(input.len());
+        let unit = &input[..unit_end];
+        let multiplier = match unit {
+            "s" | "sec" | "seconds" => 1,
+            "m" | "min" | "minutes" => 60,
+            "h" | "hr" | "hours" => 3600,
+            "d" | "days" => 86400,
+            _ => return None,
+        };
+        total = total.checked_add(amount.checked_mul(multiplier)?)?;
+        input = &input[unit_end..];
+    }
+    Some(Duration::from_secs(total))
 }
 
 #[cfg(test)]
@@ -989,6 +1167,52 @@ mod tests {
             .unwrap_err()
             .contains("暂不支持")
         );
+    }
+
+    /// Preserves legacy Telegram userid and api_url aliases on a local server.
+    #[test]
+    fn telegram_uses_legacy_userid_and_api_url_fields() {
+        let (url, handle) = local_server("200 OK", "{}");
+        let api_url = url;
+        let cfg = json!({"push":{"templates":{"done":{"title":"Title","content":"Body"}},"push_channel_settings":{"channels":[{"provider":"telegram","token":"local-token","userid":"local-user","api_url":api_url}]},"retry":{"max_count":1}}});
+        send(&cfg, "done", &json!({})).unwrap();
+        let request = handle.join().unwrap();
+        assert!(request.starts_with("POST /botlocal-token/sendMessage"));
+        assert!(request.contains("\"chat_id\":\"local-user\""));
+    }
+
+    /// Stops before template rendering when notifications are intentionally disabled by an empty channel list.
+    #[test]
+    fn no_channels_skip_missing_template_variables() {
+        let cfg = json!({"push":{"templates":{"done":{"title":"{missing}","content":""}},"push_channel_settings":{"channels":[]}}});
+        assert!(send(&cfg, "done", &json!({})).is_ok());
+    }
+
+    /// Supports Python-style integer format specifications in notification templates.
+    #[test]
+    fn templates_support_integer_width_formatting() {
+        let cfg = json!({"push":{"templates":{"done":{"title":"PID {process_pid:05d}","content":"{process_name!r}"}}}});
+        let rendered = preview(
+            &cfg,
+            "done",
+            &json!({"process_pid":42,"process_name":"demo","width":8}),
+        )
+        .unwrap();
+        assert_eq!(rendered, ("PID 00042".to_string(), "'demo'".to_string()));
+        let nested =
+            json!({"push":{"templates":{"done":{"title":"{process_name:>{width}}","content":""}}}});
+        assert_eq!(
+            preview(&nested, "done", &json!({"process_name":"demo","width":8}))
+                .unwrap()
+                .0,
+            "    demo"
+        );
+    }
+
+    /// Parses the compound hour, minute, and second retry syntax used by Python configuration.
+    #[test]
+    fn parses_compound_retry_intervals() {
+        assert_eq!(parse_duration("1h30m5s"), Some(Duration::from_secs(5405)));
     }
 
     /// Accepts an empty channel list as an intentional push-disabled configuration.
