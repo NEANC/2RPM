@@ -178,3 +178,59 @@ fn upload_rejects_unselected_path() {
         "ok"
     );
 }
+
+/// 在同一次保存中混合列表、布尔值与新建配置，重新打开后仍是相同字段类型。
+#[test]
+fn save_and_reopen_mixed_form() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(dir.path());
+    let add = act(
+        &mut s,
+        "list_add",
+        json!({"list":"channels","provider":"smtp"}),
+    );
+    let key = "push.push_channel_settings.channels";
+    let id = &add["state"]["rows"][key][0];
+    for (field, value) in [
+        ("host", json!("smtp.invalid")),
+        ("user", json!("demo")),
+        ("port", json!("465")),
+        ("ssl", json!(true)),
+        ("password", json!("fixture")),
+    ] {
+        let result = edit(&mut s, &format!("{key}.{field}"), id.clone(), value);
+        assert_eq!(result["status"], "ok");
+    }
+    edit(
+        &mut s,
+        "push.templates.on_end.capture_screenshot",
+        Value::Null,
+        json!(false),
+    );
+    let save = act(&mut s, "save", json!({}));
+    assert_eq!(save["code"], "saved", "{}", save["state"]["diagnostics"]);
+    let path = dir.path().join("config.yaml");
+    let raw = config::parse(&config::read(&path).unwrap()).unwrap();
+    let channel = &raw.pointer(config::CHANNELS).unwrap()[0];
+    assert_eq!(channel["port"], 465);
+    assert_eq!(channel["ssl"], true);
+    assert_eq!(
+        raw["push"]["templates"]["on_end"]["capture_screenshot"],
+        false
+    );
+}
+
+/// 新建文档的保存选择器被取消时不得退出，也不能偷偷生成默认配置。
+#[test]
+fn save_and_close_can_be_cancelled() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::new(dir.path().to_owned(), None, |_| None);
+    edit(&mut s, "monitor.target", Value::Null, json!("changed.exe"));
+    let reply = act(&mut s, "close", json!({}));
+    let t = &reply["state"]["transaction"];
+    let reply=s.dispatch(json!({"type":"confirm","request_id":"c","transaction_id":t["id"],"document":t["document"],"revision":t["revision"],"choice":"save"}));
+    assert_eq!(reply["code"], "cancelled");
+    assert!(!s.exit_requested);
+    assert!(reply["state"]["dirty"] == true);
+    assert!(!dir.path().join("config.yaml").exists());
+}
