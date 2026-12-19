@@ -8,6 +8,9 @@
 
 # Running-Runtime Process Monitoring
 
+> [!NOTE]
+> 本分支提供 **2RPM 5.0.0-alpha.1 Windows x64 预览版**。CLI 和桌面宿主使用 Rust，界面沿用 Vue 3，桌面运行时为 Tauri 3 Alpha。请先阅读 [Rust 版使用说明](docs/Rust版使用说明.md)，其中列出了构建命令、配置差异和验证方式。下文保留 Python 版的说明，便于迁移时对照。
+
 > [!TIP]
 > 本项目是基于 [MaaPiCli 运行监视脚本](https://gist.github.com/NEANC/ebd9fbec7d736dd16311047ba2cf5d9e) 的进一步扩写
 
