@@ -554,23 +554,38 @@ python .\2RPM.py screenshot --source 'window:完整窗口标题' --output --uplo
 
 ## 配置图形界面（WebGUI）
 
-`2RPM-GUI.exe` 提供原生窗口配置界面：使用系统标题栏与外框，固定底部状态栏；宿主固定使用 pywebview 的 EdgeChromium 后端加载内置静态资源。
+在 Windows 上打开 `2RPM-GUI.exe` 即可新建草稿。已有配置可以在主页选择「打开配置」，也可以运行 `.\2RPM-GUI.exe -c "D:\configs\rpm.yaml"`。`--config` 与 `-c` 等效。启动时未指定文件不会自动写入 YAML。
 
-- 主题：深色与浅色均为不透明纯色，默认深色，可在设置页切换深色模式；不提供 Mica、Acrylic 等材质或材质切换，也不提供透明效果回退。
-- 运行依赖：需要系统已安装 WebView2 Runtime。缺失时会弹出原生提示并给出官方下载入口，不会静默安装，也不会回退到 MSHTML。
-- 保存：设置页提供「自动保存」开关；关闭后需手动保存。执行测试（含推送与上传）前会再次确认外发；外部程序联动只在 CLI 监控运行时执行，界面只编辑配置。
-- 与 CLI 的关系：GUI 与 CLI 是两个独立 EXE，按同一次构建的身份（版本、工具、架构、提交）配对；GUI 在新控制台启动 CLI，GUI 退出不影响已启动的 CLI。
+- **运行环境**需要 Microsoft Edge WebView2 Runtime。缺少运行库时，窗口会提示并提供官方下载入口。首次启动读取 Windows 应用主题，无法读取时使用深色。在「设置」手动切换后沿用所选主题。
+- **编辑和校验**可从主页的监视目标、通知通道、截图目标等摘要进入对应页面。点击「校验配置」可查看问题并跳到相关字段。已有的裸进程名只读，若要更换目标，请在「监视设置」选择程序文件或计划任务。
+- **保存**默认开启自动保存。新草稿请先选择保存位置。可在任意编辑页按 `Ctrl+S`，也可用主页的「保存」或「另存为」。底部状态栏显示当前路径和保存状态。主题、自动保存和预发布偏好单独存放在 `%LOCALAPPDATA%\2RPM\gui.ini`。
+- **文件冲突**时，「稍后处理」保留当前草稿并返回编辑页。通过「处理冲突」或再次保存可重新选择。要保留两份内容，请另存为其他文件。「重新加载磁盘版本」会放弃当前修改。
+- **测试和运行**时，发送通知或上传前会再次确认。外部程序联动由 CLI 在监视时执行。点击「启动 CLI」会打开独立控制台，关闭 GUI 后监视仍会继续。在控制台按 `Ctrl+C` 可停止监视。
 
-### 构建 GUI
+### 下载与更新
 
-构建只通过手动触发 `.github/workflows/build-webgui.yml` 完成，完整版本（如 `v4.0.0-rc.1`）由输入注入，不从基础 `VERSION` 推断：
+从发布页下载所需组件。要从 GUI 启动 CLI，请将带工具名和版本号的文件分别改名为 `2RPM-GUI.exe` 和 `2RPM.exe`，放在同一目录。使用新版组件标识的两份程序须属于 2RPM、组件类型正确且架构相同，允许构建工具、版本和提交不同。旧版四字段标识仍要求完全匹配。
 
-1. 前端依次执行 `npm --prefix frontend ci`、`typecheck`、`test`、`build`，任一步失败即停止打包。
-2. 使用 `.venv-build` 与 `requirements-webgui-build.lock.txt` 安装构建依赖，再运行 Python 测试。
-3. `tools/build_webgui.py` 校验提交与工作树清洁度后写入构建身份与 PE 版本资源；`tools/stage_webgui.py` 核对两份 EXE 的身份后生成 `staging/PyInstaller/{local,release}` 与 SHA256 清单。
-4. 显式带 `--allow-dirty` 的试包只写入 `local`，不进入 `release`。
+「设置」可检查更新并打开发布页。当前发行配置关闭了自动安装，需手动下载更新。
 
-本文不承诺体积、启动速度或内存占用优势，具体测量留待后续验收。
+### 从源码启动 GUI
+
+在仓库根目录激活 Python 虚拟环境，安装 Node.js 后执行以下命令。
+
+```powershell
+python -m pip install -r requirements-webgui.txt
+npm --prefix frontend ci
+npm --prefix frontend run build
+python .\2RPM_gui.py
+```
+
+修改前端后需重新构建静态资源并重启窗口。
+
+### 构建与验证
+
+`.github/workflows/build.yml` 调用 `build-webgui.yml`。自动构建以上一次发布为基线，检测 `modules/webgui/`、`frontend/` 和 `2RPM_gui.py`。没有基线或手动运行时会直接构建。若仅修改共享模块、依赖或打包脚本，请手动触发 GUI 构建。
+
+PyInstaller 和 Nuitka 分别构建 GUI。单独手动运行 GUI 工作流时需提供完整版本号，只上传构建产物。正式发布由版本标签触发。`unit_test.yml` 独立执行 Python 测试、前端类型检查和单元测试。桌面验收需要交互式 Windows 桌面，并向 `tests/webgui_desktop` 显式提供新旧 EXE 和管道探针。
 
 ---
 
