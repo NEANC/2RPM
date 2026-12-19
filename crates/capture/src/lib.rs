@@ -1614,35 +1614,111 @@ fn save_new_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
 
 #[cfg(windows)]
 mod windows_capture {
-    use super::{ImageFormat, encode};
+    use super::encode_dynamic;
     use std::mem::{size_of, zeroed};
+    use std::sync::Mutex;
     use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     use windows_sys::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
         DeleteDC, DeleteObject, GetWindowDC, ReleaseDC, SelectObject,
     };
     use windows_sys::Win32::Storage::Xps::PrintWindow;
+    use windows_sys::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE,
+        SetThreadDpiAwarenessContext,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsWindowVisible,
+        EnumWindows, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+        IsIconic, IsWindowVisible, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SetWindowPlacement,
+        ShowWindow, WINDOWPLACEMENT,
     };
 
-    /// Collect visible top-level windows and their exact Unicode titles.
-    unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
+    static CAPTURE_LOCK: Mutex<()> = Mutex::new(());
+
+    /// 排除其他虚拟桌面上被 DWM 隐藏的窗口，并读取完整标题。
+    fn visible_title(hwnd: HWND) -> Option<String> {
         unsafe {
             if IsWindowVisible(hwnd) == 0 {
-                return 1;
+                return None;
             }
             let len = GetWindowTextLengthW(hwnd);
             if len <= 0 {
-                return 1;
+                return None;
+            }
+            let mut cloaked = 0u32;
+            if DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED as u32,
+                (&raw mut cloaked).cast(),
+                size_of::<u32>() as u32,
+            ) == 0
+                && cloaked != 0
+            {
+                return None;
             }
             let mut text = vec![0u16; len as usize + 1];
             let copied = GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32);
-            if copied > 0 {
-                let windows = &mut *(data as *mut Vec<(HWND, String)>);
-                windows.push((hwnd, String::from_utf16_lossy(&text[..copied as usize])));
+            (copied > 0).then(|| String::from_utf16_lossy(&text[..copied as usize]))
+        }
+    }
+
+    /// 只收集可见顶层窗口及其完整标题。
+    unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
+        if let Some(title) = visible_title(hwnd) {
+            let windows = unsafe { &mut *(data as *mut Vec<(HWND, String)>) };
+            windows.push((hwnd, title));
+        }
+        1
+    }
+
+    struct CaptureState {
+        hwnd: HWND,
+        dpi: DPI_AWARENESS_CONTEXT,
+        placement: Option<WINDOWPLACEMENT>,
+    }
+
+    impl CaptureState {
+        /// 切换到物理像素，仅在窗口最小化时临时非激活还原并等待重绘。
+        fn enter(hwnd: HWND) -> Result<Self, String> {
+            unsafe {
+                let dpi = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE);
+                if dpi.is_null() {
+                    return Err("无法设置截图线程的 DPI 上下文".into());
+                }
+                let mut state = Self {
+                    hwnd,
+                    dpi,
+                    placement: None,
+                };
+                if IsIconic(hwnd) != 0 {
+                    let mut placement: WINDOWPLACEMENT = zeroed();
+                    placement.length = size_of::<WINDOWPLACEMENT>() as u32;
+                    if GetWindowPlacement(hwnd, &mut placement) == 0 {
+                        return Err("读取窗口位置失败".into());
+                    }
+                    placement.showCmd = SW_SHOWMINNOACTIVE as u32;
+                    state.placement = Some(placement);
+                    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    if IsIconic(hwnd) != 0 {
+                        return Err("无法临时还原最小化窗口".into());
+                    }
+                }
+                Ok(state)
             }
-            1
+        }
+    }
+
+    impl Drop for CaptureState {
+        /// 无论取帧成功或失败，都在编码前恢复原窗口位置及线程 DPI。
+        fn drop(&mut self) {
+            unsafe {
+                if let Some(placement) = &self.placement {
+                    SetWindowPlacement(self.hwnd, placement);
+                }
+                SetThreadDpiAwarenessContext(self.dpi);
+            }
         }
     }
 
@@ -1655,8 +1731,11 @@ mod windows_capture {
         windows.into_iter().map(|(_, title)| title).collect()
     }
 
-    /// Capture a titled window with PrintWindow into a top-down 32-bit DIB.
+    /// 固定唯一匹配的窗口，重绘后重新核对标题，再对取到的帧编码。
     pub(super) fn capture(title: &super::WindowTarget, format: &str) -> Result<Vec<u8>, String> {
+        let lock = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let mut windows: Vec<(HWND, String)> = Vec::new();
         unsafe {
             EnumWindows(Some(collect), &mut windows as *mut _ as LPARAM);
@@ -1668,8 +1747,20 @@ mod windows_capture {
         if matches.len() != 1 {
             return Err("窗口标题未匹配到唯一窗口".into());
         }
+        let (hwnd, actual) = &matches[0];
+        let state = CaptureState::enter(*hwnd)?;
+        if visible_title(*hwnd).as_ref() != Some(actual) {
+            return Err("截图时目标窗口已变化".into());
+        }
+        let frame = capture_frame(*hwnd)?;
+        drop(state);
+        drop(lock);
+        encode_dynamic(image::DynamicImage::ImageRgb8(frame), format)
+    }
+
+    /// 使用 PrintWindow 将目标窗口绘制到自顶向下的 32 位 DIB。
+    fn capture_frame(hwnd: HWND) -> Result<image::RgbImage, String> {
         unsafe {
-            let hwnd = matches[0].0;
             let mut rect: RECT = zeroed();
             if GetWindowRect(hwnd, &mut rect) == 0 {
                 return Err("读取窗口尺寸失败".into());
@@ -1728,13 +1819,8 @@ mod windows_capture {
             for pixel in bgra.as_chunks::<4>().0 {
                 rgb.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
             }
-            let image = image::RgbImage::from_raw(width as u32, height as u32, rgb)
-                .ok_or("窗口图像无效")?;
-            let mut png = std::io::Cursor::new(Vec::new());
-            image::DynamicImage::ImageRgb8(image)
-                .write_to(&mut png, ImageFormat::Png)
-                .map_err(|_| "窗口图像编码失败")?;
-            encode(&png.into_inner(), format)
+            image::RgbImage::from_raw(width as u32, height as u32, rgb)
+                .ok_or_else(|| "窗口图像无效".into())
         }
     }
 }
@@ -1744,6 +1830,48 @@ mod tests {
     use super::*;
     use image::{ImageBuffer, Rgb};
     use std::net::TcpListener;
+
+    /// 仅操作测试线程自己的窗口，确保最小化时不会截到任务栏占位图。
+    #[cfg(windows)]
+    #[test]
+    fn minimized_window_captures_normal_size_then_returns_to_minimized() {
+        use std::ptr::null_mut;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, IsIconic, SW_SHOWMINNOACTIVE, ShowWindow,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
+        };
+
+        let title = format!("2RPM 截图回归 {}", std::process::id());
+        let wide: Vec<_> = title.encode_utf16().chain([0]).collect();
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                windows_sys::core::w!("STATIC"),
+                wide.as_ptr(),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                480,
+                320,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            );
+            assert!(!hwnd.is_null());
+            ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+            let started_minimized = IsIconic(hwnd) != 0;
+            let result = capture_window(&title, "png");
+            let ended_minimized = IsIconic(hwnd) != 0;
+            DestroyWindow(hwnd);
+            assert!(started_minimized && ended_minimized);
+            let frame = image::load_from_memory(&result.unwrap()).unwrap();
+            assert!(
+                frame.width() >= 480 && frame.height() >= 320,
+                "截到了最小化占位图"
+            );
+        }
+    }
 
     /// 读取受控本地 ADB fixture 的一条长度前缀命令。
     fn read_fixture_request(stream: &mut std::net::TcpStream) -> String {

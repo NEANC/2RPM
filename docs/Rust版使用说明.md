@@ -69,7 +69,9 @@ monitor:
 .\current\2RPM.exe screenshot --source 'adb:设备序列号' --output .\shot.raw
 ```
 
-窗口需要唯一匹配，标题末尾支持 `@{version}`。ADB 使用已运行的本机服务，默认端口为 5037。常规格式包括 PNG、JPEG 和 WebP。目录模式使用 JPEG 并自动编号。`.raw` 输出使用 2RAW 格式，不能同时上传。
+窗口需要唯一匹配，标题末尾支持 `@{version}`。若目标已最小化，程序会临时还原窗口，等待重绘，取帧后再最小化。此过程不会主动切换焦点，但窗口可能短暂闪现。部分硬件加速窗口仍可能返回黑屏或旧画面，建议先用本地预览确认。
+
+ADB 使用已运行的本机服务，默认端口为 5037。常规格式包括 PNG、JPEG 和 WebP。目录模式使用 JPEG 并自动编号。`.raw` 输出使用 2RAW 格式，不能同时上传。
 
 `--upload` 支持单个内联 YAML 图床映射，多个映射用分号分隔。手动指定多个图床时，每个站点都会收到图片。支持 catbox、wmimg、beeimg、beeimg_cn、boltp 和 superbed。可将图床令牌写成 `'${IMAGE_HOST_TOKEN}'` 并在启动前设置对应环境变量。beeimg_cn 与 boltp 可自动查询存储编号，已选存储被明确拒绝时会刷新列表，排除原编号后最多重试一次。
 
