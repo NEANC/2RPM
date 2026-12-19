@@ -193,6 +193,16 @@ describe('设置页', () => {
       .toEqual({ allow_prerelease: true })
   })
 
+  it('宿主未提供更新检查时只展示发布页入口', async () => {
+    const { wrapper } = await mountApp({ state: makeState({
+      update: makeUpdate({ install_enabled: false, check_enabled: false }),
+    }) })
+    const page = wrapper.find('[data-page-root="settings"]')
+    expect(page.find('[data-update="check"]').exists()).toBe(false)
+    expect(page.find('[data-preference="allow_prerelease"]').exists()).toBe(false)
+    expect(page.find('[data-action="open_releases"]').exists()).toBe(true)
+  })
+
   it('安装关闭时只检查更新并按用户点击打开发布页', async () => {
     const { wrapper, calls } = await mountApp({ state: makeState({
       update: makeUpdate({ install_enabled: false, phase: 'available' }),

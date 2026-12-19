@@ -42,6 +42,7 @@ interface UpdateErrorView {
 }
 
 interface UpdateView {
+  check_enabled?: boolean
   install_enabled?: boolean
   generation: number
   plan_id: string | null
@@ -136,7 +137,8 @@ const updateError = computed(() => update.value?.error ?? null)
 const installFailed = computed(() => INSTALL_FAILURE_CODES.includes(
   updateError.value?.code ?? ''))
 
-const canCheck = computed(() => !BUSY_PHASES.includes(updatePhase.value)
+const checkEnabled = computed(() => update.value?.check_enabled !== false)
+const canCheck = computed(() => checkEnabled.value && !BUSY_PHASES.includes(updatePhase.value)
   && !installFailed.value)
 const canCancel = computed(() => CANCELLABLE_PHASES.includes(updatePhase.value)
   && update.value?.cancellable === true
@@ -346,8 +348,9 @@ useFieldFocus({ page: 'settings', root })
     </section>
     <section class="card">
       <h2 class="card-title">更新</h2>
-      <p v-if="!installEnabled" class="hint">自动安装未启用。可在发布页下载所需版本。</p>
-      <label class="switch-row">
+      <p v-if="!checkEnabled" class="hint">此版本暂不支持应用内更新。请前往发布页查看新版本。</p>
+      <p v-else-if="!installEnabled" class="hint">自动安装未启用。可在发布页下载所需版本。</p>
+      <label v-if="checkEnabled" class="switch-row">
         <span>预发布版本</span>
         <input
           class="switch"
@@ -358,7 +361,7 @@ useFieldFocus({ page: 'settings', root })
           @change="onPrereleaseChange"
         />
       </label>
-      <p class="hint">开启后会检查预发布候选，只影响本机设置。</p>
+      <p v-if="checkEnabled" class="hint">开启后会检查预发布候选，只影响本机设置。</p>
       <label
         v-for="name in COMPONENT_NAMES"
         :key="name"
@@ -394,6 +397,7 @@ useFieldFocus({ page: 'settings', root })
       </label>
       <div class="actions">
         <button
+          v-if="checkEnabled"
           class="button"
           type="button"
           data-update="check"
