@@ -45,7 +45,8 @@ jobs:
         id: detect
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 tools/release_notes.py detect-gui --current-tag "${{ github.ref_name }}" --target "${{ inputs.source_sha }}" >> "$GITHUB_OUTPUT"
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: python3 tools/release_notes.py detect-gui --current-tag "$GITHUB_REF_NAME" --target "$SOURCE_SHA" >> "$GITHUB_OUTPUT"
 
   # PyInstaller 与 Nuitka 并行构建，互不阻塞
   build-pyinstaller:
