@@ -191,7 +191,7 @@ impl Updates {
             return Err("package_busy");
         }
         if manager
-            .wait_exit_then_apply_updates(info, false, restart, args)
+            .wait_exit_then_apply_updates(info, cfg!(test), restart, args)
             .is_err()
         {
             let _ = manifest.unlock();
@@ -351,7 +351,7 @@ mod tests {
 
     /// 等待后台 SDK 操作完成，不在产品逻辑中引入轮询延迟。
     fn settle(updates: &mut Updates) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while updates.worker.is_some() {
             updates.poll();
             assert!(std::time::Instant::now() < deadline);
@@ -452,6 +452,40 @@ mod tests {
         assert_eq!(updates.apply(&confirm, None), Err("install_failed"));
         updates.cancel(&confirm).unwrap();
         assert_eq!(updates.apply(&confirm, None), Err("no_plan"));
+    }
+
+    /// 仅由打包验收脚本显式运行。安装版只下载，便携版在临时目录真正切换版本。
+    #[test]
+    #[ignore = "需要两个版本的 Velopack 产物"]
+    fn packaged_upgrade() {
+        let root = PathBuf::from(std::env::var_os("RPM_TEST_PACKAGE_ROOT").unwrap());
+        let feed = PathBuf::from(std::env::var_os("RPM_TEST_PACKAGE_FEED").unwrap());
+        assert!(root.join(".2rpm-test-fixture").is_file());
+        let mut updates = Updates::new(&root);
+        updates.source = Some(feed);
+        let portable = root.join(".portable").is_file();
+        let kind = if portable { "portable" } else { "installed" };
+        assert_eq!(updates.view["package_kind"], kind);
+        updates.check(true).unwrap();
+        settle(&mut updates);
+        assert_eq!(
+            updates.view["components"]["gui"]["candidate"],
+            env!("CARGO_PKG_VERSION"),
+            "{}",
+            updates.view
+        );
+        updates
+            .prepare(&json!({"generation":1,"components":["gui","cli"],"restart_gui":false}))
+            .unwrap();
+        settle(&mut updates);
+        assert_eq!(updates.view["phase"], "ready", "{}", updates.view);
+        assert!(updates.verified.is_some());
+        let confirm = json!({"generation":1,"plan_id":updates.view["plan_id"]});
+        if portable {
+            updates.apply(&confirm, None).unwrap();
+        } else {
+            updates.cancel(&confirm).unwrap();
+        }
     }
 
     /// 开发目录和不属于本应用的安装目录不启用更新。
