@@ -186,6 +186,59 @@ fn channel_from_items(items: Vec<(String, Value)>) -> Option<Value> {
 
 /// 返回旧位置参数对应的通道字段顺序。
 fn provider_fields(provider: &str) -> Vec<String> {
+    let legacy_order: &[&str] = match provider {
+        "bark" => &[
+            "key",
+            "sound",
+            "isarchive",
+            "icon",
+            "group",
+            "url",
+            "copy",
+            "autocopy",
+            "cipherkey",
+            "ciphermethod",
+        ],
+        "custom" => &["url", "method", "datatype", "data"],
+        "dingtalk" => &["token", "secret", "markdown"],
+        "discord" => &["webhook", "username", "avatar_url", "color"],
+        "gocqhttp" => &[
+            "endpoint",
+            "path",
+            "token",
+            "message_type",
+            "user_id",
+            "group_id",
+            "auto_escape",
+        ],
+        "gotify" => &["url", "message", "token", "priority"],
+        "lark" => &["webhook", "keyword", "sign"],
+        "pushdeer" => &["pushkey", "url", "type"],
+        "pushplus" => &[
+            "token",
+            "topic",
+            "markdown",
+            "channel",
+            "webhook",
+            "callbackUrl",
+        ],
+        "qmsg" => &["key", "mode", "qq"],
+        "serverchan" => &["sckey"],
+        "serverchanturbo" => &["sctkey", "channel", "openid"],
+        "smtp" => &[
+            "host", "user", "password", "port", "ssl", "starttls", "msg", "subject", "From", "To",
+        ],
+        "telegram" => &["token", "userid", "api_url"],
+        "wechatworkapp" => &["corpid", "corpsecret", "agentid", "touser", "markdown"],
+        "wechatworkbot" => &["key", "markdown"],
+        _ => &[],
+    };
+    if !legacy_order.is_empty() {
+        return legacy_order
+            .iter()
+            .map(|field| (*field).to_owned())
+            .collect();
+    }
     rpm_notification::providers()
         .as_array()
         .into_iter()
@@ -337,7 +390,7 @@ mod tests {
         );
         assert_eq!(
             Value::Array(
-                parse_channels(&json!("{smtp, mailhost, 587, true, user, password}")).unwrap()
+                parse_channels(&json!("{smtp, mailhost, user, password, 587, true}")).unwrap()
             ),
             json!([{"provider":"smtp", "host":"mailhost", "port":587, "ssl":true, "user":"user", "password":"password"}])
         );
@@ -353,7 +406,7 @@ mod tests {
             Value::Array(parse_channels(&json!("{provider: serverchan, key: SCT-key}")).unwrap()),
             json!([{"provider":"serverchan", "sckey":"SCT-key"}])
         );
-        assert!(parse_channels(&json!("{smtp, a, b, c, d, e, overflow}")).is_none());
+        assert!(parse_channels(&json!("{smtp, a, b, c, d, e, f, g, h, i, j, overflow}")).is_none());
     }
 
     /// 验证数值文本标准化并保留显式无效值以供诊断。
