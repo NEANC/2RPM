@@ -2865,7 +2865,7 @@ dependencies = [
 
 [[package]]
 name = "rpm-capture"
-version = "5.0.0-alpha.1"
+version = "5.0.0-alpha.2"
 dependencies = [
  "chrono",
  "image",
@@ -2878,7 +2878,7 @@ dependencies = [
 
 [[package]]
 name = "rpm-cli"
-version = "5.0.0-alpha.1"
+version = "5.0.0-alpha.2"
 dependencies = [
  "rpm-capture",
  "rpm-core",
@@ -2890,7 +2890,7 @@ dependencies = [
 
 [[package]]
 name = "rpm-core"
-version = "5.0.0-alpha.1"
+version = "5.0.0-alpha.2"
 dependencies = [
  "chrono",
  "oneyaml",
@@ -2906,7 +2906,7 @@ dependencies = [
 
 [[package]]
 name = "rpm-gui"
-version = "5.0.0-alpha.1"
+version = "5.0.0-alpha.2"
 dependencies = [
  "base64 0.22.1",
  "rfd",
@@ -2924,7 +2924,7 @@ dependencies = [
 
 [[package]]
 name = "rpm-monitor"
-version = "5.0.0-alpha.1"
+version = "5.0.0-alpha.2"
 dependencies = [
  "serde_json",
  "sysinfo",
@@ -2933,7 +2933,7 @@ dependencies = [
 
 [[package]]
 name = "rpm-notification"
-version = "5.0.0-alpha.1"
+version = "5.0.0-alpha.2"
 dependencies = [
  "base64 0.22.1",
  "chrono",
