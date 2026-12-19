@@ -1,30 +1,44 @@
-# 2RPM 5.0.0-alpha.1 使用说明
+# 2RPM 5.0.0-alpha.2 使用说明
 
-本版本面向 Windows x64。命令行与桌面界面共享配置校验和监视逻辑，运行时无需安装 Python 或 Node.js。监视目标本身如果是 Python 脚本，仍需要相应解释器。
+## 选择安装方式
 
-## 第一次使用
+桌面界面需要 Windows x64 和 Microsoft Edge WebView2 Runtime。安装器会检查 WebView2。便携版请完整解压到可写目录，再双击根目录的 `2RPM-GUI.exe`。
 
-1. 把压缩包完整解压到有写入权限的目录。保留 `2RPM.exe`、`2RPM-GUI.exe` 和随包提供的 `WebView2Loader.dll`。桌面端还需要 Microsoft Edge WebView2 Runtime。
-2. 打开 `2RPM-GUI.exe`。未找到默认配置时会建立内存草稿。可以打开现有文件，或在“监视设置”中选择程序文件或计划任务。旧版配置建议先另存副本。
-3. 在主页点击“校验配置”，然后保存。点击“启动 CLI”会打开独立控制台。退出界面后监视仍会继续，可在控制台按 Ctrl+C 停止。
-4. 新配置默认等待 `notepad.exe`，未设置推送、上传或外部动作。测试通知与图片上传会再次要求确认，确认后会向所选服务发送真实请求。
+| 位置 | 内容 |
+| --- | --- |
+| 应用根目录 | `config.yaml`、`2RPM-GUI.preferences.json`、默认日志、保留的截图 |
+| `current\` | `2RPM.exe`、`2RPM-GUI.exe`、`sq.version`、使用说明及运行库 |
+| `Update.exe` 和 `packages\` | Velopack 更新程序和下载缓存 |
+| `.portable` | 便携版标记，请保留 |
 
-配置可指定启动命令和外部程序，请只运行来源可信的文件。
+安装版可以通过开始菜单快捷方式的属性定位 `current` 下的程序。上一级是应用根目录。便携版根目录提供 GUI 启动器。两个版本都可以直接使用 `current` 下的程序。
 
-## 在 PowerShell 中运行
+## 新建和打开配置
 
-在解压目录执行以下命令。第一次无参数启动 CLI 时，如果没有 `config.yaml`，会创建示例并退出。之后无参数启动将按默认配置运行。
+没有默认配置时，打开 GUI 会显示一份尚未保存的空白草稿。点击“新建”也会得到相同的草稿。运行方式默认为等待，保留轮询时间等运行参数。目标、通知模板内容、通道、截图目标、图床与外部程序均为空。
+
+1. 在“监视设置”中选择等待或主动启动，输入进程名、选择程序文件，或填写完整的计划任务路径。
+2. 回到主页校验并保存。首次保存会选择 YAML 路径。目标为空时会先提示补全。
+3. 点击“启动 CLI”运行已绑定的配置。已编辑的有效内容会先保存。若磁盘文件发生变化，请重新载入或另存副本。
+4. 关闭窗口不会停止已经启动的独立 CLI。需要结束监视时，在对应控制台按 Ctrl+C。
+
+`Ctrl+S` 保存当前文档。“设置”中的自动保存默认关闭，只对已绑定路径的文档生效。配置支持注释，常规字段编辑会尽量保留原文。列表重排、增删与复杂 YAML 别名可能影响排版，迁移前应备份。
+
+## 命令行
+
+在应用根目录执行。第一次无参数启动 CLI 且找不到 `config.yaml` 时，会创建带 `notepad.exe` 的示例后退出。之后无参数启动将使用默认配置。显式指定不存在的文件会报错。
 
 ```powershell
-.\2RPM.exe --version
-.\2RPM.exe
-.\2RPM.exe --check -c .\config.yaml
-.\2RPM-GUI.exe -c .\config.yaml
+.\current\2RPM.exe --version
+.\current\2RPM.exe
+.\current\2RPM.exe --check -c .\config.yaml
+.\current\2RPM.exe -c .\work.yaml
+.\current\2RPM-GUI.exe -c .\work.yaml
 ```
 
-`--check` 只读取配置。它不会创建日志、启动目标、触发任务、截图或通知。配置路径相对于程序目录解析。显式指定不存在的文件会返回错误。命令行也接受拖放路径和 `--config`。退出码 0 表示成功，1 表示配置或执行失败，2 表示参数错误。
+`--check` 只校验本地配置，不运行目标、触发计划任务、写日志、截图或发送消息。它无法确认第三方服务凭证或权限。配置路径相对于应用根目录解析，也可拖放文件或使用绝对路径。省略扩展名时默认补 `.yaml`。退出码 0 表示成功，1 表示校验或执行失败，2 表示参数错误。
 
-监视现有进程可以使用以下最小配置。
+以下最小配置只等待指定进程，不发送通知。
 
 ```yaml
 monitor:
@@ -37,44 +51,41 @@ monitor:
     timeout_interval: 15m
 ```
 
-主动启动程序时，把 `mode` 改为 `launch`，例如将 `target` 设为 `'C:\Apps\worker.exe'`。显式相对目标如 `'.\worker.exe'` 以配置所在目录为准。完整计划任务路径以单个反斜杠开头，需要 Windows 任务计划程序 Operational 日志可用。程序不会自动开启日志或提权。
+主动启动可使用 `mode: launch` 和 `target: '.\worker.exe'`。显式相对目标以配置所在目录为基准，必须带 `.\` 或 `..\` 前缀。主动启动支持 EXE、BAT、CMD、PowerShell 和 Python 脚本。脚本需要本机具备相应解释器。
 
-以下手动截图命令会读取你指定的窗口或 ADB 设备。窗口需要唯一、完整的标题。ADB 使用已运行的本机服务，默认端口为 5037。
+计划任务使用 `'\目录\任务名'` 形式的完整路径。实际监视依赖 Windows 任务计划程序 Operational 日志与读取权限。程序不会自动打开系统事件日志或申请提权。
 
-```powershell
-.\2RPM.exe screenshot --source window --target '窗口完整标题' --output .\shot.png
-.\2RPM.exe screenshot --source 'adb:设备序列号' --output .\images
-```
+## 通知和截图
 
-输出支持 PNG、JPEG 和 WebP。目录模式会自动编号，已有文件不会被覆盖。手动上传使用 `--upload` 加内联图床映射，多个映射用分号分隔。每个显式指定的图床都会收到图片。监视期间的自动上传按配置顺序回退，首次成功即停止。
+可在“推送设置”添加通道，编辑目标结束、运行超时、等待超时和外部动作通知。变量写作 `{process_name}`，双写花括号表示字面文本。预览不会联系服务。测试发送和上传会在确认后发出真实请求，请使用测试凭证与无敏感信息的图片。
 
-## 从 Python 版迁移
+自动截图需要启用对应事件及截图开关，模板引用截图变量，有有效的推送通道、截图目标，且配置了图床或启用了本地保留。自动上传按配置顺序尝试，首次成功后结束。启用保留后，图片写入 `screenshot\v5\YYYY_MM_DD\`。默认日志在 `logs\`。自动清理只处理本版本对应命名规则的文件。
 
-- Rust 版按 `monitor.mode` 和 `monitor.target` 读取配置。更早的监视字段会报错。缺省值在内存中合并，读取和校验不会重写 YAML。编辑保存会核对磁盘原文，发生冲突时可重新加载或另存。增删列表时列表内部的注释和排版可能变化。
-- GUI 的主题和自动保存偏好写入程序目录的 `2RPM-GUI.preferences.json`。自动保存默认关闭。配置、日志和临时锁需要目录写入权限。已保存配置启动 CLI 时会再次核对文件摘要。
-- 通知适配器涵盖 18 个提供方，包括 SMTP、企业微信、钉钉和飞书。部分旧库的自定义字段、模板格式化与返回值处理存在差异。占位符使用 `{变量名}`，双写花括号表示字面文本。生产使用前请用自己的测试通道核对消息。
-- 模板真实引用截图变量、启用事件及截图、存在有效通道并配置图床或本地保留时，才会执行自动截图。启用本地保留后，JPEG 文件保存在 `screenshot\v5\YYYY_MM_DD\`。清理仅处理符合本版命名规则的文件。
-- 图床支持 catbox、wmimg、beeimg、beeimg_cn、boltp 和 superbed。其中 beeimg_cn 和 boltp 需要在 YAML 的 `options.storage_id` 中手填正整数。此版暂不支持存储自动发现、图床期限 `expiration`、窗口版本标记和 ADB 原始数据输出。
-- 桌面端保留手动打开发布页的入口，尚未接入应用内更新。请使用同一压缩包中的 GUI 和 CLI，旧版的发布身份检查流程尚未完全迁移。
-- Windows 计划任务依赖事件记录、进程创建时间、路径和 PID 关联。并发实例、UNC 路径、真实第三方通道与图床需要在目标环境验收。
-
-## 从源码构建
-
-仓库包含 `apps/cli`、`apps/gui` 和共享的 `crates/core`、`crates/monitor`、`crates/notification`、`crates/capture`。桌面端复用 `frontend` 的 Vue 3 生产资源，使用锁定的 Tauri `3.0.0-alpha.7`。保留 Python 版入口用于回归对照。
-
-建议在 Windows 上使用 Rust 1.95 或更高版本、MSVC C++ 生成工具和 Windows SDK。完整构建还需要 Node.js 22 及 npm。只构建 CLI 时执行 `cargo build --locked --release -p rpm-cli`，无需前端构建和 Tauri。
+手动截图会读取指定窗口或已连接的 ADB 设备。以下命令仅供用户在确认目标后自行执行。
 
 ```powershell
-npm --prefix frontend ci
-npm --prefix frontend run typecheck
-npm --prefix frontend test
-npm --prefix frontend run build
-cargo fmt --all --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
-cargo build --workspace --release --locked
+.\current\2RPM.exe screenshot --source window --target '窗口完整标题' --output .\shot.png
+.\current\2RPM.exe screenshot --source 'adb:设备序列号' --output .\images
+.\current\2RPM.exe screenshot --source 'adb:设备序列号' --output .\shot.raw
 ```
 
-产物在 `target\release`。GNU 构建需要可用的 MinGW 链接工具与资源编译器，分发时一并携带构建目录内的 WebView2 加载库。
+窗口需要唯一匹配，标题末尾支持 `@{version}`。ADB 使用已运行的本机服务，默认端口为 5037。常规格式包括 PNG、JPEG 和 WebP。目录模式使用 JPEG 并自动编号。`.raw` 输出使用 2RAW 格式，不能同时上传。
 
-可执行 `2RPM-GUI.exe --smoke-test` 验证实际 WebView2 通信。界面收到初始状态并带版本号再次轮询后自行退出。另有 `npm --prefix frontend run test:e2e` 用 Playwright 和模拟桥接验证界面，需要预先安装对应版本的 Chromium。
+`--upload` 支持单个内联 YAML 图床映射，多个映射用分号分隔。手动指定多个图床时，每个站点都会收到图片。支持 catbox、wmimg、beeimg、beeimg_cn、boltp 和 superbed。可将图床令牌写成 `'${IMAGE_HOST_TOKEN}'` 并在启动前设置对应环境变量。beeimg_cn 与 boltp 可自动查询存储编号，已选存储被明确拒绝时会刷新列表，排除原编号后最多重试一次。
+
+## 检查和应用更新
+
+1. 打开“设置”。需要继续接收 Alpha 等预发布版本时，启用“预发布版本”。
+2. 点击“检查更新”。确认版本后选择是否自动重启界面，再点击“下载更新”。
+3. 校验完成后，保存草稿并结束当前测试，关闭同一应用目录下的 CLI 和其他配置窗口。点击“确认安装”，当前窗口会退出，Velopack 接管更新。
+
+GUI 和 CLI 使用同一完整包。安装版保留安装布局，便携版原地更新。下载过程中取消会撤销安装计划，已经开始的网络传输可能继续完成。重新启动不会自动安装已取消的包。
+
+请把配置、日志和自建文件保存在 `current` 之外，升级会替换该目录。不要将个人文件存进 `packages`。从未打包的构建目录直接运行时，只提供发布页入口。旧版 Python 应用需先安装或解压新的发行包，再打开配置副本。
+
+## 旧配置与验证边界
+
+- 新版要求 `monitor.mode` 和非空的 `monitor.target`。历史的 `task`、`launch`、`wait` 顶层布局等会收到迁移提示。读取和校验不会重写 YAML。
+- 兼容旧通道别名及位置参数。建议将配置逐步改成有名称的字段列表。外部动作、脚本参数和 Webhook 地址都可能产生实际副作用，运行前请核对。
+- 预览包未做 Windows 代码签名。可对照可信来源提供的 `SHA256SUMS.txt` 检查文件。摘要不能代替发布者签名。
+- 不同 Windows 权限、计划任务历史、实际窗口、ADB 设备、图床和推送服务需在各自环境验证。请先用测试目标和本地预览检查配置。
