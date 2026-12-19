@@ -85,6 +85,7 @@ const UPDATE_MESSAGES: Record<string, string> = {
   busy: '请先完成当前操作或结束测试，再继续更新。',
   package_busy: '请先关闭同一目录下正在运行的 CLI 和其他配置窗口，再确认安装。',
   unsaved_changes: '请先保存或放弃配置修改，再确认安装。',
+  managed_directory: '升级会替换 current 目录，请先将配置另存到该目录之外。',
   conflict: '磁盘配置已改变，请先处理冲突。',
   stale_generation: '更新状态已变化，请重新检查。',
   no_candidate: '所选组件没有可用更新。',

@@ -58,6 +58,28 @@ fn launch_requires_cli_identity() {
     );
 }
 
+/// 升级会替换 current，不能把用户编辑留在这个目录中。
+#[test]
+fn managed_version_directory_requires_save_as() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("current");
+    fs::create_dir(&bin).unwrap();
+    fs::write(dir.path().join("Update.exe"), b"fixture").unwrap();
+    fs::write(bin.join("sq.version"), b"fixture").unwrap();
+    let mut s = open(&bin);
+    edit(&mut s, "monitor.target", Value::Null, json!("changed.exe"));
+    assert_eq!(act(&mut s, "save", json!({}))["code"], "managed_directory");
+    assert_eq!(
+        config::read(&bin.join("config.yaml")).unwrap(),
+        config::EXAMPLE
+    );
+    let mut clean = Session::new(bin.clone(), Some(bin.join("config.yaml")), |_| None);
+    assert_eq!(
+        act(&mut clean, "confirm_update", json!({}))["code"],
+        "managed_directory"
+    );
+}
+
 /// 空目标必须在弹出保存对话框之前提示，不能生成演示文件。
 #[test]
 fn blank_target_is_reported_before_save_dialog() {

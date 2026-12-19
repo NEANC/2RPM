@@ -287,6 +287,9 @@ impl Session {
             "check_updates" => self.update.check(self.prefs["allow_prerelease"] == true),
             "prepare_update" => self.update.prepare(p),
             "confirm_update" => {
+                if self.doc.path().is_some_and(|file| self.version_file(file)) {
+                    return Err("managed_directory");
+                }
                 if self.doc.dirty() {
                     return Err("unsaved_changes");
                 }
@@ -424,6 +427,17 @@ impl Session {
         true
     }
 
+    /// 解析父目录的真实路径，防止升级时丢失保存在版本目录内的配置。
+    fn version_file(&self, file: &Path) -> bool {
+        if self.root == self.bin {
+            return false;
+        }
+        let parent = file.parent().and_then(|path| path.canonicalize().ok());
+        parent
+            .zip(self.bin.canonicalize().ok())
+            .is_some_and(|(path, bin)| path.starts_with(bin))
+    }
+
     /// 已有文件走原文基线检查，另存为依赖系统覆盖确认并复核目标快照。
     fn save(&mut self, as_new: bool) -> Outcome {
         self.save_at = None;
@@ -441,6 +455,12 @@ impl Session {
             if file.extension().is_none() {
                 file.set_extension("yaml");
             }
+            if self.version_file(&file) {
+                self.diagnostics = vec![issue(
+                    "请将配置保存到 current 目录之外，以便升级后继续使用。",
+                )];
+                return Err("managed_directory");
+            }
             if self.doc.path() == Some(file.as_path()) {
                 self.doc.save()
             } else {
@@ -452,6 +472,12 @@ impl Session {
                 self.doc.save_as(&file, base.as_deref())
             }
         } else {
+            if self.doc.path().is_some_and(|file| self.version_file(file)) {
+                self.diagnostics = vec![issue(
+                    "请将配置另存到 current 目录之外，以便升级后继续使用。",
+                )];
+                return Err("managed_directory");
+            }
             self.doc.save()
         };
         match result {
