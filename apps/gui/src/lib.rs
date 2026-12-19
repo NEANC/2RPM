@@ -2,3 +2,4 @@
 mod editor;
 mod pages;
 pub mod session;
+pub mod worker;

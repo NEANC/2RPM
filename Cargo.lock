@@ -2742,6 +2742,7 @@ dependencies = [
 name = "rpm-gui"
 version = "5.0.0-alpha.1"
 dependencies = [
+ "base64 0.22.1",
  "rfd",
  "rpm-capture",
  "rpm-core",

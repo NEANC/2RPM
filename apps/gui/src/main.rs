@@ -69,6 +69,9 @@ fn main() {
     let exe = env::current_exe().expect("读取程序路径");
     let root = exe.parent().unwrap();
     let args: Vec<String> = env::args().skip(1).collect();
+    if args == ["--internal-worker"] {
+        return rpm_gui::worker::serve();
+    }
     if args.iter().any(|s| s == "--self-update-verify") {
         std::process::exit(rpm_core::verify(&exe, &args));
     }

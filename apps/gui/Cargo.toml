@@ -8,6 +8,7 @@ name = "2RPM-GUI"
 path = "src/main.rs"
 
 [dependencies]
+base64 = "0.22"
 rpm-core = { path = "../../crates/core" }
 rpm-notification = { path = "../../crates/notification" }
 rpm-capture = { path = "../../crates/capture" }
