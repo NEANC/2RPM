@@ -735,7 +735,16 @@ fn deliver(provider: &str, c: &Value, title: &str, content: &str) -> Result<(), 
     } else {
         req.json(&body).send()
     }
-    .map_err(|_| "网络请求失败".to_string())?;
+    .map_err(|error| {
+        if error.is_timeout() {
+            "网络请求超时，未确认是否送达"
+        } else if error.is_connect() {
+            "无法连接推送服务"
+        } else {
+            "网络请求失败"
+        }
+        .to_string()
+    })?;
     if !response.status().is_success() {
         return Err(format!("HTTP {}", response.status().as_u16()));
     }
@@ -748,15 +757,25 @@ fn deliver(provider: &str, c: &Value, title: &str, content: &str) -> Result<(), 
     Ok(())
 }
 
+/// 只提取数字回执，不将服务端正文、请求地址或凭据带入诊断。
+fn check_receipt(service: &str, code: &Value) -> Result<(), String> {
+    match code.as_i64().or_else(|| code.as_str()?.parse::<i64>().ok()) {
+        Some(0) => Ok(()),
+        Some(number) => Err(format!("{service}返回错误码 {number}")),
+        None => Err(format!("{service}未返回有效回执")),
+    }
+}
+
 /// Rejects provider business errors without returning response bodies or credentials.
 fn check_business_response(provider: &str, value: &Value) -> Result<(), String> {
-    if matches!(provider, "serverchan" | "serverchanturbo")
-        && (value["code"] != 0 || value.pointer("/data/errno").is_some_and(|v| v != 0))
-    {
-        return Err("Server酱未确认接收消息".into());
+    if matches!(provider, "serverchan" | "serverchanturbo") {
+        check_receipt("Server酱", &value["code"])?;
+        if let Some(errno) = value.pointer("/data/errno") {
+            check_receipt("Server酱", errno)?;
+        }
     }
-    if provider == "dingtalk" && value["errcode"] != 0 {
-        return Err("钉钉未确认接收消息".into());
+    if provider == "dingtalk" {
+        check_receipt("钉钉", &value["errcode"])?;
     }
     if provider == "wpush" {
         if value.get("code").and_then(Value::as_i64) != Some(0) {
@@ -1413,6 +1432,17 @@ mod tests {
             }
             let ok = json!({"code":0,"message":"","data":{"errno":0,"pushid":"test"}});
             assert!(check_business_response(provider, &ok).is_ok());
+            assert!(
+                check_business_response(provider, &json!({"code":"0","data":{"errno":"0"}}))
+                    .is_ok()
+            );
+            let error = check_business_response(
+                provider,
+                &json!({"code":0,"data":{"errno":12,"error":"private-body"}}),
+            )
+            .unwrap_err();
+            assert!(error.contains("12"));
+            assert!(!error.contains("private-body"));
         }
     }
 

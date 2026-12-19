@@ -100,11 +100,14 @@ fn notify(channels: &[Value]) -> Value {
     let mut sent = 0;
     for channel in channels {
         let cfg = json!({"push":{"push_channel_settings":{"channels":[channel]},"templates":{"test":{"enable":true,"title":"2RPM 通知测试","content":"这是一条来自 2RPM 的测试消息。"}},"retry":{"max_count":1}}});
-        let ok = rpm_notification::send(&cfg, "test", &json!({})).is_ok();
-        if ok {
-            sent += 1;
-        }
-        rows.push(json!({"provider":channel["provider"],"status":if ok{"success"}else{"failure"},"reason":if ok{""}else{"发送失败，请检查通道设置"}}));
+        let (status, reason) = match rpm_notification::send(&cfg, "test", &json!({})) {
+            Ok(()) => {
+                sent += 1;
+                ("success", String::new())
+            }
+            Err(reason) => ("failure", reason),
+        };
+        rows.push(json!({"provider":channel["provider"], "status":status, "reason":reason}));
     }
     let status = if sent == 0 {
         "failure"
@@ -158,6 +161,40 @@ pub fn serve() {
         serde_json::from_reader(io::stdin().lock().take(48 * 1024 * 1024)).unwrap_or(Value::Null);
     let result = process(&input).unwrap_or_else(|msg| failure(&msg));
     let _ = serde_json::to_writer(io::stdout().lock(), &result);
+}
+
+/// 失败回执只显示服务错误码，不能泄露地址、令牌或响应正文。
+#[test]
+fn notify_keeps_error_code_without_body_or_credentials() {
+    use std::{io::Write, net::TcpListener};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!(
+        "http://{}/?access_token=private-token",
+        listener.local_addr().unwrap()
+    );
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0; 4096];
+        let _ = stream.read(&mut request).unwrap();
+        let body = r#"{"errcode":310000,"errmsg":"private-body"}"#;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .unwrap();
+    });
+    let result = notify(&[json!({"provider":"dingtalk","webhook":url,"secret":"private-secret"})]);
+    server.join().unwrap();
+    assert_eq!(result["status"], "failure");
+    assert!(
+        result["channels"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("310000")
+    );
+    assert!(!result.to_string().contains("private-"));
 }
 
 /// 用本地子进程模拟临时还原后等待重绘，验证取消不会打断恢复步骤。
