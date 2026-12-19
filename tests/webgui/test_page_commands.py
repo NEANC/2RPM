@@ -197,6 +197,38 @@ def test_validate_maps_list_item_issue_to_stable_id(h, monkeypatch):
     assert issues[0]['page'] == 'screenshot'
 
 
+def test_validation_exception_is_not_a_clean_draft(h, monkeypatch):
+    """规则执行异常时明确告知本次校验未完成，且不泄露异常原文。"""
+    def fail_analysis(*args, **kwargs):
+        """模拟规则运行失败。"""
+        raise ValueError('secret-token')
+
+    monkeypatch.setattr(session_module, 'analyze_config', fail_analysis)
+    reply = h.action('validate')
+
+    assert reply.status == 'error'
+    assert reply.code == 'validation_unavailable'
+    assert reply.state.diagnostics[0]['code'] == 'validation_unavailable'
+    assert 'secret-token' not in str(reply.state.diagnostics)
+
+
+def test_reloaded_issues_use_new_row_ids(h, monkeypatch):
+    """重新加载会重建行身份，错误定位必须指向重建后的行。"""
+    h.action('set_preferences', auto_save=False)
+    h.action('list_add', list='targets')
+    issue = Issue(('push', 'screenshot', 'targets', 0, 'target'),
+                  'target', 'error', '目标无效')
+
+    def analyze(tree, **kwargs):
+        """返回可定位的目标错误。"""
+        return Candidate(tree, (issue,), ())
+
+    monkeypatch.setattr(session_module, 'analyze_config', analyze)
+    h.session.adopt_external(h.session.draft_document)
+    state = h.session.state_view()
+    assert state.diagnostics[0]['item_id'] == state.rows[TARGETS_KEY][0]
+
+
 def test_list_add_delete_move_keep_stable_ids(h):
     """三列表增删移动后稳定身份与草稿顺序一致。"""
     h.action('set_preferences', auto_save=False)

@@ -135,7 +135,7 @@ def _diagnose(tree, path, program_dir=None, rows=None):
         rows: 列表键到稳定身份元组的映射。
 
     Returns:
-        tuple[dict, ...]: 诊断字典；规则失败时为空。
+        tuple[dict, ...]: 诊断字典，规则执行失败时返回脱敏提示。
     """
     if path is not None:
         config_dir = Path(path).parent
@@ -148,7 +148,10 @@ def _diagnose(tree, path, program_dir=None, rows=None):
             tree, config_dir=config_dir,
             defaults=get_default_config(for_file_creation=True))
     except Exception:
-        return ()
+        return ({
+            'kind': 'notice', 'code': 'validation_unavailable',
+            'message': '校验未能完成，请重试或检查配置文件格式。',
+        },)
     rows = rows if rows is not None else {}
     return tuple(
         {
@@ -744,9 +747,9 @@ class Session:
         self._drop_notices({'save_failed', 'external_change', 'unreadable'})
         self._windows = []
         self._preview = None
+        self._seed()
         self._diagnostics = _diagnose(
             document.tree, document.path, self._program_dir, self._rows)
-        self._seed()
         self._state_version += 1
         self._test_service.on_document_changed()
         self._launch_service.on_document_changed()
@@ -1814,6 +1817,9 @@ class Session:
         self._diagnostics = _diagnose(
             self._draft.tree, self.path, self._program_dir, self._rows)
         self._state_version += 1
+        if any(item['code'] == 'validation_unavailable'
+               for item in self._diagnostics):
+            return self._error(request_id, 'validation_unavailable')
         return self._ok(request_id, 'validated')
 
     def _preview_action(self, command):
