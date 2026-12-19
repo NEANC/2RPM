@@ -375,6 +375,18 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// 未加引号的旧版内联映射也要按 YAML 原位置传参。
+    #[test]
+    fn yaml_positions_follow_source_order() {
+        let text = "monitor: {target: demo.exe}\npush:\n  push_channel_settings:\n    channels: {telegram, zzz, aaa}\n";
+        let raw = crate::config::parse(text).unwrap();
+        let effective = crate::config::effective(&raw);
+        assert_eq!(
+            effective.pointer(crate::config::CHANNELS).unwrap(),
+            &json!([{"provider":"telegram","token":"zzz","userid":"aaa"}])
+        );
+    }
+
     /// 验证旧通道格式、通道别名和位置参数类型的兼容处理。
     #[test]
     fn parses_legacy_push_channel_forms() {
