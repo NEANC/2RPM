@@ -7,6 +7,102 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+#[derive(Clone, Debug)]
+struct WindowTarget {
+    text: String,
+    base: String,
+    versioned: bool,
+}
+
+/// 解析可选的尾随窗口版本标记，拒绝位置错误或重复标记。
+fn parse_window_target(text: &str) -> Result<WindowTarget, String> {
+    if text.trim().is_empty() {
+        return Err("窗口目标无效".into());
+    }
+    let Some(position) = text.find("@{") else {
+        return Ok(WindowTarget {
+            text: text.into(),
+            base: text.into(),
+            versioned: false,
+        });
+    };
+    let marker = &text[position..];
+    if text[position + 2..].contains("@{")
+        || position == 0
+        || text[..position].trim().is_empty()
+        || !matches!(marker, "@{version}" | "@{VERSION}" | "@{Version}")
+    {
+        return Err("窗口目标版本标记无效".into());
+    }
+    Ok(WindowTarget {
+        text: text.into(),
+        base: text[..position].into(),
+        versioned: true,
+    })
+}
+
+/// 判断窗口标题是否与精确目标或受支持的版本后缀相符。
+fn matches_window_title(target: &WindowTarget, title: &str) -> bool {
+    if !target.versioned {
+        return title == target.text;
+    }
+    if title
+        .chars()
+        .any(|character| character.is_control() || matches!(character, '\u{2028}' | '\u{2029}'))
+    {
+        return false;
+    }
+    let title_lower = title.to_lowercase();
+    let base_lower = target.base.to_lowercase();
+    if title_lower == base_lower {
+        return true;
+    }
+    title.char_indices().any(|(index, character)| {
+        character == ' '
+            && title[..index].to_lowercase() == base_lower
+            && valid_window_suffix(title[index..].trim_start())
+    })
+}
+
+/// 匹配版本号或提交哈希形式的窗口标题后缀。
+fn valid_window_suffix(suffix: &str) -> bool {
+    let lower = suffix.to_lowercase();
+    let version = if lower.starts_with("version ") {
+        &suffix[8..]
+    } else if lower.starts_with('v') {
+        suffix[1..].trim_start()
+    } else {
+        suffix
+    };
+    let hash = version.strip_prefix('g').unwrap_or(version);
+    if (7..=64).contains(&hash.len()) && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return true;
+    }
+    let end = version
+        .char_indices()
+        .take_while(|(_, character)| character.is_ascii_digit() || *character == '.')
+        .last()
+        .map(|(index, character)| index + character.len_utf8());
+    let Some(end) = end else {
+        return false;
+    };
+    let components: Vec<_> = version[..end].split('.').collect();
+    if !(2..=4).contains(&components.len())
+        || components
+            .iter()
+            .any(|part| part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return false;
+    }
+    let rest = &version[end..];
+    rest.is_empty() || (rest.starts_with([' ', '+', '-']) && !rest.chars().any(char::is_control))
+}
+
+/// 检测 ADB 标识符中疑似窗口版本标记的输入。
+fn has_window_marker_candidate(text: &str) -> bool {
+    text.to_ascii_lowercase().contains("@{version")
+}
+
 /// 验证截图配置中的目标列表结构。
 pub fn validate(config: &Value) -> Result<(), String> {
     let Some(section) = config.pointer("/push/screenshot") else {
@@ -18,10 +114,14 @@ pub fn validate(config: &Value) -> Result<(), String> {
         }
         for target in targets.as_array().unwrap() {
             let provider = target.get("provider").and_then(Value::as_str).unwrap_or("");
-            if !matches!(provider, "adb" | "window")
-                || target.get("target").and_then(Value::as_str).is_none()
-            {
+            let name = target.get("target").and_then(Value::as_str).unwrap_or("");
+            if !matches!(provider, "adb" | "window") || name.is_empty() {
                 return Err("截图目标必须包含 provider 和 target".into());
+            }
+            if provider == "window" {
+                parse_window_target(name)?;
+            } else if has_window_marker_candidate(name) {
+                return Err("ADB 序列号无效".into());
             }
         }
     }
@@ -160,13 +260,14 @@ fn save_retained(root: &Path, event: &str, index: usize, bytes: &[u8]) -> Result
 
 /// 从标题精确匹配的窗口捕获 PNG，并编码为请求格式。
 pub fn capture_window(title: &str, format: &str) -> Result<Vec<u8>, String> {
+    let target = parse_window_target(title)?;
     #[cfg(windows)]
     {
-        windows_capture::capture(title, format)
+        windows_capture::capture(&target, format)
     }
     #[cfg(not(windows))]
     {
-        let _ = (title, format);
+        let _ = (target, format);
         Err("窗口截图仅支持 Windows".into())
     }
 }
@@ -1091,14 +1192,14 @@ mod windows_capture {
     }
 
     /// Capture a titled window with PrintWindow into a top-down 32-bit DIB.
-    pub(super) fn capture(title: &str, format: &str) -> Result<Vec<u8>, String> {
+    pub(super) fn capture(title: &super::WindowTarget, format: &str) -> Result<Vec<u8>, String> {
         let mut windows: Vec<(HWND, String)> = Vec::new();
         unsafe {
             EnumWindows(Some(collect), &mut windows as *mut _ as LPARAM);
         }
         let matches: Vec<_> = windows
             .into_iter()
-            .filter(|(_, name)| name == title)
+            .filter(|(_, name)| super::matches_window_title(title, name))
             .collect();
         if matches.len() != 1 {
             return Err("窗口标题未匹配到唯一窗口".into());
@@ -1198,6 +1299,23 @@ mod tests {
             .write_to(&mut cursor, ImageFormat::Png)
             .unwrap();
         cursor.into_inner()
+    }
+
+    /// 窗口版本标记匹配覆盖版本号、哈希、精确标题和无效标记。
+    #[test]
+    fn matches_window_version_suffixes() {
+        let target = parse_window_target("Game@{version}").unwrap();
+        for title in ["Game", "Game v1.2", "Game VERSION 1.2.3.4", "Game abcdef0"] {
+            assert!(matches_window_title(&target, title), "{title}");
+        }
+        for title in ["Game 1", "Game 1.2.3.4.5", "Game xyz", "Game\u{2028}1.2"] {
+            assert!(!matches_window_title(&target, title), "{title}");
+        }
+        let exact = parse_window_target("Game").unwrap();
+        assert!(matches_window_title(&exact, "Game"));
+        assert!(!matches_window_title(&exact, "game"));
+        assert!(parse_window_target("Game@{version} extra").is_err());
+        assert!(parse_window_target("Game@{version} @{version}").is_err());
     }
 
     /// 覆盖支持格式编码及不支持格式拒绝。
