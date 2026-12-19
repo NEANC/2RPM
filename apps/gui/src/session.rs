@@ -2,6 +2,7 @@
 use crate::{
     editor::{Editor, Outcome},
     pages,
+    test_flow::TestFlow,
 };
 use rpm_core::{config, document::Document};
 use serde_json::{Value, json};
@@ -23,6 +24,7 @@ pub struct Session {
     prefs: Value,
     preview: Value,
     windows: Vec<String>,
+    tests: TestFlow,
     transaction: Value,
     conflict: Value,
     diagnostics: Vec<Value>,
@@ -62,6 +64,7 @@ impl Session {
             prefs,
             preview: Value::Null,
             windows: vec![],
+            tests: TestFlow::default(),
             transaction: Value::Null,
             conflict: Value::Null,
             diagnostics,
@@ -92,7 +95,7 @@ impl Session {
         let version = env!("CARGO_PKG_VERSION");
         let data = json!({"document":self.identity(),"revision":self.revision,"acknowledged_seq":self.seq,"state_version":self.version,
             "dirty":dirty,"save_status":status,"path":self.doc.path(),"conflict":self.conflict,"diagnostics":self.diagnostics,
-            "transaction":self.transaction,"test":null,"launch":null,"page_data":pages::view(&self.doc,&self.prefs,&self.preview,&self.windows),
+            "transaction":self.transaction,"test":self.tests.view,"launch":null,"page_data":pages::view(&self.doc,&self.prefs,&self.preview,&self.windows),
             "update":{"phase":"idle","install_enabled":false,"check_enabled":false,"components":{"gui":{"current":version,"candidate":null},"cli":{"current":null,"candidate":null}}}});
         state
             .as_object_mut()
@@ -104,6 +107,9 @@ impl Session {
     /// 只在发生变更时返回完整快照，间隔检查磁盘基线和延迟自动保存。
     pub fn poll(&mut self, after: u64) -> Value {
         self.connected = true;
+        if self.tests.poll() {
+            self.version += 1;
+        }
         if self.check_at.elapsed() >= Duration::from_secs(1) {
             self.check_at = Instant::now();
             if self.transaction.is_null() && self.doc.changed_on_disk() {
@@ -119,6 +125,16 @@ impl Session {
             self.version += 1;
         }
         json!({"state_version":self.version,"state":(self.version>after).then(||self.view())})
+    }
+
+    /// 预览仅限当前结果缓存。
+    pub fn preview_image(&self, id: &str) -> Option<String> {
+        self.tests.preview(id)
+    }
+
+    /// 将原生选择绑定到对应上传事务。
+    pub fn choose_image(&mut self, context: &Value) -> Option<PathBuf> {
+        self.tests.choose(context, self.picker)
     }
 
     /// 统一处理命令并回传服务端状态，拒绝旧文档和过期编辑。
@@ -159,6 +175,9 @@ impl Session {
 
     /// 草稿改变后取消旧的确认和模板预览。
     fn modified(&mut self) {
+        if self.tests.view["stage"] == "preparing" {
+            self.tests = TestFlow::default();
+        }
         self.revision += 1;
         self.preview = Value::Null;
         self.diagnostics.clear();
@@ -187,6 +206,7 @@ impl Session {
 
     /// 在切换成功后重置文档相关状态，保留界面偏好和全局版本号。
     fn replace(&mut self, doc: Document) {
+        self.tests = TestFlow::default();
         self.editor = Editor::new(&doc.data);
         self.doc = doc;
         self.generation += 1;
@@ -203,6 +223,32 @@ impl Session {
     /// 保存、打开、列表调整、模板预览与系统操作。
     fn action(&mut self, name: &str, p: &Value) -> Outcome {
         match name {
+            "prepare_test" | "retry_test" => {
+                if !self.conflict.is_null() {
+                    return Err("conflict");
+                }
+                let kind = if name == "retry_test" {
+                    &self.tests.view["kind"]
+                } else {
+                    &p["kind"]
+                }
+                .as_str()
+                .ok_or("invalid_test_parameters")?
+                .to_owned();
+                self.tests
+                    .prepare(&kind, self.identity(), self.revision, self.version)
+            }
+            "select_test" => self.tests.select(p, &self.editor, &self.doc.data),
+            "cancel_test" => self.tests.cancel(p),
+            "hide_result" | "show_result" if !self.tests.view.is_null() => {
+                self.tests.view["visible"] = json!(name == "show_result");
+                Ok("changed")
+            }
+            "close" if self.tests.view["active"] == true => {
+                self.ask("close", "awaiting_test", &["end_test", "cancel"]);
+                Ok("awaiting_choice")
+            }
+            "open" | "new" if self.tests.view["active"] == true => Err("test_active"),
             "validate" => {
                 self.valid();
                 Ok("validated")
@@ -268,7 +314,10 @@ impl Session {
     fn switch(&mut self, name: &str) -> Outcome {
         match name {
             "new" => self.replace(Document::blank()),
-            "close" => self.exit_requested = true,
+            "close" => {
+                self.tests = TestFlow::default();
+                self.exit_requested = true;
+            }
             "open" | "reload" => {
                 let path = if name == "open" {
                     (self.picker)("open")
@@ -296,6 +345,16 @@ impl Session {
         if c["revision"] != self.revision {
             return Err("stale_revision");
         }
+        if self.tests.view["phase"] == "awaiting_send"
+            && c["transaction_id"] == self.tests.view["transaction_id"]
+        {
+            if !self.conflict.is_null() || self.doc.changed_on_disk() {
+                self.tests = TestFlow::default();
+                self.report_conflict();
+                return Err("conflict");
+            }
+            return self.tests.confirm(c);
+        }
         let txn = &self.transaction;
         if txn.is_null()
             || c["transaction_id"] != txn["id"]
@@ -311,6 +370,10 @@ impl Session {
         }
         let txn = self.transaction.take();
         match choice {
+            "end_test" => {
+                self.tests = TestFlow::default();
+                self.action("close", &json!({}))
+            }
             "cancel" => Ok("cancelled"),
             "reload" => self.switch("reload"),
             "save_as" => self.save(true),

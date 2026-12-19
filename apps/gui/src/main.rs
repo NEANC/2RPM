@@ -53,6 +53,18 @@ fn poll(after_version: u64, host: State<'_, Host>, app: AppHandle) -> Value {
     result
 }
 
+/// 取回当前测试的临时截图。
+#[tauri::command]
+fn preview(preview_id: String, host: State<'_, Host>) -> Option<String> {
+    host.session.lock().unwrap().preview_image(&preview_id)
+}
+
+/// 仅在有效的上传事务中使用系统选择器。
+#[tauri::command]
+fn choose_image(context: Value, host: State<'_, Host>) -> Option<PathBuf> {
+    host.session.lock().unwrap().choose_image(&context)
+}
+
 /// 支持拖放和旧版显式配置参数。无参数时打开默认配置或新草稿。
 fn startup_path(root: &std::path::Path, args: &[String]) -> Result<Option<PathBuf>, &'static str> {
     let name = match args {
@@ -94,7 +106,12 @@ fn main() {
             session: Mutex::new(session),
             smoke,
         })
-        .invoke_handler(tauri::generate_handler![dispatch, poll])
+        .invoke_handler(tauri::generate_handler![
+            dispatch,
+            poll,
+            preview,
+            choose_image
+        ])
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let host = window.state::<Host>();

@@ -123,3 +123,58 @@ fn preview_without_delivery() {
     assert_eq!(preview["conditions"]["channels"], false);
     assert!(preview["content"].as_str().unwrap().contains("notepad.exe"));
 }
+
+/// 外发测试在确认之前不得创建工作进程，编辑后使旧确认失效。
+#[test]
+fn notify_requires_current_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(dir.path());
+    let first = act(
+        &mut s,
+        "list_add",
+        json!({"list":"channels","provider":"custom"}),
+    );
+    let key = "push.push_channel_settings.channels";
+    let id = first["state"]["rows"][key][0].clone();
+    edit(
+        &mut s,
+        &format!("{key}.url"),
+        id,
+        json!("http://127.0.0.1:1"),
+    );
+    let r = act(&mut s, "prepare_test", json!({"kind":"notify"}));
+    let txn = &r["state"]["test"];
+    assert_eq!(txn["phase"], "awaiting_parameters");
+    let send = act(
+        &mut s,
+        "select_test",
+        json!({"parameters":{},"transaction_id":txn["transaction_id"]}),
+    );
+    assert_eq!(send["state"]["test"]["phase"], "awaiting_send");
+    assert_eq!(send["state"]["test"]["active"], false);
+    edit(&mut s, "monitor.target", Value::Null, json!("worker.exe"));
+    let stale=s.dispatch(json!({"type":"confirm","request_id":"c","transaction_id":txn["transaction_id"],"revision":txn["revision"],"document":txn["document"],"choice":"send"}));
+    assert_eq!(stale["status"], "error");
+    assert!(stale["state"]["test"].is_null());
+}
+
+/// 上传图片必须来自本次原生选择，不能注入任意路径。
+#[test]
+fn upload_rejects_unselected_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(dir.path());
+    let hosts = act(&mut s, "list_add", json!({"list":"image_host"}));
+    let id = &hosts["state"]["rows"]["push.screenshot.image_host"][0];
+    let request = act(&mut s, "prepare_test", json!({"kind":"upload"}));
+    let txn = &request["state"]["test"]["transaction_id"];
+    let r = act(
+        &mut s,
+        "select_test",
+        json!({"transaction_id":txn,"parameters":{"image_path":"fake.png","host_item_id":id}}),
+    );
+    assert_eq!(r["code"], "invalid_test_parameters");
+    assert_eq!(
+        act(&mut s, "cancel_test", json!({"transaction_id":txn}))["status"],
+        "ok"
+    );
+}

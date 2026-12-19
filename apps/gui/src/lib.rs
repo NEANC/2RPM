@@ -2,4 +2,5 @@
 mod editor;
 mod pages;
 pub mod session;
+mod test_flow;
 pub mod worker;
