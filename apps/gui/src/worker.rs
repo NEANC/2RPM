@@ -11,14 +11,16 @@ use std::{
 };
 
 pub(crate) struct Worker {
-    child: Child,
+    child: Option<Child>,
     response: Receiver<Value>,
     started: Instant,
+    window_preview: bool,
 }
 
 impl Worker {
     /// 从当前 GUI 可执行文件启动一次性工作进程。
     pub(crate) fn start(payload: Value) -> Result<Self, &'static str> {
+        let window_preview = payload["kind"] == "capture" && payload["source"] == "window";
         let mut child = Command::new(std::env::current_exe().map_err(|_| "test_unavailable")?)
             .arg("--internal-worker")
             .creation_flags(0x08000000)
@@ -38,9 +40,10 @@ impl Worker {
             }
         });
         Ok(Self {
-            child,
+            child: Some(child),
             response: rx,
             started: Instant::now(),
+            window_preview,
         })
     }
 
@@ -57,13 +60,33 @@ impl Worker {
 }
 
 impl Drop for Worker {
-    /// 无论完成、取消或切换文档，都不保留后台子进程。
+    /// 网络请求立即终止。仅窗口预览在后台留出还原窗口的时间，不阻塞界面。
     fn drop(&mut self) {
-        if self.child.try_wait().ok().flatten().is_none() {
-            let _ = self.child.kill();
+        let mut child = self.child.take().unwrap();
+        if child.try_wait().ok().flatten().is_some() {
+            return;
         }
-        let _ = self.child.wait();
+        if self.window_preview {
+            thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < deadline {
+                    if child.try_wait().ok().flatten().is_some() {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(40));
+                }
+                terminate(child);
+            });
+        } else {
+            terminate(child);
+        }
     }
+}
+
+/// 结束仍在运行的子进程并回收句柄。
+fn terminate(mut child: Child) {
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// 只返回中文诊断，不回传请求数据。
@@ -135,4 +158,38 @@ pub fn serve() {
         serde_json::from_reader(io::stdin().lock().take(48 * 1024 * 1024)).unwrap_or(Value::Null);
     let result = process(&input).unwrap_or_else(|msg| failure(&msg));
     let _ = serde_json::to_writer(io::stdout().lock(), &result);
+}
+
+/// 用本地子进程模拟临时还原后等待重绘，验证取消不会打断恢复步骤。
+#[test]
+fn cancelling_window_preview_allows_restoration() {
+    use std::io::{BufRead, BufReader};
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = Command::new("powershell.exe")
+        .args([
+            "-NoProfile", "-NonInteractive", "-Command",
+            "Write-Output 'ready'; Start-Sleep -Milliseconds 300; [IO.File]::WriteAllText('restored', 'ok')",
+        ])
+        .current_dir(dir.path())
+        .creation_flags(0x08000000)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(line.trim(), "ready");
+    let (_tx, response) = mpsc::channel();
+    drop(Worker {
+        child: Some(child),
+        response,
+        started: Instant::now(),
+        window_preview: true,
+    });
+    let restored = dir.path().join("restored");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !restored.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(restored.exists());
 }
