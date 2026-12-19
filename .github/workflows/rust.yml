@@ -1,0 +1,69 @@
+name: Windows Rust 与 Vue
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'Cargo.*'
+      - 'crates/**'
+      - 'apps/**'
+      - 'frontend/**'
+      - '.github/workflows/rust.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: 构建和测试内嵌界面
+        working-directory: frontend
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          npm ci
+          npm run typecheck
+          npm test
+          npm run build
+
+      - name: 配置 Windows Rust 工具链
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          rustup default stable
+          rustc --version
+
+      - name: 检查格式和静态诊断
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: 运行 Rust 测试
+        run: cargo test --workspace --locked
+
+      - name: 构建独立程序
+        run: cargo build --workspace --release --locked
+
+      - name: 校验 CLI 示例配置
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          .\target\release\2RPM.exe --version
+          .\target\release\2RPM.exe --check -c "$PWD\crates\core\src\default.yaml"
+
+      - name: 保存可移植测试包
+        uses: actions/upload-artifact@v7
+        with:
+          name: 2RPM-Windows-x64
+          if-no-files-found: error
+          path: |
+            target/release/2RPM.exe
+            target/release/2RPM-GUI.exe
+            target/release/WebView2Loader.dll
