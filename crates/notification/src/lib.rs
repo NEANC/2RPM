@@ -3,7 +3,7 @@
 use base64::Engine;
 use native_tls::TlsConnector;
 use reqwest::blocking::Client;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -119,35 +119,7 @@ pub fn send(config: &Value, event: &str, variables: &Value) -> Result<(), String
     if template.get("enable").and_then(Value::as_bool) == Some(false) {
         return Ok(());
     }
-    let mut vars = variables.as_object().cloned().unwrap_or_default();
-    vars.insert(
-        "host_name".into(),
-        json!(
-            std::env::var("COMPUTERNAME")
-                .or_else(|_| std::env::var("HOSTNAME"))
-                .unwrap_or_else(|_| "localhost".into())
-        ),
-    );
-    let now = chrono::Local::now();
-    vars.insert(
-        "current_time".into(),
-        json!(now.format("%Y/%m/%d %H:%M:%S").to_string()),
-    );
-    vars.insert(
-        "short_current_time".into(),
-        json!(now.format("%H:%M:%S").to_string()),
-    );
-    let title = render(
-        template.get("title").and_then(Value::as_str).unwrap_or(""),
-        &vars,
-    )?;
-    let content = render(
-        template
-            .get("content")
-            .and_then(Value::as_str)
-            .unwrap_or(""),
-        &vars,
-    )?;
+    let (title, content) = preview(config, event, variables)?;
     let channels = push
         .pointer("/push_channel_settings/channels")
         .and_then(Value::as_array)
@@ -203,54 +175,89 @@ pub fn preview(config: &Value, event: &str, variables: &Value) -> Result<(String
         .or_insert_with(|| json!(now.format("%Y/%m/%d %H:%M:%S").to_string()));
     vars.entry("short_current_time")
         .or_insert_with(|| json!(now.format("%H:%M:%S").to_string()));
-    let title = render(
-        template.get("title").and_then(Value::as_str).unwrap_or(""),
-        &vars,
-    )?;
-    let content = render(
-        template
-            .get("content")
-            .and_then(Value::as_str)
-            .unwrap_or(""),
-        &vars,
-    )?;
-    Ok((title, content))
+    let mut screenshots = vec!["screenshot".to_owned()];
+    if let Some(targets) = config
+        .pointer("/push/screenshot/targets")
+        .and_then(Value::as_array)
+    {
+        for (i, target) in targets.iter().enumerate() {
+            screenshots.push(
+                target["out"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("screenshot_{}", i + 1)),
+            );
+        }
+    }
+    let format = |source: &str| {
+        expand(source, |name| {
+            let screenshot = screenshots.iter().any(|key| key == name)
+                || name.strip_prefix("screenshot_").is_some_and(|number| {
+                    !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
+                });
+            if screenshot && template["capture_screenshot"] == false {
+                return Ok(String::new());
+            }
+            if let Some(v) = vars.get(name) {
+                return Ok(value_string(v));
+            }
+            if screenshot {
+                return Ok("截图失败：未配置该截图目标".into());
+            }
+            Err(format!("通知模板缺少变量：{name}"))
+        })
+    };
+    Ok((
+        format(template["title"].as_str().unwrap_or(""))?,
+        format(template["content"].as_str().unwrap_or(""))?,
+    ))
 }
 
-/// Replaces simple named format fields and reports any missing variable.
-fn render(source: &str, vars: &Map<String, Value>) -> Result<String, String> {
+/// 仅列出参与插值的变量，不把转义后的字面文本当作截图指令。
+pub fn references(template: &Value) -> Result<Vec<String>, String> {
+    let mut names = Vec::new();
+    for field in ["title", "content"] {
+        expand(template[field].as_str().unwrap_or(""), |name| {
+            names.push(name.to_owned());
+            Ok(String::new())
+        })?;
+    }
+    Ok(names)
+}
+
+/// 预览、发送和截图触发均使用同一个严格的命名占位符解析器。
+fn expand(
+    source: &str,
+    mut lookup: impl FnMut(&str) -> Result<String, String>,
+) -> Result<String, String> {
     let mut out = String::new();
     let mut chars = source.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '{' {
-            if chars.peek() == Some(&'{') {
+        match c {
+            '{' | '}' if chars.peek() == Some(&c) => {
                 chars.next();
-                out.push('{');
-                continue;
+                out.push(c);
             }
-            let mut key = String::new();
-            while let Some(&ch) = chars.peek() {
-                chars.next();
-                if ch == '}' {
-                    break;
+            '{' => {
+                let mut name = String::new();
+                loop {
+                    match chars.next() {
+                        Some('}') if !name.is_empty() => break,
+                        Some(ch)
+                            if ch == '_'
+                                || ch.is_ascii_alphabetic()
+                                || (!name.is_empty() && ch.is_ascii_digit()) =>
+                        {
+                            name.push(ch)
+                        }
+                        _ => return Err("通知模板中的变量或花括号无效".into()),
+                    }
                 }
-                key.push(ch);
+                out.push_str(&lookup(&name)?);
             }
-            let key = key.split(['!', ':', '.', '[']).next().unwrap_or("");
-            let val = vars
-                .get(key)
-                .ok_or_else(|| format!("通知模板缺少变量：{key}"))?;
-            out.push_str(
-                val.as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| val.to_string())
-                    .as_str(),
-            );
-        } else if c == '}' && chars.peek() == Some(&'}') {
-            chars.next();
-            out.push('}');
-        } else {
-            out.push(c);
+            '}' => return Err("通知模板中的花括号未配对".into()),
+            _ => out.push(c),
         }
     }
     Ok(out)
@@ -1005,6 +1012,32 @@ mod tests {
         );
     }
 
+    /// 禁用截图时常用占位符为空，损坏的模板和属性访问应直接报错。
+    #[test]
+    fn template_syntax_and_disabled_capture() {
+        let mut cfg = json!({"push":{"templates":{"event":{"title":"{{screenshot}}","content":"开始{custom_shot}{screenshot_5}{screenshot}结束","capture_screenshot":false}},"screenshot":{"targets":[{"out":"custom_shot"}]}}});
+        assert_eq!(
+            preview(&cfg, "event", &json!({})).unwrap(),
+            ("{screenshot}".to_owned(), "开始结束".to_owned())
+        );
+        for text in [
+            "{process_name",
+            "}",
+            "{process_name.bad}",
+            "{screenshot[0]}",
+        ] {
+            cfg["push"]["templates"]["event"]["content"] = json!(text);
+            assert!(
+                preview(
+                    &cfg,
+                    "event",
+                    &json!({"process_name":"demo.exe","screenshot":"fake"})
+                )
+                .is_err()
+            );
+        }
+    }
+
     /// Exposes the field metadata shape expected by the GUI.
     #[test]
     fn provider_catalog_uses_field_descriptors() {
@@ -1047,7 +1080,7 @@ mod tests {
             ("wechatworkbot", "key", "markdown"),
         ] {
             let (url, handle) = local_server("200 OK", "{}");
-            let mut channel = Map::new();
+            let mut channel = serde_json::Map::new();
             channel.insert("provider".into(), json!(provider));
             channel.insert(field_name.into(), json!(url));
             channel.insert("markdown".into(), json!(true));

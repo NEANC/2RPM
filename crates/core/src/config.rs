@@ -139,6 +139,7 @@ pub fn validate(config: &Value, dir: &Path) -> Result<(), String> {
     rpm_capture::validate(config)?;
     for event in EVENTS {
         let template = &config["push"]["templates"][event];
+        rpm_notification::references(template)?;
         if !template["enable"].is_boolean()
             || !template["capture_screenshot"].is_boolean()
             || !template["title"].is_string()

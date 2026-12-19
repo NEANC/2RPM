@@ -86,16 +86,8 @@ pub fn references_capture(config: &Value, event: &str) -> bool {
                 .unwrap_or_else(|| format!("screenshot_{}", i + 1)),
         );
     }
-    ["title", "content"].iter().any(|key| {
-        let text = template[key]
-            .as_str()
-            .unwrap_or("")
-            .replace("{{", "")
-            .replace("}}", "");
-        names
-            .iter()
-            .any(|name| text.contains(&format!("{{{name}}}")))
-    })
+    rpm_notification::references(template)
+        .is_ok_and(|refs| refs.iter().any(|name| names.contains(name)))
 }
 
 /// 监视事件只在模板已启用且有渠道时转发；单次通知失败不应结束监视。
@@ -120,6 +112,10 @@ pub fn run(config: &Value, dir: &Path, root: &Path) -> Result<(), String> {
         {
             return;
         }
+        if rpm_notification::preview(config, event, &variables).is_err() {
+            record("通知模板无效或缺少事件变量，已跳过截图和发送");
+            return;
+        }
         if template["capture_screenshot"] == true && references_capture(config, event) {
             let capture = rpm_capture::prepare(config, root);
             if let (Some(data), Value::Object(values)) = (variables.as_object_mut(), capture) {
@@ -140,4 +136,18 @@ pub fn run(config: &Value, dir: &Path, root: &Path) -> Result<(), String> {
         "监视未正常完成"
     });
     result
+}
+
+/// 转义文本不触发采集，混合花括号仍能找到真正的变量。
+#[test]
+fn capture_references_follow_template_syntax() {
+    let mut data = crate::config::effective(&serde_json::json!({}));
+    for (text, expected) in [
+        ("{{screenshot}}", false),
+        ("{{{screenshot}}}", true),
+        ("{screenshot} {", false),
+    ] {
+        data["push"]["templates"]["on_end"]["content"] = Value::from(text);
+        assert_eq!(references_capture(&data, "on_end"), expected);
+    }
 }
