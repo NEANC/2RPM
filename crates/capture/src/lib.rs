@@ -103,6 +103,50 @@ fn has_window_marker_candidate(text: &str) -> bool {
     text.to_ascii_lowercase().contains("@{version")
 }
 
+/// 将降序且不重复的期限表达式解析为经过秒数。
+fn parse_expiration(value: &str) -> Result<i64, String> {
+    let input = value.trim();
+    if input.is_empty() {
+        return Err("图床期限无效".into());
+    }
+    let mut position = 0;
+    let mut previous = i64::MAX;
+    let mut total = 0i64;
+    while position < input.len() {
+        let bytes = input.as_bytes();
+        let digit_start = position;
+        while position < bytes.len() && bytes[position].is_ascii_digit() {
+            position += 1;
+        }
+        if digit_start == position || position == bytes.len() {
+            return Err("图床期限无效".into());
+        }
+        let amount = input[digit_start..position]
+            .parse::<i64>()
+            .map_err(|_| "图床期限无效")?;
+        let unit = match bytes[position] {
+            b'w' => 604800,
+            b'd' => 86400,
+            b'h' => 3600,
+            b'm' => 60,
+            b's' => 1,
+            _ => return Err("图床期限无效".into()),
+        };
+        if amount == 0 || unit >= previous {
+            return Err("图床期限无效".into());
+        }
+        total = total
+            .checked_add(amount.checked_mul(unit).ok_or("图床期限无效")?)
+            .ok_or("图床期限无效")?;
+        if total > 315_537_897_599 {
+            return Err("图床期限无效".into());
+        }
+        previous = unit;
+        position += 1;
+    }
+    Ok(total)
+}
+
 /// 验证截图配置中的目标列表结构。
 pub fn validate(config: &Value) -> Result<(), String> {
     let Some(section) = config.pointer("/push/screenshot") else {
@@ -168,8 +212,12 @@ fn validate_upload_host(host: &Value) -> Result<(), String> {
     {
         return Err("v2 图床必须显式指定有效 storage_id".into());
     }
-    if host.get("expiration").is_some() {
-        return Err("此版本不支持图床期限选项".into());
+    if let Some(expiration) = host.get("expiration") {
+        let expression = expiration.as_str().ok_or("图床期限无效")?;
+        parse_expiration(expression)?;
+        if options.and_then(|opts| opts.get("expired_at")).is_some() {
+            return Err("不能同时指定 expiration 和 expired_at".into());
+        }
     }
     Ok(())
 }
@@ -463,9 +511,15 @@ pub fn upload(host: &Value, bytes: Vec<u8>, filename: &str) -> Result<String, St
     let options = host.get("options").and_then(Value::as_object);
     let empty_options = serde_json::Map::new();
     let options = options.unwrap_or(&empty_options);
-    if host.get("expiration").is_some() {
-        return Err("此版本不支持图床期限选项".into());
-    }
+    let expired_at = if let Some(value) = host.get("expiration") {
+        let seconds = parse_expiration(value.as_str().ok_or("图床期限无效")?)?;
+        let deadline = chrono::Local::now()
+            .checked_add_signed(chrono::Duration::seconds(seconds))
+            .ok_or("图床期限超出支持范围")?;
+        Some(deadline.format("%Y-%m-%d %H:%M:%S").to_string())
+    } else {
+        None
+    };
     validate_upload_input(&bytes, filename)?;
     let permission = option_i64(options, "permission").unwrap_or(1);
     let mut data = Vec::<(String, String)>::new();
@@ -514,6 +568,9 @@ pub fn upload(host: &Value, bytes: Vec<u8>, filename: &str) -> Result<String, St
                     return Err("wmimg options 无效或不受支持".into());
                 }
                 data.push(("permission".into(), permission.to_string()));
+                if let Some(date) = &expired_at {
+                    data.push(("expired_at".into(), date.clone()));
+                }
                 for key in ["album_id", "strategy_id"] {
                     if let Some(value) = options.get(key) {
                         data.push((
@@ -601,6 +658,9 @@ pub fn upload(host: &Value, bytes: Vec<u8>, filename: &str) -> Result<String, St
                     .ok_or("v2 图床必须显式指定有效 storage_id")?;
                 data.push(("storage_id".into(), storage.to_string()));
                 data.push(("is_public".into(), permission.to_string()));
+                if let Some(date) = &expired_at {
+                    data.push(("expired_at".into(), date.clone()));
+                }
                 if let Some(album) = options.get("album_id") {
                     data.push((
                         "album_id".into(),
@@ -1316,6 +1376,28 @@ mod tests {
         assert!(!matches_window_title(&exact, "game"));
         assert!(parse_window_target("Game@{version} extra").is_err());
         assert!(parse_window_target("Game@{version} @{version}").is_err());
+    }
+
+    /// 期限解析完整消费单位、要求降序且拒绝重复和超范围表达式。
+    #[test]
+    fn parses_image_host_expiration() {
+        assert_eq!(parse_expiration(" 1w2d3h4m5s ").unwrap(), 788645);
+        assert_eq!(parse_expiration("01d").unwrap(), 86400);
+        for invalid in ["", "0d", "1d1w", "1d1d", "1x", "2", "315537897600s"] {
+            assert!(parse_expiration(invalid).is_err(), "{invalid}");
+        }
+        assert!(
+            validate(&json!({"push":{"screenshot":{"image_host":[
+                {"provider":"wmimg","expiration":"10m"}
+            ]}}}))
+            .is_ok()
+        );
+        assert!(
+            validate(&json!({"push":{"screenshot":{"image_host":[
+                {"provider":"wmimg","expiration":"10x"}
+            ]}}}))
+            .is_err()
+        );
     }
 
     /// 覆盖支持格式编码及不支持格式拒绝。
