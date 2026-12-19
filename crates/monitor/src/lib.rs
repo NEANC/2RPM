@@ -1,11 +1,11 @@
 //! Windows process and scheduled task monitoring primitives.
 
-use serde_json::Value;
-#[cfg(test)]
-use serde_json::json;
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-
-use std::time::Duration;
+use std::process::{Child, Command};
+use std::thread;
+use std::time::{Duration, Instant};
+use sysinfo::{ProcessesToUpdate, System};
 
 #[derive(Clone, Debug)]
 struct Settings {
@@ -26,6 +26,153 @@ struct Settings {
 pub fn validate(config: &Value, config_dir: &Path) -> Result<(), String> {
     let parsed = settings(config, config_dir)?;
     resolve_target(&parsed, config_dir).map(|_| ())
+}
+
+/// 执行一轮监视，并发出通知事件及模板变量。
+pub fn run(
+    config: &Value,
+    config_dir: &Path,
+    mut emit: impl FnMut(&str, Value),
+) -> Result<(), String> {
+    let settings = settings(config, config_dir)?;
+    let target = resolve_target(&settings, config_dir)?;
+    let task_target = target.starts_with('\\') && !target.starts_with("\\\\");
+    let task_boundary = if task_target {
+        ensure_task(&target)?;
+        ensure_task_channel_enabled()?;
+        if settings.mode == "launch" {
+            let boundary = task_event_boundary()?;
+            trigger_task(&target)?;
+            boundary
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    let mut child = if settings.mode == "launch" && !task_target {
+        Some(launch(&target, &settings)?)
+    } else {
+        None
+    };
+
+    let began = Instant::now();
+    let mut active = Vec::<(i32, String, u64, Instant, Instant, u64)>::new();
+    let mut initial_batch_captured = false;
+    let mut child_released = false;
+    loop {
+        if let Some(ref mut process) = child {
+            match process
+                .try_wait()
+                .map_err(|e| format!("检查启动进程失败: {e}"))?
+            {
+                Some(_) => {
+                    let pid = process.id() as i32;
+                    let name = Path::new(&target)
+                        .file_name()
+                        .and_then(|v| v.to_str())
+                        .unwrap_or(&target)
+                        .to_owned();
+                    emit("on_end", vars(&name, pid, elapsed(began), None));
+                    perform(&settings.on_end, "on_end", &name, pid, &mut emit);
+                    return Ok(());
+                }
+                None => {
+                    if active.is_empty() && !child_released {
+                        let name = Path::new(&target)
+                            .file_name()
+                            .and_then(|v| v.to_str())
+                            .unwrap_or(&target)
+                            .to_owned();
+                        active.push((process.id() as i32, name, 0, began, began, 0));
+                    }
+                }
+            }
+        } else {
+            let found = if task_target && !active.is_empty() {
+                find_processes(&active[0].1)
+            } else if task_target {
+                let lookback = config
+                    .get("monitor")
+                    .and_then(|m| m.get("watch"))
+                    .and_then(|w| w.get("lookback_minutes"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(10);
+                find_task_processes(&target, task_boundary, lookback)?
+            } else {
+                find_processes(&target)
+            };
+            if active.is_empty() && !initial_batch_captured {
+                if !found.is_empty() {
+                    initial_batch_captured = true;
+                    let now = Instant::now();
+                    active.extend(
+                        found
+                            .into_iter()
+                            .map(|(pid, name, identity)| (pid, name, identity, now, now, 0)),
+                    );
+                } else if began.elapsed() >= settings.max_wait {
+                    emit(
+                        "on_wait_timeout",
+                        json!({"process_name": target, "process_wait_time": format_duration(began.elapsed())}),
+                    );
+                    perform(
+                        &settings.on_wait_timeout,
+                        "on_wait_timeout",
+                        &target,
+                        0,
+                        &mut emit,
+                    );
+                    return Err(format!("等待目标超时: {target}"));
+                }
+            } else if !active.is_empty() {
+                let alive = found
+                    .iter()
+                    .map(|(pid, _, identity)| (*pid, *identity))
+                    .collect::<std::collections::HashSet<_>>();
+                let mut index = 0;
+                while index < active.len() {
+                    let (pid, name, identity, started, _, _) = &active[index];
+                    if !alive.contains(&(*pid, *identity)) {
+                        emit("on_end", vars(name, *pid, elapsed(*started), None));
+                        perform(&settings.on_end, "on_end", name, *pid, &mut emit);
+                        active.remove(index);
+                    } else {
+                        index += 1;
+                    }
+                }
+                if active.is_empty() {
+                    return Ok(());
+                }
+            } else if initial_batch_captured {
+                return Ok(());
+            }
+        }
+        let mut index = 0;
+        while index < active.len() {
+            let (pid, name, _, started, last_warn, timeout_count) = &mut active[index];
+            if started.elapsed() >= settings.timeout && last_warn.elapsed() >= settings.timeout {
+                *timeout_count += 1;
+                *last_warn = Instant::now();
+                emit("on_timeout", vars(name, *pid, started.elapsed(), None));
+                if !settings.on_timeout.is_empty()
+                    && *timeout_count % settings.threshold == 0
+                    && perform(&settings.on_timeout, "on_timeout", name, *pid, &mut emit)
+                {
+                    active.remove(index);
+                    if child.is_some() {
+                        child_released = true;
+                    }
+                    continue;
+                }
+            }
+            index += 1;
+        }
+        if active.is_empty() && (initial_batch_captured || child_released) {
+            return Ok(());
+        }
+        thread::sleep(settings.poll);
+    }
 }
 
 /// 合并缺省值并读取 JSON 配置中的监视字段。
@@ -211,8 +358,8 @@ fn normalize_windows_absolute(path: &str) -> Result<String, String> {
     if is_device_path(&path) {
         return Err(format!("不支持设备路径: {path}"));
     }
-    let (root, rest) = if path.starts_with("\\\\") {
-        let mut parts = path[2..].split('\\').filter(|part| !part.is_empty());
+    let (root, rest) = if let Some(unc) = path.strip_prefix("\\\\") {
+        let mut parts = unc.split('\\').filter(|part| !part.is_empty());
         let server = parts
             .next()
             .ok_or_else(|| format!("UNC 路径缺少服务器名: {path}"))?;
@@ -266,6 +413,498 @@ fn normalize_rooted_path(path: &str) -> Result<String, String> {
         return Err(format!("计划任务路径必须包含任务名: {path}"));
     }
     Ok(format!("\\{}", stack.join("\\")))
+}
+
+/// 使用参数数组启动目标并关闭 shell 展开。
+fn launch(target: &str, settings: &Settings) -> Result<Child, String> {
+    let extension = Path::new(target)
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mut command = match extension.as_str() {
+        "exe" => {
+            let mut command = Command::new(target);
+            append_raw_arg(&mut command, &settings.args);
+            command
+        }
+        "bat" | "cmd" => {
+            let mut command = Command::new(system_executable("cmd.exe")?);
+            let batch_path = if target.contains('%') {
+                "%2RPM_LITERAL_TARGET%"
+            } else {
+                target
+            };
+            let command_line = if settings.args.trim().is_empty() {
+                format!(" \"\"{batch_path}\"\"")
+            } else {
+                format!(" \"\"{batch_path}\" {}\"", settings.args)
+            };
+            command.args(["/d", "/v:off", "/c"]);
+            append_raw_arg(&mut command, &command_line);
+            if target.contains('%') {
+                command.env("2RPM_LITERAL_TARGET", target);
+            }
+            command
+        }
+        "ps1" => {
+            let executable = find_on_path("pwsh.exe")
+                .unwrap_or(system_executable("WindowsPowerShell/v1.0/powershell.exe")?);
+            let mut command = Command::new(executable);
+            let quoted_target = target.replace('\'', "''");
+            let command_body = if settings.args.trim().is_empty() {
+                format!("& '{quoted_target}'")
+            } else {
+                format!("& '{quoted_target}' {}", settings.args)
+            };
+            command.args(["-NoProfile", "-Command"]).arg(command_body);
+            command
+        }
+        "py" => {
+            let mut command = if let Some(python) = find_on_path("python.exe") {
+                Command::new(python)
+            } else {
+                let mut command =
+                    Command::new(find_on_path("py.exe").ok_or("找不到 python.exe 或 py.exe")?);
+                command.arg("-3");
+                command
+            };
+            command.arg(target);
+            append_raw_arg(&mut command, &settings.args);
+            command
+        }
+        _ => return Err(format!("不支持的启动扩展名: .{extension}")),
+    };
+    if let Some(cwd) = &settings.cwd {
+        command.current_dir(cwd);
+    } else if let Some(parent) = Path::new(target).parent() {
+        command.current_dir(parent);
+    }
+    command.spawn().map_err(|e| format!("启动目标失败: {e}"))
+}
+
+/// 将配置中的原始参数串完整附加到 Windows 命令行。
+#[cfg(windows)]
+fn append_raw_arg(command: &mut Command, value: &str) {
+    use std::os::windows::process::CommandExt;
+    if !value.trim().is_empty() {
+        command.raw_arg(format!(" {value}"));
+    }
+}
+
+/// 在非 Windows 平台测试时将参数串作为单个参数传递。
+#[cfg(not(windows))]
+fn append_raw_arg(command: &mut Command, value: &str) {
+    if !value.trim().is_empty() {
+        command.arg(value);
+    }
+}
+
+/// 查找 PATH 中的解释器可执行文件。
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|directory| directory.join(name))
+        .find(|candidate| candidate.is_file())
+}
+
+/// 通过 Win32 API 返回 Windows 系统目录。
+#[cfg(windows)]
+fn system_directory() -> Result<PathBuf, String> {
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut buffer = vec![0u16; 32768];
+    let length = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
+    if length == 0 || length as usize >= buffer.len() {
+        return Err("无法获取 Windows 系统目录".into());
+    }
+    Ok(PathBuf::from(
+        String::from_utf16(&buffer[..length as usize])
+            .map_err(|e| format!("系统目录编码错误: {e}"))?,
+    ))
+}
+
+/// 提供非 Windows 测试平台的系统目录占位路径。
+#[cfg(not(windows))]
+fn system_directory() -> Result<PathBuf, String> {
+    Ok(PathBuf::from(r"C:\Windows\System32"))
+}
+
+/// 将系统自带工具解析为不经过 PATH 搜索的绝对路径。
+fn system_executable(name: &str) -> Result<PathBuf, String> {
+    Ok(system_directory()?.join(name))
+}
+
+/// 按大小写敏感的进程名匹配并读取创建时间身份。
+fn find_processes(target: &str) -> Vec<(i32, String, u64)> {
+    let path_target =
+        target.contains('\\') || target.contains('/') || target.as_bytes().get(1) == Some(&b':');
+    let target_path = normalize_windows_path(target);
+    let mut system = System::new();
+    system.refresh_processes(ProcessesToUpdate::All, true);
+    system
+        .processes()
+        .values()
+        .filter_map(|p| {
+            let name = p.name().to_string_lossy().into_owned();
+            let matches = if path_target {
+                p.exe().is_some_and(|path| {
+                    normalize_windows_path(&path.to_string_lossy()) == target_path
+                })
+            } else {
+                name == target
+            };
+            matches.then(|| {
+                let pid = p.pid().as_u32();
+                (pid as i32, name, process_identity(pid, p.start_time()))
+            })
+        })
+        .collect()
+}
+
+/// 确认完整任务路径可由 Windows 任务计划程序查询。
+fn ensure_task(task: &str) -> Result<(), String> {
+    let status = Command::new(system_executable("schtasks.exe")?)
+        .args(["/query", "/tn", task])
+        .status()
+        .map_err(|e| format!("查询计划任务失败: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("计划任务不存在或不可访问: {task}"))
+    }
+}
+
+/// 读取任务计划程序日志的最新事件记录号，作为启动事件边界。
+fn task_event_boundary() -> Result<u64, String> {
+    let output = Command::new(system_executable("wevtutil.exe")?)
+        .args([
+            "qe",
+            "Microsoft-Windows-TaskScheduler/Operational",
+            "/q:*",
+            "/c:1",
+            "/rd:true",
+            "/f:xml",
+        ])
+        .output()
+        .map_err(|e| format!("读取计划任务事件边界失败: {e}"))?;
+    if !output.status.success() {
+        return Err("无法读取计划任务操作日志".into());
+    }
+    let xml = String::from_utf8_lossy(&output.stdout);
+    parse_event_record_id(&xml).ok_or_else(|| "计划任务日志未返回有效事件边界".into())
+}
+
+/// 在执行计划任务之前确认 Operational 通道已启用。
+fn ensure_task_channel_enabled() -> Result<(), String> {
+    let channel = Command::new(system_executable("wevtutil.exe")?)
+        .args([
+            "gl",
+            "Microsoft-Windows-TaskScheduler/Operational",
+            "/f:xml",
+        ])
+        .output()
+        .map_err(|e| format!("读取计划任务通道状态失败: {e}"))?;
+    let xml = String::from_utf8_lossy(&channel.stdout).to_ascii_lowercase();
+    if channel.status.success()
+        && (xml.contains("<enabled>true</enabled>") || xml.contains("enabled=\"true\""))
+    {
+        Ok(())
+    } else {
+        Err("计划任务事件通道未启用或无法读取".into())
+    }
+}
+
+/// 在记录号边界之后查找目标任务启动的程序及其当前进程身份。
+fn find_task_processes(
+    task: &str,
+    boundary: u64,
+    lookback_minutes: u64,
+) -> Result<Vec<(i32, String, u64)>, String> {
+    let output = Command::new(system_executable("wevtutil.exe")?)
+        .args([
+            "qe",
+            "Microsoft-Windows-TaskScheduler/Operational",
+            "/q:*[System[EventID=129]]",
+            "/c:1000",
+            "/rd:true",
+            "/f:xml",
+        ])
+        .output()
+        .map_err(|e| format!("查询计划任务启动事件失败: {e}"))?;
+    if !output.status.success() {
+        return Err("无法查询计划任务启动事件".into());
+    }
+    let xml = String::from_utf8_lossy(&output.stdout);
+    let task_key = task.replace('/', "\\").to_lowercase();
+    let mut events = event_blocks(&xml)
+        .into_iter()
+        .filter_map(|event| {
+            let record = parse_event_record_id(event)?;
+            if record <= boundary {
+                return None;
+            }
+            let event_time = parse_event_time_unix(event)?;
+            if boundary == 0 && now_unix() - event_time > lookback_minutes as f64 * 60.0 {
+                return None;
+            }
+            let task_name = event_data(event, "TaskName")?;
+            if task_name.replace('/', "\\").to_lowercase() != task_key {
+                return None;
+            }
+            let pid = event_data(event, "ProcessID")?.parse::<u32>().ok()?;
+            let path = event_data(event, "Path")?;
+            Some((event_time, pid, path))
+        })
+        .collect::<Vec<_>>();
+    events.sort_by(|a, b| b.0.total_cmp(&a.0));
+    if events.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut system = System::new();
+    system.refresh_processes(ProcessesToUpdate::All, true);
+    for (event_time, pid, path) in events {
+        if let Some(process) = system
+            .processes()
+            .values()
+            .find(|p| p.pid().as_u32() == pid)
+        {
+            let Some(executable) = process.exe() else {
+                continue;
+            };
+            if normalize_windows_path(&executable.to_string_lossy())
+                != normalize_windows_path(&path)
+            {
+                continue;
+            }
+            if (process_creation_unix(process.pid().as_u32(), process.start_time()) - event_time)
+                .abs()
+                > 1.0
+            {
+                continue;
+            }
+            return Ok(vec![(
+                pid as i32,
+                process.name().to_string_lossy().into_owned(),
+                process_identity(pid, process.start_time()),
+            )]);
+        }
+    }
+    Ok(Vec::new())
+}
+
+/// 拆分 wevtutil 返回的 XML 事件块。
+fn event_blocks(xml: &str) -> Vec<&str> {
+    xml.split("<Event ")
+        .skip(1)
+        .filter_map(|part| part.split_once("</Event>").map(|(event, _)| event))
+        .collect()
+}
+
+/// 从 XML 事件中读取事件记录号。
+fn parse_event_record_id(xml: &str) -> Option<u64> {
+    let value = xml
+        .split_once("<EventRecordID>")?
+        .1
+        .split_once("</EventRecordID>")?
+        .0;
+    value.trim().parse().ok()
+}
+
+/// 从事件 SystemTime 解析 Unix 秒时间戳。
+fn parse_event_time_unix(xml: &str) -> Option<f64> {
+    let value = xml.split_once("SystemTime=\"")?.1.split_once('"')?.0;
+    let date_time = value.strip_suffix('Z')?;
+    let (date, time) = date_time.split_once('T')?;
+    let mut date = date.split('-').map(|part| part.parse::<i64>().ok());
+    let year = date.next()??;
+    let month = date.next()??;
+    let day = date.next()??;
+    let mut time = time.split(':');
+    let hour = time.next()?.parse::<i64>().ok()?;
+    let minute = time.next()?.parse::<i64>().ok()?;
+    let second_text = time.next()?;
+    let (second, fraction) = second_text.split_once('.').unwrap_or((second_text, "0"));
+    let second = second.parse::<i64>().ok()?;
+    let fraction = format!("{fraction:0<9}");
+    let nanos = fraction.get(..9)?.parse::<u32>().ok()?;
+    let adjusted_year = year - i64::from(month <= 2);
+    let era = adjusted_year.div_euclid(400);
+    let year_of_era = adjusted_year - era * 400;
+    let adjusted_month = month + if month > 2 { -3 } else { 9 };
+    let day_of_year = (153 * adjusted_month + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146097 + day_of_era - 719468;
+    Some((days * 86400 + hour * 3600 + minute * 60 + second) as f64 + nanos as f64 / 1e9)
+}
+
+/// 获取当前 Unix 秒时间戳。
+fn now_unix() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+/// 从 XML 事件中读取指定名称的数据字段。
+fn event_data(xml: &str, name: &str) -> Option<String> {
+    let marker = format!("Name=\"{name}\"");
+    let after = xml.split_once(&marker)?.1;
+    let content = after.split_once('>')?.1.split_once("</Data>")?.0;
+    Some(xml_unescape(content.trim()))
+}
+
+/// 将 Windows XML 常见实体还原为字段文本。
+fn xml_unescape(value: &str) -> String {
+    value
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+/// 规范化 Windows 路径以进行不区分大小写的身份比较。
+fn normalize_windows_path(path: &str) -> String {
+    path.replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_lowercase()
+}
+
+/// 读取进程的高精度创建身份，无法读取时返回 sysinfo 提供的时间值。
+#[cfg(windows)]
+fn process_identity(pid: u32, fallback: u64) -> u64 {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return fallback;
+        }
+        let mut creation = std::mem::zeroed();
+        let mut exit = std::mem::zeroed();
+        let mut kernel = std::mem::zeroed();
+        let mut user = std::mem::zeroed();
+        let read = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user);
+        CloseHandle(handle);
+        if read == 0 {
+            fallback
+        } else {
+            ((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64
+        }
+    }
+}
+
+/// 读取进程创建时间并转换为 Unix 秒，供任务事件身份校验。
+#[cfg(windows)]
+fn process_creation_unix(pid: u32, fallback: u64) -> f64 {
+    let filetime = process_identity(pid, fallback);
+    if filetime <= fallback {
+        return fallback as f64;
+    }
+    (filetime as f64 - 116_444_736_000_000_000.0) / 10_000_000.0
+}
+
+/// 在非 Windows 平台使用 sysinfo 的进程创建时间作为身份值。
+#[cfg(not(windows))]
+fn process_identity(_: u32, fallback: u64) -> u64 {
+    fallback
+}
+
+/// 在非 Windows 平台以 sysinfo 创建时间核对任务事件时间。
+#[cfg(not(windows))]
+fn process_creation_unix(_: u32, fallback: u64) -> f64 {
+    fallback as f64
+}
+
+/// 执行任务计划程序，并保留标准错误作为失败原因。
+fn trigger_task(task: &str) -> Result<(), String> {
+    let output = Command::new(system_executable("schtasks.exe")?)
+        .args(["/run", "/tn", task])
+        .output()
+        .map_err(|e| format!("启动计划任务失败: {e}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    Err(format!("启动计划任务失败: {task} {detail}"))
+}
+
+/// 执行配置的外部程序或显式计划任务。
+fn perform(
+    action: &str,
+    event: &str,
+    name: &str,
+    pid: i32,
+    emit: &mut impl FnMut(&str, Value),
+) -> bool {
+    if action.is_empty() {
+        return false;
+    }
+    let explicit = action
+        .strip_prefix("task:")
+        .map(|v| ("task", v.trim()))
+        .or_else(|| {
+            action
+                .strip_prefix("program:")
+                .map(|v| ("program", v.trim()))
+        });
+    let inferred = if explicit.is_none() {
+        let candidate = action.trim();
+        if Path::new(candidate).is_file() {
+            Some(("program", candidate))
+        } else if ensure_task(candidate).is_ok() {
+            Some(("task", candidate))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let Some((kind, value)) = explicit.or(inferred) else {
+        return false;
+    };
+    let result = if kind == "task" {
+        trigger_task(value).is_ok()
+    } else {
+        if !Path::new(value).is_file() {
+            return false;
+        }
+        Command::new(value).spawn().is_ok()
+    };
+    if result {
+        let display = Path::new(value)
+            .file_name()
+            .and_then(|v| v.to_str())
+            .unwrap_or(value)
+            .to_owned();
+        emit(
+            "on_external",
+            json!({"external_program_name": display, "external_program_path": value, "process_name": name, "process_pid": pid, "trigger_event": event}),
+        );
+    }
+    result
+}
+
+/// 构造通知模板共用的过程变量。
+fn vars(name: &str, pid: i32, duration: Duration, _: Option<()>) -> Value {
+    json!({"process_name": name, "process_pid": pid, "process_run_time": format_duration(duration)})
+}
+
+/// 将时长格式化为 HH:MM:SS。
+fn format_duration(duration: Duration) -> String {
+    let seconds = duration.as_secs();
+    format!(
+        "{:02}:{:02}:{:02}",
+        seconds / 3600,
+        (seconds / 60) % 60,
+        seconds % 60
+    )
+}
+
+/// 计算从指定时刻开始的已用时长。
+fn elapsed(start: Instant) -> Duration {
+    start.elapsed()
 }
 
 #[cfg(test)]
@@ -336,5 +975,72 @@ mod tests {
         assert!(duration(Some(&json!("bad")), 0.0).is_err());
         assert!(duration(Some(&json!("中文")), 0.0).is_err());
         assert!(duration(Some(&json!("1e9999s")), 0.0).is_err());
+    }
+
+    /// 验证事件日志中的记录号、任务字段与 XML 转义内容解析。
+    #[test]
+    fn parses_task_event_fields() {
+        let xml = r#"<Event xmlns="urn:test"><System><TimeCreated SystemTime="1970-01-01T00:00:00.0000000Z"/><EventRecordID>42</EventRecordID></System><EventData><Data Name="TaskName">\Folder&amp;Name\Job</Data><Data Name="Path">C:\Tools\worker.exe</Data><Data Name="ProcessID">10</Data></EventData></Event>"#;
+        let block = event_blocks(xml).pop().unwrap();
+        assert_eq!(parse_event_record_id(block), Some(42));
+        assert_eq!(
+            event_data(block, "TaskName").as_deref(),
+            Some("\\Folder&Name\\Job")
+        );
+        assert_eq!(
+            event_data(block, "Path").as_deref(),
+            Some(r"C:\Tools\worker.exe")
+        );
+        assert_eq!(event_data(block, "ProcessID").as_deref(), Some("10"));
+        assert_eq!(parse_event_time_unix(block), Some(0.0));
+    }
+
+    /// 验证原始参数被传给程序，不在 Rust 中重做引号拆分。
+    #[test]
+    fn parses_launch_arguments() {
+        let target = system_executable("cmd.exe").unwrap();
+        let cfg =
+            json!({"monitor":{"target":target, "mode":"launch","launch":{"args":"/d /c exit 42"}}});
+        let parsed = settings(&cfg, Path::new(".")).unwrap();
+        assert_eq!(
+            launch(target.to_str().unwrap(), &parsed)
+                .unwrap()
+                .wait()
+                .unwrap()
+                .code(),
+            Some(42)
+        );
+    }
+
+    /// 为父测试提供一个无外部依赖的短命子进程。
+    #[test]
+    fn short_lived_child_fixture() {
+        thread::sleep(Duration::from_millis(120));
+    }
+
+    /// 启动并监视自身测试二进制，确认真实进程结束事件与 PID 变量。
+    #[test]
+    fn emits_end_for_short_lived_child_process() {
+        let executable = std::env::current_exe().unwrap();
+        let config = json!({
+            "monitor": {
+                "mode": "launch",
+                "target": executable.to_string_lossy(),
+                "launch": {"args": "--exact tests::short_lived_child_fixture --nocapture"},
+                "common": {"loop_interval": "0.02s", "timeout_interval": "30s"}
+            }
+        });
+        let mut events = Vec::new();
+        run(&config, executable.parent().unwrap(), |event, value| {
+            events.push((event.to_owned(), value));
+        })
+        .unwrap();
+        let (event, value) = events.iter().find(|(event, _)| event == "on_end").unwrap();
+        assert_eq!(event, "on_end");
+        assert!(value["process_pid"].as_i64().unwrap() > 0);
+        assert_eq!(
+            value["process_name"],
+            executable.file_name().unwrap().to_string_lossy().as_ref()
+        );
     }
 }
