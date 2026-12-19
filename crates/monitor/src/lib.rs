@@ -13,6 +13,7 @@ struct Settings {
     target: String,
     timeout: Duration,
     poll: Duration,
+    check: Duration,
     max_wait: Duration,
     threshold: u64,
     args: String,
@@ -106,11 +107,22 @@ pub fn run(
                 if !found.is_empty() {
                     initial_batch_captured = true;
                     let now = Instant::now();
-                    active.extend(
-                        found
-                            .into_iter()
-                            .map(|(pid, name, identity)| (pid, name, identity, now, now, 0)),
-                    );
+                    active.extend(found.into_iter().map(|(pid, name, identity)| {
+                        let started = if task_target && settings.mode == "watch" {
+                            let created = if identity > 116_444_736_000_000_000 {
+                                (identity - 116_444_736_000_000_000) as f64 / 10_000_000.0
+                            } else {
+                                identity as f64
+                            };
+                            now.checked_sub(Duration::from_secs_f64(
+                                (now_unix() - created).max(0.0),
+                            ))
+                            .unwrap_or(now)
+                        } else {
+                            now
+                        };
+                        (pid, name, identity, started, now, 0)
+                    }));
                 } else if began.elapsed() >= settings.max_wait {
                     emit(
                         "on_wait_timeout",
@@ -171,7 +183,14 @@ pub fn run(
         if active.is_empty() && (initial_batch_captured || child_released) {
             return Ok(());
         }
-        thread::sleep(settings.poll);
+        let interval = if active.is_empty() {
+            settings
+                .check
+                .min(settings.max_wait.saturating_sub(began.elapsed()))
+        } else {
+            settings.poll
+        };
+        thread::sleep(interval);
     }
 }
 
@@ -205,11 +224,15 @@ fn settings(config: &Value, config_dir: &Path) -> Result<Settings, String> {
     let poll =
         duration(common.and_then(|m| m.get("loop_interval")), 1.0)?.max(Duration::from_millis(20));
     let max_wait = duration(common.and_then(|m| m.get("max_wait")), 30.0)?;
-    let threshold = common
-        .and_then(|m| m.get("timeout_threshold"))
-        .and_then(Value::as_u64)
-        .filter(|n| *n > 0)
-        .unwrap_or(3);
+    let check =
+        duration(common.and_then(|m| m.get("check_interval")), 1.0)?.max(Duration::from_millis(20));
+    let threshold = match common.and_then(|m| m.get("timeout_threshold")) {
+        Some(value) => value
+            .as_u64()
+            .filter(|n| *n > 0)
+            .ok_or("monitor.common.timeout_threshold 必须为正整数")?,
+        None => 3,
+    };
     let cwd = launch
         .and_then(|m| m.get("cwd"))
         .and_then(Value::as_str)
@@ -227,6 +250,7 @@ fn settings(config: &Value, config_dir: &Path) -> Result<Settings, String> {
         target,
         timeout,
         poll,
+        check,
         max_wait,
         threshold,
         args: launch
@@ -963,6 +987,24 @@ mod tests {
             normalize_windows_absolute(r"\\server\share\folder\..\worker.exe").unwrap(),
             r"\\server\share\worker.exe"
         );
+    }
+
+    /// 等待轮询间隔和监视频率独立校验，拒绝无效整数。
+    #[test]
+    fn rejects_invalid_poll_settings() {
+        for common in [
+            json!({"check_interval":"bad"}),
+            json!({"timeout_threshold":0}),
+            json!({"timeout_threshold":"oops"}),
+        ] {
+            assert!(
+                validate(
+                    &json!({"monitor":{"target":"test.exe","common":common}}),
+                    Path::new(".")
+                )
+                .is_err()
+            );
+        }
     }
 
     /// 解析时间后缀并拒绝非法值。
