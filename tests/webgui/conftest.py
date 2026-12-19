@@ -820,3 +820,10 @@ def make_harness(tmp_path, monkeypatch):
         for harness in created:
             harness.session.persistence.wait_for_save()
             harness.dispatcher.close()
+
+
+@pytest.fixture
+def write_counter():
+    """直接共享本目录的写入探针和同步锁，避免同名 conftest 导入冲突。"""
+    return types.SimpleNamespace(
+        install=_install_write_counter, lock=_WRITE_COUNTER_LOCK)

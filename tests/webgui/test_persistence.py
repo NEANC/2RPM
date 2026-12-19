@@ -765,7 +765,7 @@ def test_check_fingerprint_read_retries_transient_permission_error(
 
 
 def test_write_count_records_once_after_successful_replace(
-        monkeypatch, tmp_path):
+        monkeypatch, tmp_path, write_counter):
     """成功原子替换返回后恰好计为一次；替换执行期间计数不可见。
 
     计数与实际替换共享同一把锁：成功才记录，主线程摘要同步看不到
@@ -773,7 +773,6 @@ def test_write_count_records_once_after_successful_replace(
     计数与失败回退。
     """
     import os
-    import conftest as webgui_conftest
     import modules.config_document as document_module
     path = _write_config(tmp_path / 'config.yaml')
     writes = []
@@ -788,7 +787,7 @@ def test_write_count_records_once_after_successful_replace(
     # 先装探针再装计数 wrapper：探针成为 wrapper 内部的真实替换，
     # 得以观察计数与原子替换之间的先后顺序
     monkeypatch.setattr(document_module.os, 'replace', probing_replace)
-    webgui_conftest._install_write_counter(
+    write_counter.install(
         monkeypatch, path, writes, total)
     document = read_document(path)
     save_document(document, path, expected_fingerprint=document.fingerprint)
@@ -798,9 +797,9 @@ def test_write_count_records_once_after_successful_replace(
     assert writes == [str(path)]
 
 
-def test_write_count_not_visible_before_replace_completes(h, monkeypatch):
+def test_write_count_not_visible_before_replace_completes(
+        h, monkeypatch, write_counter):
     """替换进行时摘要同步须等待计数完成。"""
-    import conftest as webgui_conftest
     import modules.config_document as document_module
 
     path = h.path
@@ -831,7 +830,7 @@ def test_write_count_not_visible_before_replace_completes(h, monkeypatch):
         return real_replace(source, destination, *args, **kwargs)
 
     monkeypatch.setattr(document_module.os, 'replace', gated_replace)
-    webgui_conftest._install_write_counter(monkeypatch, path, writes, [])
+    write_counter.install(monkeypatch, path, writes, [])
     writer = threading.Thread(target=lambda: document_module.os.replace(
         source, path))
     reader = threading.Thread(target=lambda: (h._sync(0), synced.set()))
@@ -851,9 +850,8 @@ def test_write_count_not_visible_before_replace_completes(h, monkeypatch):
 
 
 def test_write_count_ignores_failed_replace_after_nested_success(
-        monkeypatch, tmp_path):
+        monkeypatch, tmp_path, write_counter):
     """失败的外层替换不能吞掉成功的内层计数。"""
-    import conftest as webgui_conftest
     import modules.config_document as document_module
 
     original = document_module.os.replace
@@ -873,7 +871,7 @@ def test_write_count_ignores_failed_replace_after_nested_success(
         return original(source, destination, *args, **kwargs)
 
     monkeypatch.setattr(document_module.os, 'replace', nested_replace)
-    webgui_conftest._install_write_counter(monkeypatch, outer, writes, total)
+    write_counter.install(monkeypatch, outer, writes, total)
 
     with pytest.raises(PermissionError):
         document_module.os.replace(outer_source, outer)
@@ -882,9 +880,9 @@ def test_write_count_ignores_failed_replace_after_nested_success(
     assert inner.read_text(encoding='utf-8') == 'inner'
 
 
-def test_write_count_waits_between_replace_and_record(h, monkeypatch):
+def test_write_count_waits_between_replace_and_record(
+        h, monkeypatch, write_counter):
     """真实替换完成但计数尚未记录时，摘要同步不能虚增写入。"""
-    import conftest as webgui_conftest
     import modules.config_document as document_module
 
     path = h.path
@@ -904,7 +902,7 @@ def test_write_count_waits_between_replace_and_record(h, monkeypatch):
         return result
 
     monkeypatch.setattr(document_module.os, 'replace', replaced_then_wait)
-    webgui_conftest._install_write_counter(monkeypatch, path, writes, [])
+    write_counter.install(monkeypatch, path, writes, [])
 
     writer = threading.Thread(target=lambda: document_module.os.replace(
         source, path), daemon=True)
@@ -913,7 +911,7 @@ def test_write_count_waits_between_replace_and_record(h, monkeypatch):
     writer.start()
     try:
         assert entered.wait(5.0), '替换线程未完成真实替换'
-        lock = webgui_conftest._WRITE_COUNTER_LOCK
+        lock = write_counter.lock
         acquired = lock.acquire(blocking=False)
         if acquired:
             lock.release()
