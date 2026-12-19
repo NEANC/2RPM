@@ -135,6 +135,15 @@ export async function installFakeBridge(
         state: current,
       }),
     }
-    ;(window as unknown as { pywebview?: unknown }).pywebview = { api }
+    Object.assign(window, {
+      __TAURI_INTERNALS__: {
+        /** 使用实际 IPC 参数对接只读浏览器夹具。 */
+        async invoke(name: string, args: { command: { request_id?: string } }) {
+          if (name === 'dispatch') return api.dispatch(args.command)
+          if (name === 'poll') return api.poll()
+          return null
+        },
+      },
+    })
   }, state)
 }

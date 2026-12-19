@@ -2,6 +2,7 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { nextTick } from 'vue'
 
 import App from '../src/App.vue'
+import { installHost } from './tauri-host'
 import type {
   BridgeCommand,
   LaunchView,
@@ -549,7 +550,7 @@ export async function mountApp(options: {
   chooseImage?: () => Promise<unknown>
 }): Promise<MountedApp> {
   const fake = makeApi(options)
-  window.pywebview = { api: fake.api }
+  installHost(fake.api)
   const wrapper = mount(App, { attachTo: document.body })
   wrappers.push(wrapper)
   await flushPromises()
@@ -567,7 +568,7 @@ export function cleanupApps(): void {
   while (wrappers.length > 0) {
     wrappers.pop()?.unmount()
   }
-  delete window.pywebview
+  delete window.__TAURI_INTERNALS__
   resetShell()
   resetTestFlow()
   document.body.innerHTML = ''

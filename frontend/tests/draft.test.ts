@@ -2,6 +2,7 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import App from '../src/App.vue'
+import { installHost } from './tauri-host'
 import type { BridgeCommand, Reply, StateView } from '../src/bridge/contracts'
 
 const wrappers: VueWrapper[] = []
@@ -42,7 +43,7 @@ async function mountApp(api: {
   dispatch: (command: BridgeCommand) => Promise<unknown>
   poll: (afterVersion: number) => Promise<unknown>
 }) {
-  window.pywebview = { api }
+  installHost(api)
   const wrapper = mount(App)
   wrappers.push(wrapper)
   await flushPromises()
@@ -63,7 +64,7 @@ afterEach(() => {
   while (wrappers.length > 0) {
     wrappers.pop()?.unmount()
   }
-  delete window.pywebview
+  delete window.__TAURI_INTERNALS__
   vi.useRealTimers()
   vi.restoreAllMocks()
 })

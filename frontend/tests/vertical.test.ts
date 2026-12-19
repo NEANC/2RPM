@@ -6,6 +6,7 @@ import { nextTick } from 'vue'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import App from '../src/App.vue'
+import { installHost } from './tauri-host'
 import type { BridgeCommand, Reply, StateView } from '../src/bridge/contracts'
 
 const wrappers: VueWrapper[] = []
@@ -70,7 +71,7 @@ async function mountApp(api: {
   dispatch: (command: BridgeCommand) => Promise<unknown>
   poll: (afterVersion: number) => Promise<unknown>
 }) {
-  window.pywebview = { api }
+  installHost(api)
   const wrapper = mount(App)
   wrappers.push(wrapper)
   await flushPromises()
@@ -82,7 +83,7 @@ async function mountAppWithTimers(api: {
   poll: (afterVersion: number) => Promise<unknown>
 }) {
   vi.useFakeTimers()
-  window.pywebview = { api }
+  installHost(api)
   const wrapper = mount(App)
   wrappers.push(wrapper)
   await vi.advanceTimersByTimeAsync(0)
@@ -102,7 +103,7 @@ afterEach(() => {
   while (wrappers.length > 0) {
     wrappers.pop()?.unmount()
   }
-  delete window.pywebview
+  delete window.__TAURI_INTERNALS__
   Object.defineProperty(document, 'hidden', {
     configurable: true,
     value: false,
@@ -125,15 +126,15 @@ describe('最小纵向链路', () => {
       },
       poll: async () => firstPoll,
     }
-    if (!beforeBridge) window.pywebview = { api }
+    if (!beforeBridge) installHost(api)
     const wrapper = mount(App)
     wrappers.push(wrapper)
     await flushPromises()
     window.dispatchEvent(new Event('2rpm-close-requested'))
     window.dispatchEvent(new Event('2rpm-close-requested'))
     if (beforeBridge) {
-      window.pywebview = { api }
-      window.dispatchEvent(new Event('pywebviewready'))
+      installHost(api)
+      window.dispatchEvent(new Event('DOMContentLoaded'))
     }
     await flushPromises()
     expect(commands).toEqual([])

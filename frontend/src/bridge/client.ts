@@ -40,13 +40,6 @@ export interface BridgeTarget {
   }
   addEventListener?(type: string, listener: () => void): void
   removeEventListener?(type: string, listener: () => void): void
-  pywebview?: { api?: BridgeApi }
-}
-
-declare global {
-  interface Window {
-    pywebview?: { api?: BridgeApi }
-  }
 }
 
 export class BridgeError extends Error {
@@ -441,7 +434,7 @@ export function createClient(api: BridgeApi): BridgeClient {
   }
 }
 
-/** 两个宿主共用相同的文档、动作和轮询契约。 */
+/** 只将应用使用的四个 Tauri 命令暴露给文档客户端。 */
 export function bridgeApi(target: BridgeTarget): BridgeApi | null {
   const tauri = target.__TAURI_INTERNALS__
   if (typeof tauri?.invoke === 'function') {
@@ -452,17 +445,10 @@ export function bridgeApi(target: BridgeTarget): BridgeApi | null {
       chooseImage: context => tauri.invoke('choose_image', { context }),
     }
   }
-  const candidate = target.pywebview?.api
-  if (candidate === undefined) {
-    return null
-  }
-  if (typeof candidate.dispatch !== 'function'
-      || typeof candidate.poll !== 'function') {
-    return null
-  }
-  return candidate
+  return null
 }
 
+/** 首次载入时优先使用宿主注入，文档就绪或超时时复核一次。 */
 export function waitForBridge(
   target: BridgeTarget | undefined = globalThis.window as unknown as BridgeTarget,
   timeoutMs = BRIDGE_READY_TIMEOUT_MS,
@@ -487,11 +473,11 @@ export function waitForBridge(
       }
       settled = true
       clearTimeout(timer)
-      removeListener?.('pywebviewready', onReady)
+      removeListener?.('DOMContentLoaded', onReady)
       resolve(api)
     }
     const onReady = () => finish(bridgeApi(target))
     const timer = setTimeout(() => finish(bridgeApi(target)), timeoutMs)
-    addListener('pywebviewready', onReady)
+    addListener('DOMContentLoaded', onReady)
   })
 }
