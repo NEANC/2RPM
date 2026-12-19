@@ -137,15 +137,17 @@ export function createClient(api: BridgeApi): BridgeClient {
   const state = ref<StateView | null>(null)
   const composing = ref(false)
   const pendingEdits = ref(0)
+  const rejectedFields = ref(new Set<string>())
   const hasPendingInput = computed(
-    () => pendingEdits.value > 0 || composing.value)
+    () => pendingEdits.value > 0 || composing.value || rejectedFields.value.size > 0)
+  const rejectedEdit = new BridgeError('edit_rejected', '输入未被后端接受，请重试。')
 
   let editSeq = 0
   let editDocument: DocumentKey | null = null
   let queue: Promise<unknown> = Promise.resolve()
   let timer: ReturnType<typeof setInterval> | null = null
   let pollInFlight = false
-  let rejectedEdit: BridgeError | null = null
+  let saving: Promise<Reply> | null = null
   let inputGeneration = 0
 
   watch(composing, () => { inputGeneration += 1 }, { flush: 'sync' })
@@ -170,7 +172,7 @@ export function createClient(api: BridgeApi): BridgeClient {
 
   function nextEditSeq(document: DocumentKey): number {
     if (editDocument === null || !sameDocument(editDocument, document)) {
-      // 新身份从 1 重新连续编号；序号在任务执行时按当前文档分配。
+      // 新身份在首次快照时同步序号，重连后接续已确认的编辑。
       editDocument = document
       editSeq = 0
     }
@@ -193,8 +195,9 @@ export function createClient(api: BridgeApi): BridgeClient {
       return
     }
     if (current !== null && !sameDocument(current.document, next.document)) {
-      rejectedEdit = null
+      rejectedFields.value.clear()
     }
+    applyEditReply(next)
     state.value = next
   }
 
@@ -228,15 +231,24 @@ export function createClient(api: BridgeApi): BridgeClient {
         field,
         raw,
       }
-      const reply = parseReply(await api.dispatch(command))
-      applyEditReply(reply.state)
-      applyState(reply.state)
-      if (sameDocument(document, currentDocument())) {
-        rejectedEdit = reply.status === 'ok'
-          ? null
-          : new BridgeError(reply.code, '输入未被后端接受，请重试。')
+      const key = JSON.stringify([field.path, field.item_id])
+      try {
+        const reply = parseReply(await api.dispatch(command))
+        applyState(reply.state)
+        if (sameDocument(document, currentDocument())) {
+          if (reply.status === 'ok') {
+            rejectedFields.value.delete(key)
+          } else {
+            rejectedFields.value.add(key)
+          }
+        }
+        return reply
+      } catch (cause) {
+        if (sameDocument(document, currentDocument())) {
+          rejectedFields.value.add(key)
+        }
+        throw cause
       }
-      return reply
     })
     return job.finally(() => {
       pendingEdits.value = Math.max(0, pendingEdits.value - 1)
@@ -250,13 +262,16 @@ export function createClient(api: BridgeApi): BridgeClient {
     if (composing.value) {
       return Promise.reject(new BridgeError('composing', COMPOSING_MESSAGE))
     }
+    if (name === 'save' && saving !== null) {
+      return saving
+    }
     const generation = inputGeneration
-    return enqueue(async () => {
+    const job = enqueue(async () => {
       checkActionInput(name, generation)
       if (composing.value) {
         throw new BridgeError('composing', COMPOSING_MESSAGE)
       }
-      if (rejectedEdit !== null && !['cancel_transaction', 'open', 'new', 'close'].includes(name)) {
+      if (rejectedFields.value.size > 0 && !['cancel_transaction', 'open', 'new', 'close'].includes(name)) {
         throw rejectedEdit
       }
       const current = state.value
@@ -273,11 +288,14 @@ export function createClient(api: BridgeApi): BridgeClient {
       }
       const reply = parseReply(await api.dispatch(command))
       applyState(reply.state)
-      if (reply.status === 'ok' && !sameDocument(current.document, reply.state.document)) {
-        rejectedEdit = null
-      }
       return reply
     })
+    if (name !== 'save') {
+      return job
+    }
+    // 快捷键和按钮共用正在派发的请求，避免排队补存或重复打开选择器。
+    saving = job.finally(() => { saving = null })
+    return saving
   }
 
   async function commitAndRun(
@@ -301,7 +319,7 @@ export function createClient(api: BridgeApi): BridgeClient {
     choice: string,
   ): Promise<Reply> {
     return enqueue(async () => {
-      if (rejectedEdit !== null && ['save', 'save_as', 'overwrite', 'confirm'].includes(choice)) {
+      if (rejectedFields.value.size > 0 && ['save', 'save_as', 'overwrite', 'confirm'].includes(choice)) {
         throw rejectedEdit
       }
       const command: ConfirmPayload = {

@@ -49,6 +49,7 @@ export function useDraft(field: FieldRef, client: BridgeClient): Draft {
     }
     if (document !== null && (document.document_id !== next.document.document_id
         || document.generation !== next.document.generation)) {
+      error.value = null
       localVersion = 0
       ackedVersion = 0
       lastSent = null
@@ -88,6 +89,7 @@ export function useDraft(field: FieldRef, client: BridgeClient): Draft {
         if (reply.status === 'ok') {
           ackedVersion = Math.max(ackedVersion, version)
           lastAcked = raw
+          if (localVersion === version) error.value = null
           // 回复应用早于本回调，watcher 可能已按旧确认版本跳过；这里直接回填。
           if (localVersion === version && key in reply.state.raw) {
             const presented = reply.state.raw[key]
@@ -97,6 +99,7 @@ export function useDraft(field: FieldRef, client: BridgeClient): Draft {
           }
           return
         }
+        lastSent = null
         // 被拒也是一次已处理结果；放行后续重载值回填控件。
         ackedVersion = Math.max(ackedVersion, version)
         error.value = '输入未被后端接受，请重试。'
@@ -107,6 +110,7 @@ export function useDraft(field: FieldRef, client: BridgeClient): Draft {
           throw new BridgeError('stale_document', '输入所属配置已切换，请重新输入。')
         }
         ackedVersion = Math.max(ackedVersion, version)
+        lastSent = null
         error.value = messageOf(cause)
         throw cause
       },
@@ -124,6 +128,7 @@ export function useDraft(field: FieldRef, client: BridgeClient): Draft {
       return
     }
     if (lastSent === raw && lastAcked === raw) {
+      ackedVersion = localVersion
       return
     }
     void send(raw).catch((cause) => {

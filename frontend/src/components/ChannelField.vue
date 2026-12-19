@@ -93,4 +93,5 @@ function onToggle(event: Event): void {
       </button>
     </div>
   </label>
+  <p v-if="draft.error.value" class="notice" role="alert">{{ draft.error.value }}</p>
 </template>

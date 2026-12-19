@@ -196,6 +196,39 @@ describe('桥接客户端', () => {
     expect(calls.map((command) => command.type)).toEqual(['edit'])
   })
 
+  it('保存进行时重复触发不排队，结束后允许再次保存', async () => {
+    const dispatch = vi.fn(async (command: BridgeCommand) => replyFor(command, state()))
+    const client = createClient({ dispatch, poll: async () => ({ state_version: 1, state: state() }) })
+    await client.pollOnce()
+    await Promise.all([client.runAction('save'), client.runAction('save')])
+    expect(dispatch).toHaveBeenCalledTimes(1)
+    await client.runAction('save')
+    expect(dispatch).toHaveBeenCalledTimes(2)
+  })
+
+  it('重新连接按后端最新确认序号继续编辑', async () => {
+    const current = state({ acknowledged_seq: 7 })
+    const dispatch = vi.fn(async (command: BridgeCommand) => replyFor(command, current))
+    const client = createClient({ dispatch, poll: async () => ({ state_version: 1, state: current }) })
+    await client.pollOnce()
+    await client.sendEdit(FIELD, '30')
+    expect(dispatch.mock.calls[0][0]).toMatchObject({ edit_seq: 8 })
+  })
+
+  it('另一字段成功不能掩盖未送达的修改', async () => {
+    const dispatch = vi.fn(async (command: BridgeCommand) => replyFor(command, state()))
+    dispatch.mockRejectedValueOnce(new Error('offline'))
+    const client = createClient({ dispatch, poll: async () => ({ state_version: 1, state: state() }) })
+    await client.pollOnce()
+    await expect(client.sendEdit(FIELD, '30')).rejects.toThrow()
+    await client.sendEdit({ path: ['log', 'retention_days'], item_id: null }, '5')
+    expect(client.hasPendingInput.value).toBe(true)
+    await expect(client.runAction('save')).rejects.toBeInstanceOf(BridgeError)
+    await client.sendEdit(FIELD, '31')
+    await client.runAction('save')
+    expect(client.hasPendingInput.value).toBe(false)
+  })
+
   it('两次编辑按序发送且 edit_seq 连续', async () => {
     const calls: BridgeCommand[] = []
     const api = {
