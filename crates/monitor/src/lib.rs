@@ -91,7 +91,7 @@ pub fn run(
             }
         } else {
             let found = if task_target && !active.is_empty() {
-                find_processes(&active[0].1)
+                find_active_processes(&active)
             } else if task_target {
                 let lookback = config
                     .get("monitor")
@@ -576,6 +576,33 @@ fn find_processes(target: &str) -> Vec<(i32, String, u64)> {
         .collect()
 }
 
+/// 按固定的 PID 和创建身份检查活动任务进程，不依赖进程名匹配。
+fn find_active_processes(
+    active: &[(i32, String, u64, Instant, Instant, u64)],
+) -> Vec<(i32, String, u64)> {
+    let identities = active
+        .iter()
+        .map(|(pid, _, identity, _, _, _)| (*pid, *identity))
+        .collect::<std::collections::HashSet<_>>();
+    let mut system = System::new();
+    system.refresh_processes(ProcessesToUpdate::All, true);
+    system
+        .processes()
+        .values()
+        .filter_map(|process| {
+            let pid = process.pid().as_u32();
+            let identity = process_identity(pid, process.start_time());
+            identities.contains(&(pid as i32, identity)).then(|| {
+                (
+                    pid as i32,
+                    process.name().to_string_lossy().into_owned(),
+                    identity,
+                )
+            })
+        })
+        .collect()
+}
+
 /// 确认完整任务路径可由 Windows 任务计划程序查询。
 fn ensure_task(task: &str) -> Result<(), String> {
     let status = Command::new(system_executable("schtasks.exe")?)
@@ -1009,6 +1036,32 @@ mod tests {
         let start = process_started(filetime, 110.0, now);
         assert!(now.duration_since(start) >= Duration::from_secs(9));
         assert!(now.duration_since(start) <= Duration::from_secs(11));
+    }
+
+    /// 按 PID 和创建身份复查任务实例，不受进程名称差异影响。
+    #[test]
+    fn tracks_task_processes_by_pid_and_creation_identity() {
+        let mut system = System::new();
+        system.refresh_processes(ProcessesToUpdate::All, true);
+        let pid = std::process::id();
+        let process = system
+            .processes()
+            .values()
+            .find(|process| process.pid().as_u32() == pid)
+            .unwrap();
+        let identity = process_identity(pid, process.start_time());
+        let now = Instant::now();
+        let active = vec![(
+            pid as i32,
+            "other-process-name.exe".to_owned(),
+            identity,
+            now,
+            now,
+            0,
+        )];
+        let found = find_active_processes(&active);
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].0, found[0].2), (pid as i32, identity));
     }
 
     /// 等待轮询间隔和监视频率独立校验，拒绝无效整数。
