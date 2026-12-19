@@ -35,6 +35,9 @@ export interface CommittableDraft {
 }
 
 export interface BridgeTarget {
+  __TAURI_INTERNALS__?: {
+    invoke(name: string, args: Record<string, unknown>): Promise<unknown>
+  }
   addEventListener?(type: string, listener: () => void): void
   removeEventListener?(type: string, listener: () => void): void
   pywebview?: { api?: BridgeApi }
@@ -438,7 +441,17 @@ export function createClient(api: BridgeApi): BridgeClient {
   }
 }
 
+/** 两个宿主共用相同的文档、动作和轮询契约。 */
 export function bridgeApi(target: BridgeTarget): BridgeApi | null {
+  const tauri = target.__TAURI_INTERNALS__
+  if (typeof tauri?.invoke === 'function') {
+    return {
+      dispatch: command => tauri.invoke('dispatch', { command }),
+      poll: afterVersion => tauri.invoke('poll', { afterVersion }),
+      preview: previewId => tauri.invoke('preview', { previewId }),
+      chooseImage: context => tauri.invoke('choose_image', { context }),
+    }
+  }
   const candidate = target.pywebview?.api
   if (candidate === undefined) {
     return null
