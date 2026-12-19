@@ -148,7 +148,7 @@ fn parse_expiration(value: &str) -> Result<i64, String> {
 }
 
 /// 解析 v2 组响应中的有序存储编号，并保留首个合法去重值。
-fn parse_storage_ids(payload: &Value) -> Result<Vec<i64>, String> {
+fn parse_storage_metadata(payload: &Value) -> Result<(Vec<i64>, Option<i64>), String> {
     let data = payload
         .get("data")
         .and_then(Value::as_object)
@@ -159,12 +159,16 @@ fn parse_storage_ids(payload: &Value) -> Result<Vec<i64>, String> {
         .and_then(|group| group.get("options"))
         .and_then(Value::as_object)
         .ok_or_else(|| "v2 图床存储查询失败".to_string())?;
-    if group_options
+    let file_expire_seconds = group_options
         .get("file_expire_seconds")
-        .is_some_and(|value| !value.is_null() && value.as_i64().is_none_or(|seconds| seconds < 0))
-    {
-        return Err("v2 图床存储查询失败".into());
-    }
+        .filter(|value| !value.is_null())
+        .map(|value| {
+            value
+                .as_i64()
+                .filter(|seconds| *seconds >= 0)
+                .ok_or_else(|| "v2 图床存储查询失败".to_string())
+        })
+        .transpose()?;
     let storages = data
         .get("storages")
         .and_then(Value::as_array)
@@ -183,11 +187,22 @@ fn parse_storage_ids(payload: &Value) -> Result<Vec<i64>, String> {
     if ids.is_empty() {
         return Err("v2 图床没有可用存储".into());
     }
-    Ok(ids)
+    Ok((ids, file_expire_seconds))
+}
+
+/// 解析 v2 组响应中的存储编号列表。
+fn parse_storage_ids(payload: &Value) -> Result<Vec<i64>, String> {
+    parse_storage_metadata(payload).map(|(ids, _)| ids)
+}
+
+#[derive(Clone, Copy)]
+struct StorageInfo {
+    storage_id: i64,
+    file_expire_seconds: Option<i64>,
 }
 
 /// 从本机缓存读取或查询 v2 组的首个可用存储编号。
-fn discover_storage(provider: &str, token: &str) -> Result<i64, String> {
+fn discover_storage(provider: &str, token: &str) -> Result<StorageInfo, String> {
     let local = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .ok_or_else(|| "v2 图床存储缓存不可用".to_string())?;
@@ -196,7 +211,7 @@ fn discover_storage(provider: &str, token: &str) -> Result<i64, String> {
 }
 
 /// 按站点及凭证隔离存储元数据缓存，过期后刷新组接口。
-fn discover_storage_at(provider: &str, token: &str, root: &Path) -> Result<i64, String> {
+fn discover_storage_at(provider: &str, token: &str, root: &Path) -> Result<StorageInfo, String> {
     discover_storage_with(provider, token, root, || {
         fetch_storage_group(provider, token)
     })
@@ -208,7 +223,7 @@ fn discover_storage_with<F>(
     token: &str,
     root: &Path,
     fetch: F,
-) -> Result<i64, String>
+) -> Result<StorageInfo, String>
 where
     F: FnOnce() -> Result<Value, String>,
 {
@@ -221,7 +236,12 @@ where
     token.hash(&mut identity);
     let path = root.join(format!("{provider}-{:016x}.json", identity.finish()));
     let now = chrono::Utc::now().timestamp();
-    if let Ok(body) = fs::read(&path) {
+    let cached_body = fs::File::open(&path).ok().and_then(|file| {
+        let mut body = Vec::new();
+        file.take(64 * 1024 + 1).read_to_end(&mut body).ok()?;
+        (body.len() <= 64 * 1024).then_some(body)
+    });
+    if let Some(body) = cached_body {
         if let Ok(cache) = serde_json::from_slice::<Value>(&body) {
             let fetched = cache
                 .get("fetched_at")
@@ -231,26 +251,30 @@ where
                 && now >= fetched
                 && now - fetched < 86_400
             {
-                if let Ok(ids) = parse_storage_ids(&cache) {
-                    return Ok(ids[0]);
+                if let Ok((ids, file_expire_seconds)) = parse_storage_metadata(&cache) {
+                    return Ok(StorageInfo {
+                        storage_id: ids[0],
+                        file_expire_seconds,
+                    });
                 }
             }
         }
     }
     let payload = fetch()?;
-    let ids = parse_storage_ids(&payload)?;
+    let (ids, file_expire_seconds) = parse_storage_metadata(&payload)?;
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let file_expire_seconds = payload
-        .pointer("/data/group/options/file_expire_seconds")
-        .cloned()
-        .unwrap_or(Value::Null);
-    let cache = json!({"provider":provider,"fetched_at":now,"data":{"group":{"options":{"file_expire_seconds":file_expire_seconds}},"storages":ids.iter().map(|id|json!({"id":id})).collect::<Vec<_>>()}});
+    let file_expire_seconds_json =
+        file_expire_seconds.map_or(Value::Null, |seconds| json!(seconds));
+    let cache = json!({"provider":provider,"fetched_at":now,"data":{"group":{"options":{"file_expire_seconds":file_expire_seconds_json}},"storages":ids.iter().map(|id|json!({"id":id})).collect::<Vec<_>>()}});
     if let Ok(bytes) = serde_json::to_vec(&cache) {
         let _ = fs::write(path, bytes);
     }
-    Ok(ids[0])
+    Ok(StorageInfo {
+        storage_id: ids[0],
+        file_expire_seconds,
+    })
 }
 
 /// 请求指定 v2 站点的组接口，不读取账号资料。
@@ -651,7 +675,11 @@ pub fn upload(host: &Value, bytes: Vec<u8>, filename: &str) -> Result<String, St
         None
     };
     let expired_at = if let Some(value) = host.get("expiration") {
-        let seconds = parse_expiration(value.as_str().ok_or("图床期限无效")?)?;
+        let requested_seconds = parse_expiration(value.as_str().ok_or("图床期限无效")?)?;
+        let group_limit = discovered_storage
+            .and_then(|storage| storage.file_expire_seconds)
+            .filter(|seconds| *seconds > 0);
+        let seconds = group_limit.map_or(requested_seconds, |limit| requested_seconds.min(limit));
         let deadline = chrono::Local::now()
             .checked_add_signed(chrono::Duration::seconds(seconds))
             .ok_or("图床期限超出支持范围")?;
@@ -794,7 +822,7 @@ pub fn upload(host: &Value, bytes: Vec<u8>, filename: &str) -> Result<String, St
                     .get("storage_id")
                     .and_then(Value::as_i64)
                     .filter(|id| *id > 0)
-                    .or(discovered_storage)
+                    .or(discovered_storage.map(|storage| storage.storage_id))
                     .ok_or("v2 图床存储选择失败")?;
                 data.push(("storage_id".into(), storage.to_string()));
                 data.push(("is_public".into(), permission.to_string()));
@@ -1616,21 +1644,23 @@ mod tests {
         let mut calls = 0;
         let result = discover_storage_with("boltp", "token-a", dir.path(), || {
             calls += 1;
-            Ok(json!({"data":{"group":{"options":{}},"storages":[{"id":9},{"id":4}]}}))
+            Ok(json!({"data":{"group":{"options":{"file_expire_seconds":3600}},"storages":[{"id":9},{"id":4}]}}))
         })
         .unwrap();
-        assert_eq!(result, 9);
-        assert_eq!(
-            discover_storage_with("boltp", "token-a", dir.path(), || panic!("缓存应命中")).unwrap(),
-            9
-        );
+        assert_eq!(result.storage_id, 9);
+        assert_eq!(result.file_expire_seconds, Some(3600));
+        let cached =
+            discover_storage_with("boltp", "token-a", dir.path(), || panic!("缓存应命中")).unwrap();
+        assert_eq!(cached.storage_id, 9);
+        assert_eq!(cached.file_expire_seconds, Some(3600));
         assert_eq!(calls, 1);
         assert_eq!(
             discover_storage_with("boltp", "token-b", dir.path(), || {
                 calls += 1;
                 Ok(json!({"data":{"group":{"options":{}},"storages":[{"id":5}]}}))
             })
-            .unwrap(),
+            .unwrap()
+            .storage_id,
             5
         );
         assert_eq!(calls, 2);
