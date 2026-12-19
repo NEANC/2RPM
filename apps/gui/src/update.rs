@@ -2,6 +2,8 @@
 
 use crate::editor::Outcome;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{fs::File, os::windows::fs::OpenOptionsExt};
 use std::{
     path::{Path, PathBuf},
     sync::mpsc,
@@ -40,12 +42,19 @@ impl Package {
 
 type CheckResult = Result<Option<Box<UpdateInfo>>, &'static str>;
 
+enum Completed {
+    Checked(Option<Box<UpdateInfo>>),
+    Downloaded(File),
+}
+
 pub struct Updates {
     root: PathBuf,
     pub view: Value,
     manager: Option<UpdateManager>,
     candidate: Option<Box<UpdateInfo>>,
-    worker: Option<mpsc::Receiver<CheckResult>>,
+    worker: Option<mpsc::Receiver<Result<Completed, &'static str>>>,
+    progress: Option<mpsc::Receiver<i16>>,
+    verified: Option<File>,
     #[cfg(test)]
     source: Option<PathBuf>,
 }
@@ -59,6 +68,8 @@ impl Updates {
             manager: None,
             candidate: None,
             worker: None,
+            progress: None,
+            verified: None,
             #[cfg(test)]
             source: None,
         }
@@ -84,6 +95,8 @@ impl Updates {
         self.candidate = None;
         self.manager = None;
         self.worker = None;
+        self.progress = None;
+        self.verified = None;
     }
 
     /// 在新的后台线程查询完整包，绝不接受 WebView 指定的下载地址。
@@ -101,9 +114,75 @@ impl Updates {
         let (tx, rx) = mpsc::channel();
         self.worker = Some(rx);
         thread::spawn(move || {
-            let _ = tx.send(check_feed(&manager, prerelease));
+            let _ = tx.send(check_feed(&manager, prerelease).map(Completed::Checked));
         });
         Ok("checking")
+    }
+
+    /// 在下载前固定完整包和重启选项。下载完成后仍需另外确认安装。
+    pub fn prepare(&mut self, p: &Value) -> Outcome {
+        if p["generation"] != self.view["generation"] {
+            return Err("stale_generation");
+        }
+        if self.view["phase"] != "available" {
+            return Err("no_candidate");
+        }
+        if p["components"] != json!(["gui", "cli"]) || !p["restart_gui"].is_boolean() {
+            return Err("invalid_command");
+        }
+        let info = self.candidate.clone().ok_or("no_candidate")?;
+        let manager = self.manager.clone().ok_or("install_disabled")?;
+        let folder =
+            locator::VelopackLocator::new(&locator::create_config_from_root_dir(&self.root))
+                .map_err(|_| "install_disabled")?
+                .get_packages_dir();
+        let asset = &info.TargetFullRelease;
+        self.view["plan_id"] = json!(format!("bundle-{}", self.view["generation"]));
+        self.view["phase"] = json!("downloading");
+        self.view["cancellable"] = json!(true);
+        self.view["progress"] =
+            json!({"component":"bundle","completed_bytes":0,"total_bytes":asset.Size});
+        let items: Vec<_> = ["gui", "cli"]
+            .into_iter()
+            .map(|component| {
+                json!({
+                    "component":component,"current":self.view["components"][component]["current"],
+                    "candidate":asset.Version
+                })
+            })
+            .collect();
+        self.view["confirmation"] = json!({"components":items,"restart_gui":p["restart_gui"]});
+        let (tx, rx) = mpsc::channel();
+        let (progress, rx_progress) = mpsc::channel();
+        self.worker = Some(rx);
+        self.progress = Some(rx_progress);
+        thread::spawn(move || {
+            let result = manager
+                .download_updates(&info, Some(progress))
+                .map_err(|_| "下载或校验失败，请重新检查更新。")
+                .and_then(|_| verify_cache(&folder, &info));
+            let _ = tx.send(result.map(Completed::Downloaded));
+        });
+        Ok("downloading")
+    }
+
+    /// SDK 的同步下载无法中断，取消后丢弃结果，禁止交给更新程序。
+    pub fn cancel(&mut self, p: &Value) -> Outcome {
+        if self.view["plan_id"].is_null() || p["plan_id"] != self.view["plan_id"] {
+            return Err("no_plan");
+        }
+        if self.view["cancellable"] != true {
+            return Err("not_cancellable");
+        }
+        self.verified = None;
+        self.view["cancellable"] = json!(false);
+        self.view["confirmation"] = Value::Null;
+        self.view["phase"] = json!(if self.worker.is_some() {
+            "cancelling"
+        } else {
+            "cancelled"
+        });
+        Ok("cancelled")
     }
 
     /// 合并后台检查结果，失败时不向前端暴露网络请求或本机路径。
@@ -111,14 +190,32 @@ impl Updates {
         let Some(rx) = &self.worker else {
             return false;
         };
+        let mut changed = false;
+        if let Some(percent) = self.progress.as_ref().and_then(|rx| rx.try_iter().last()) {
+            let total = self.view["progress"]["total_bytes"].as_u64().unwrap();
+            self.view["progress"]["completed_bytes"] =
+                json!(total.saturating_mul(percent.clamp(0, 100) as u64) / 100);
+            changed = true;
+        }
         let result = match rx.try_recv() {
             Ok(result) => result,
-            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Empty) => return changed,
             Err(mpsc::TryRecvError::Disconnected) => Err("更新线程已结束，请重新检查。"),
         };
         self.worker = None;
+        self.progress = None;
+        if self.view["phase"] == "cancelling" {
+            self.view["phase"] = json!("cancelled");
+            return true;
+        }
         match result {
-            Ok(info) => {
+            Ok(Completed::Downloaded(file)) => {
+                self.verified = Some(file);
+                self.view["progress"]["completed_bytes"] =
+                    self.view["progress"]["total_bytes"].clone();
+                self.view["phase"] = json!("ready");
+            }
+            Ok(Completed::Checked(info)) => {
                 self.view["phase"] = json!("available");
                 if let Some(update) = &info {
                     for component in ["gui", "cli"] {
@@ -129,12 +226,31 @@ impl Updates {
                 self.candidate = info;
             }
             Err(message) => {
+                self.view["cancellable"] = json!(false);
+                self.view["confirmation"] = Value::Null;
                 self.view["phase"] = json!("failed");
                 self.view["error"] = json!({"code":"check_failed","message":message});
             }
         }
         true
     }
+}
+
+/// SDK 会复用同名缓存，因此交给更新程序前仍须核对大小和摘要，并保持只读句柄。
+fn verify_cache(folder: &Path, info: &UpdateInfo) -> Result<File, &'static str> {
+    let asset = &info.TargetFullRelease;
+    let mut file = File::options()
+        .read(true)
+        .share_mode(1)
+        .open(folder.join(&asset.FileName))
+        .map_err(|_| "无法读取已下载的更新包。")?;
+    let mut digest = Sha256::new();
+    let size = std::io::copy(&mut file, &mut digest).map_err(|_| "无法校验更新包。")?;
+    if size != asset.Size || !format!("{:x}", digest.finalize()).eq_ignore_ascii_case(&asset.SHA256)
+    {
+        return Err("更新缓存已损坏，请移除损坏的更新包并重新检查。");
+    }
+    Ok(file)
 }
 
 /// 只接受约定名称、产品标识与摘要均匹配的完整发行包。
@@ -234,6 +350,48 @@ mod tests {
                 assert_eq!(updates.view["phase"], "failed");
                 assert!(updates.candidate.is_none());
             }
+        }
+    }
+
+    /// 使用两个独立安装目录验证下载、取消、缓存损坏和失效确认。
+    #[test]
+    fn prepare_full_package() {
+        for portable in [true, false] {
+            let dir = fixture(APP_ID, portable);
+            let mut updates = local_updates(dir.path(), "8.0.0");
+            updates.check(false).unwrap();
+            settle(&mut updates);
+            let request = json!({"generation":1,"components":["gui","cli"],"restart_gui":true});
+            assert_eq!(
+                updates.prepare(&json!({"generation":0})),
+                Err("stale_generation")
+            );
+            assert_eq!(
+                updates.prepare(&json!({"generation":1,"components":["cli"]})),
+                Err("invalid_command")
+            );
+            updates.prepare(&request).unwrap();
+            let plan = updates.view["plan_id"].clone();
+            assert_eq!(updates.cancel(&json!({"plan_id":"old"})), Err("no_plan"));
+            settle(&mut updates);
+            assert_eq!(updates.view["phase"], "ready", "{}", updates.view);
+            assert_eq!(updates.view["progress"]["completed_bytes"], 7);
+            let file = dir
+                .path()
+                .join("packages")
+                .join("NEANC.2RPM-8.0.0-full.nupkg");
+            assert_eq!(fs::read(&file).unwrap(), b"package");
+            updates.cancel(&json!({"plan_id":plan})).unwrap();
+            assert_eq!(updates.view["phase"], "cancelled");
+            fs::write(&file, b"damaged").unwrap();
+            updates.check(false).unwrap();
+            settle(&mut updates);
+            let mut retry = request.clone();
+            retry["generation"] = updates.view["generation"].clone();
+            updates.prepare(&retry).unwrap();
+            settle(&mut updates);
+            assert_eq!(updates.view["phase"], "failed");
+            assert!(updates.verified.is_none());
         }
     }
 

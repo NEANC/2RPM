@@ -285,6 +285,8 @@ impl Session {
                 Ok("previewed")
             }
             "check_updates" => self.update.check(self.prefs["allow_prerelease"] == true),
+            "prepare_update" => self.update.prepare(p),
+            "cancel_update" => self.update.cancel(p),
             "set_preferences" => self.preferences(p),
             "select_path" => self.select_path(p),
             "monitor_target_kind" => match p["kind"].as_str() {
