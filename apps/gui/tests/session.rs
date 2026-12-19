@@ -22,6 +22,18 @@ fn open(dir: &Path) -> Session {
     Session::new(dir.to_owned(), Some(file), |_| None)
 }
 
+/// 同目录同名的普通文件不能被当作本项目 CLI，也不能被尝试执行。
+#[test]
+fn launch_requires_cli_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(dir.path());
+    fs::write(dir.path().join("2RPM.exe"), b"not a PE image").unwrap();
+    assert_eq!(
+        act(&mut s, "launch_cli", json!({}))["code"],
+        "identity_unavailable"
+    );
+}
+
 /// 轮询状态单调，过期编辑和跨文档命令被拒绝。
 #[test]
 fn edit_save_and_stale_command() {

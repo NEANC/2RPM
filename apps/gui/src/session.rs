@@ -502,6 +502,7 @@ impl Session {
         if !exe.is_file() {
             return Err("cli_not_found");
         }
+        rpm_core::identity::version(&exe, "cli").ok_or("identity_unavailable")?;
         Command::new(exe)
             .arg("-c")
             .arg(self.doc.path().unwrap())

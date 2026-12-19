@@ -41,7 +41,7 @@ const CODE_MESSAGES: ReadonlyArray<[string, string]> = [
   ['launched', '已创建 CLI 进程'],
   ['launch_failed', '无法创建 CLI 进程'],
   ['cli_not_found', '未找到匹配的 CLI 程序'],
-  ['identity_unavailable', 'GUI 构建身份缺失，无法校验 CLI'],
+  ['identity_unavailable', '无法确认 CLI 的组件身份，请使用同一发行系列的 Rust 版程序'],
   ['validation_failed', '配置存在错误，请先修正后再启动'],
   ['no_document', '请先保存配置后再启动 CLI'],
   ['launch_stale', '配置已变化，请重新启动'],
