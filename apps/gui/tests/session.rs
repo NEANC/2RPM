@@ -34,6 +34,47 @@ fn launch_requires_cli_identity() {
     );
 }
 
+/// 首次进入和从已有文件新建都从未绑定、无演示业务内容的草稿开始。
+#[test]
+fn new_document_has_no_demo_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut empty = Session::new(dir.path().to_owned(), None, |_| None);
+    let mut loaded = open(dir.path());
+    for state in [
+        empty.poll(0)["state"].clone(),
+        act(&mut loaded, "new", json!({}))["state"].clone(),
+    ] {
+        assert!(state["path"].is_null());
+        assert_eq!(state["dirty"], false);
+        assert_eq!(state["raw"]["monitor.target"], "");
+        assert!(!state["raw"].to_string().contains("notepad.exe"));
+        assert!(
+            state["rows"]
+                .as_object()
+                .unwrap()
+                .values()
+                .all(|row| row == &json!([]))
+        );
+        for event in config::EVENTS {
+            for field in ["title", "content"] {
+                assert_eq!(state["raw"][format!("push.templates.{event}.{field}")], "");
+            }
+            assert_eq!(
+                state["raw"][format!("push.templates.{event}.enable")],
+                false
+            );
+        }
+    }
+    assert_eq!(
+        act(&mut empty, "launch_cli", json!({}))["code"],
+        "validation_failed"
+    );
+    assert_eq!(
+        config::read(&dir.path().join("config.yaml")).unwrap(),
+        config::EXAMPLE
+    );
+}
+
 /// 轮询状态单调，过期编辑和跨文档命令被拒绝。
 #[test]
 fn edit_save_and_stale_command() {

@@ -15,12 +15,16 @@ pub struct Document {
 }
 
 impl Document {
-    /// 未落盘的草稿使用安全默认值。
+    /// 新建时只保留运行参数的默认值，不套用 CLI 示例的目标或通知正文。
     pub fn blank() -> Self {
-        let data = config::effective(&json!({}));
+        let mut data = config::effective(&json!({"monitor":{"target":""}}));
+        for event in config::EVENTS {
+            data["push"]["templates"][event] =
+                json!({"enable":false,"capture_screenshot":false,"title":"","content":""});
+        }
         Self {
             path: None,
-            source: config::EXAMPLE.to_owned(),
+            source: String::new(),
             initial: data.clone(),
             data,
         }
@@ -93,6 +97,11 @@ impl Document {
 
     /// 仅在发生修改的节点应用补丁，并在落盘前复核解析结果。
     fn render(&self) -> Result<String, String> {
+        if self.path.is_none() {
+            let source = oneyaml::to_string(&self.data).map_err(|_| "无法生成新配置")?;
+            config::parse(&source)?;
+            return Ok(source);
+        }
         let original = config::parse(&self.source)?;
         let mut ops = vec![];
         changes(&original, &self.initial, &self.data, "", &mut ops);
@@ -159,6 +168,22 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::fs;
+
+    /// 只填写监视目标即可首次保存，再次打开不能补入演示业务。
+    #[test]
+    fn blank_document_saves_only_the_entered_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("新配置.yaml");
+        let mut draft = Document::blank();
+        assert!(draft.save_as(&path, None).is_err());
+        assert!(!path.exists());
+        draft.data["monitor"]["target"] = json!("worker.exe");
+        draft.save_as(&path, None).unwrap();
+        let reopened = Document::load(&path).unwrap();
+        assert_eq!(reopened.data, draft.data);
+        assert_eq!(reopened.data["push"]["templates"]["on_end"]["title"], "");
+        assert!(!config::read(&path).unwrap().contains("notepad.exe"));
+    }
 
     /// 编辑一项时保留 BOM、CRLF、注释、非业务字段及其他值的引号。
     #[test]
