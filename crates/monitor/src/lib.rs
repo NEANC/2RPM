@@ -108,16 +108,8 @@ pub fn run(
                     initial_batch_captured = true;
                     let now = Instant::now();
                     active.extend(found.into_iter().map(|(pid, name, identity)| {
-                        let started = if task_target && settings.mode == "watch" {
-                            let created = if identity > 116_444_736_000_000_000 {
-                                (identity - 116_444_736_000_000_000) as f64 / 10_000_000.0
-                            } else {
-                                identity as f64
-                            };
-                            now.checked_sub(Duration::from_secs_f64(
-                                (now_unix() - created).max(0.0),
-                            ))
-                            .unwrap_or(now)
+                        let started = if task_target {
+                            process_started(identity, now_unix(), now)
                         } else {
                             now
                         };
@@ -685,6 +677,8 @@ fn find_task_processes(
     }
     let mut system = System::new();
     system.refresh_processes(ProcessesToUpdate::All, true);
+    let mut matches = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for (event_time, pid, path) in events {
         if let Some(process) = system
             .processes()
@@ -705,14 +699,28 @@ fn find_task_processes(
             {
                 continue;
             }
-            return Ok(vec![(
-                pid as i32,
-                process.name().to_string_lossy().into_owned(),
-                process_identity(pid, process.start_time()),
-            )]);
+            let identity = process_identity(pid, process.start_time());
+            if seen.insert((pid, identity)) {
+                matches.push((
+                    pid as i32,
+                    process.name().to_string_lossy().into_owned(),
+                    identity,
+                ));
+            }
         }
     }
-    Ok(Vec::new())
+    Ok(matches)
+}
+
+/// 根据进程创建时间计算监视起点。
+fn process_started(identity: u64, now_unix: f64, now: Instant) -> Instant {
+    let created = if identity > 116_444_736_000_000_000 {
+        (identity - 116_444_736_000_000_000) as f64 / 10_000_000.0
+    } else {
+        identity as f64
+    };
+    now.checked_sub(Duration::from_secs_f64((now_unix - created).max(0.0)))
+        .unwrap_or(now)
 }
 
 /// 拆分 wevtutil 返回的 XML 事件块。
@@ -987,6 +995,20 @@ mod tests {
             normalize_windows_absolute(r"\\server\share\folder\..\worker.exe").unwrap(),
             r"\\server\share\worker.exe"
         );
+        assert!(normalize_windows_absolute(r"\\server").is_err());
+    }
+
+    /// 按事件中的真实创建时间计算任务进程已运行时长。
+    #[test]
+    fn derives_runtime_from_process_creation_identity() {
+        let now = Instant::now();
+        let start = process_started(100, 110.0, now);
+        assert!(now.duration_since(start) >= Duration::from_secs(9));
+        assert!(now.duration_since(start) <= Duration::from_secs(11));
+        let filetime = 116_444_736_000_000_000 + 100 * 10_000_000;
+        let start = process_started(filetime, 110.0, now);
+        assert!(now.duration_since(start) >= Duration::from_secs(9));
+        assert!(now.duration_since(start) <= Duration::from_secs(11));
     }
 
     /// 等待轮询间隔和监视频率独立校验，拒绝无效整数。
@@ -1052,6 +1074,54 @@ mod tests {
                 .code(),
             Some(42)
         );
+    }
+
+    /// 用含空格和百分号的临时批处理路径验证启动时不展开路径文本。
+    #[cfg(windows)]
+    #[test]
+    fn launches_batch_file_with_percent_and_spaces_in_path() {
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("rpm monitor %NAME% {unique}"));
+        fs::create_dir_all(&directory).unwrap();
+        let target = directory.join("batch file.cmd");
+        let marker = directory.join("marker file.txt");
+        fs::write(
+            &target,
+            "@echo off\r\necho started > \"marker file.txt\"\r\n",
+        )
+        .unwrap();
+        let config = json!({"monitor":{"mode":"launch","target":target.to_string_lossy()}});
+        let parsed = settings(&config, &directory).unwrap();
+        let result = launch(target.to_str().unwrap(), &parsed)
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert!(result.success());
+        assert!(marker.is_file());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// 验证外部程序通过绝对系统路径启动并发出成功事件。
+    #[cfg(windows)]
+    #[test]
+    fn performs_external_program_action() {
+        let program = system_executable("cmd.exe").unwrap();
+        let mut events = Vec::new();
+        assert!(perform(
+            &format!("program:{}", program.display()),
+            "on_timeout",
+            "worker.exe",
+            42,
+            &mut |event, value| events.push((event.to_owned(), value)),
+        ));
+        assert_eq!(events[0].0, "on_external");
+        assert_eq!(events[0].1["process_pid"], 42);
     }
 
     /// 为父测试提供一个无外部依赖的短命子进程。
