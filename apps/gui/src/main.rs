@@ -87,7 +87,7 @@ fn main() {
     if args.iter().any(|s| s == "--self-update-verify") {
         std::process::exit(rpm_core::verify(&exe, &args));
     }
-    let smoke = cfg!(debug_assertions) && args == ["--smoke-test"];
+    let smoke = args == ["--smoke-test"];
     let path = if smoke {
         None
     } else {
