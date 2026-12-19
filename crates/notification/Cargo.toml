@@ -1,0 +1,14 @@
+[package]
+name = "rpm-notification"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+reqwest = { version = "0.12", features = ["blocking", "json", "native-tls"], default-features = false }
+base64 = "0.22"
+sha2 = "0.10"
+native-tls = "0.2"
+
+[dev-dependencies]
