@@ -1,0 +1,13 @@
+[workspace]
+members = ["crates/monitor"]
+resolver = "3"
+
+[workspace.package]
+version = "5.0.0-alpha.1"
+edition = "2024"
+
+[profile.release]
+strip = true
+
+[profile.dev]
+debug = 0
