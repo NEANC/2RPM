@@ -1,5 +1,7 @@
 //! 保留用户 YAML 原文，默认值仅在运行时合并。
 use serde_json::Value;
+#[path = "compat.rs"]
+mod compat;
 use std::{
     fs,
     io::Write,
@@ -125,6 +127,7 @@ fn overlay(dest: &mut Value, src: &Value) {
 pub fn effective(raw: &Value) -> Value {
     let mut config: Value = oneyaml::from_str(EXAMPLE).expect("内置配置应可解析");
     overlay(&mut config, raw);
+    compat::normalize_effective(&mut config);
     if let Some(channels) = config.pointer_mut(CHANNELS).and_then(Value::as_array_mut) {
         for channel in channels {
             if channel["provider"] == "serverchan"
@@ -140,6 +143,7 @@ pub fn effective(raw: &Value) -> Value {
 
 /// 两个宿主在执行前走同一套校验，避免 UI 显示成功而 CLI 拒绝。
 pub fn validate(config: &Value, dir: &Path) -> Result<(), String> {
+    compat::validate_numeric_values(config)?;
     rpm_monitor::validate(config, dir)?;
     rpm_notification::validate(config)?;
     rpm_capture::validate(config)?;
