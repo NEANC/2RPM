@@ -476,18 +476,25 @@ fn deliver(provider: &str, c: &Value, title: &str, content: &str) -> Result<(), 
         .map_err(|_| "HTTP 客户端初始化失败".to_string())?;
     let s = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or("");
     let (url, method, body, headers) = match provider {
-        "serverchan" => (
-            format!("https://sctapi.ftqq.com/{}.send", s("sckey")),
-            "POST",
-            json!({"title":title,"desp":content}),
-            vec![],
-        ),
-        "serverchanturbo" => (
-            format!("https://sctapi.ftqq.com/{}.send", s("sctkey")),
-            "POST",
-            json!({"text":title,"desp":content,"channel":c.get("channel"),"openid":c.get("openid")}),
-            vec![],
-        ),
+        "serverchan" | "serverchanturbo" => {
+            let mut body = json!({"title":title,"desp":content});
+            let key = if provider == "serverchanturbo" {
+                for name in ["channel", "openid"] {
+                    if !c[name].is_null() {
+                        body[name] = c[name].clone();
+                    }
+                }
+                s("sctkey")
+            } else {
+                s("sckey")
+            };
+            (
+                format!("https://sctapi.ftqq.com/{key}.send"),
+                "POST",
+                body,
+                vec![],
+            )
+        }
         "bark" => (
             format!(
                 "{}/push",
@@ -735,14 +742,19 @@ fn deliver(provider: &str, c: &Value, title: &str, content: &str) -> Result<(), 
     let text = response.text().unwrap_or_default();
     if let Ok(v) = serde_json::from_str::<Value>(&text) {
         check_business_response(provider, &v)?;
-    } else if provider == "dingtalk" {
-        return Err("钉钉未返回有效发送结果".into());
+    } else if matches!(provider, "dingtalk" | "serverchan" | "serverchanturbo") {
+        return Err("服务端未返回有效发送结果".into());
     }
     Ok(())
 }
 
 /// Rejects provider business errors without returning response bodies or credentials.
 fn check_business_response(provider: &str, value: &Value) -> Result<(), String> {
+    if matches!(provider, "serverchan" | "serverchanturbo")
+        && (value["code"] != 0 || value.pointer("/data/errno").is_some_and(|v| v != 0))
+    {
+        return Err("Server酱未确认接收消息".into());
+    }
     if provider == "dingtalk" && value["errcode"] != 0 {
         return Err("钉钉未确认接收消息".into());
     }
@@ -1386,6 +1398,22 @@ mod tests {
         assert!(message.contains("RCPT TO:<recipient@example.invalid>"));
         assert!(message.contains("Subject: Mail title"));
         assert!(message.contains("Mail body"));
+    }
+
+    /// 仅将 Server 酱明确返回的成功码视为受理，同时识别嵌套错误。
+    #[test]
+    fn serverchan_requires_an_explicit_acknowledgement() {
+        for provider in ["serverchan", "serverchanturbo"] {
+            for bad in [
+                json!({}),
+                json!({"code":200}),
+                json!({"code":0,"data":{"errno":12}}),
+            ] {
+                assert!(check_business_response(provider, &bad).is_err());
+            }
+            let ok = json!({"code":0,"message":"","data":{"errno":0,"pushid":"test"}});
+            assert!(check_business_response(provider, &ok).is_ok());
+        }
     }
 
     /// 图形界面的令牌与旧配置应使用同一机器人地址，并保留完整地址中的查询参数。
