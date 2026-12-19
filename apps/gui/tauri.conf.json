@@ -1,0 +1,14 @@
+{
+  "productName": "2RPM",
+  "identifier": "com.neanc.2rpm",
+  "build": { "frontendDist": "../../frontend/dist" },
+  "app": {
+    "windows": [
+      { "title": "2RPM 配置", "width": 1120, "height": 780, "minWidth": 820, "minHeight": 600, "center": true }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost; img-src 'self' data:; object-src 'none'; frame-src 'none'; base-uri 'none'"
+    }
+  },
+  "bundle": { "active": false, "icon": ["icons/icon.ico"] }
+}

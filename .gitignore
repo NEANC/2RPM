@@ -191,3 +191,4 @@ frontend/playwright-report/
 frontend/blob-report/
 staging/
 .venv-build/
+apps/gui/gen/
