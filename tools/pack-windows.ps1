@@ -1,0 +1,70 @@
+﻿# 在独立暂存目录中创建安装器、便携包和更新源。传入 vpk.dll 可使用未全局安装的工具。
+[CmdletBinding()]
+param(
+    [string]$Vpk = 'vpk',
+    [string]$OutputDir = ''
+)
+
+$ErrorActionPreference = 'Stop'
+$env:VPK_DISABLE_TELEMETRY = 'true'
+$env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'
+$repo = Split-Path -Parent $PSScriptRoot
+$release = Join-Path $repo 'target\release'
+$cli = Join-Path $release '2RPM.exe'
+$versionText = & $cli --version
+if ($LASTEXITCODE -ne 0 -or $versionText -notmatch '^2RPM ([0-9]+\.[0-9]+\.[0-9]+[-.a-zA-Z0-9]*)$') {
+    throw '无法读取 CLI 版本，请先构建完整工作区。'
+}
+$version = $Matches[1]
+if (-not $OutputDir) {
+    $OutputDir = Join-Path $repo "target\packages\$version"
+}
+$stage = Join-Path $repo ('target\pack-' + [Guid]::NewGuid().ToString('N'))
+$inputDir = (New-Item -ItemType Directory -Path (Join-Path $stage 'app')).FullName
+$output = Join-Path $stage 'out'
+foreach ($name in @('2RPM.exe', '2RPM-GUI.exe')) {
+    $file = Join-Path $release $name
+    $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
+    $check = Start-Process -FilePath $file -ArgumentList "--self-update-verify --expected-version $version --expected-sha256 $hash" -WindowStyle Hidden -PassThru -Wait
+    if ($check.ExitCode -ne 0) { throw "$name 版本或身份不匹配。" }
+    Copy-Item -LiteralPath $file -Destination $inputDir
+}
+$loader = Join-Path $release 'WebView2Loader.dll'
+if (Test-Path -LiteralPath $loader) { Copy-Item -LiteralPath $loader -Destination $inputDir }
+Copy-Item -LiteralPath (Join-Path $repo 'LICENSE') -Destination $inputDir
+Copy-Item -LiteralPath (Join-Path $repo 'docs\Rust版使用说明.md') -Destination (Join-Path $inputDir 'README.md')
+
+# Rust 在 main 中调用 VelopackApp，跳过仅适用于托管程序集的入口检查。
+$arguments = @('pack', '--packId', 'NEANC.2RPM', '--packVersion', $version,
+    '--packDir', $inputDir, '--mainExe', '2RPM-GUI.exe', '--packTitle', '2RPM-GUI',
+    '--packAuthors', 'NEANC', '--runtime', 'win-x64', '--icon', (Join-Path $repo 'apps\gui\icons\icon.ico'),
+    '--framework', 'webview2', '--delta', 'None', '--outputDir', $output, '--skipVeloAppCheck')
+if ($Vpk.EndsWith('.dll')) {
+    & dotnet $Vpk @arguments
+} else {
+    & $Vpk @arguments
+}
+if ($LASTEXITCODE -ne 0) { throw 'Velopack 打包失败。' }
+
+$asset = (Get-Content -LiteralPath (Join-Path $output 'releases.win.json') -Raw -Encoding UTF8 | ConvertFrom-Json).Assets[0]
+$package = "NEANC.2RPM-$version-full.nupkg"
+if ($asset.FileName -ne $package -or $asset.Version -ne $version -or $asset.PackageId -ne 'NEANC.2RPM' -or
+    $asset.SHA256 -ne (Get-FileHash -LiteralPath (Join-Path $output $package) -Algorithm SHA256).Hash) {
+    throw '更新索引与完整包不一致。'
+}
+$destination = (New-Item -ItemType Directory -Force -Path $OutputDir).FullName
+$checksums = foreach ($name in @('NEANC.2RPM-win-Setup.exe', 'NEANC.2RPM-win-Portable.zip', $package, 'releases.win.json')) {
+    $file = Join-Path $output $name
+    Copy-Item -LiteralPath $file -Destination $destination -Force
+    $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+    "$hash  $name"
+}
+[IO.File]::WriteAllLines((Join-Path $destination 'SHA256SUMS.txt'), [string[]]$checksums, [Text.Encoding]::ASCII)
+Write-Output "已打包 $version 到 $destination"
+
+# 仅清理本次创建且位于工作区 target 下的暂存目录。
+$target = (Resolve-Path -LiteralPath (Join-Path $repo 'target')).Path
+$resolved = (Resolve-Path -LiteralPath $stage).Path
+if ((Split-Path -Parent $resolved) -eq $target -and (Split-Path -Leaf $resolved) -match '^pack-[a-f0-9]{32}$') {
+    Remove-Item -LiteralPath $resolved -Recurse -Force
+}
