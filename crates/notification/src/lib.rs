@@ -98,16 +98,19 @@ pub fn validate(config: &Value) -> Result<(), String> {
             return Err("dingtalk 缺少必填参数 webhook".into());
         }
         if provider == "telegram"
-            && !["chat_id", "userid"]
-                .iter()
-                .any(|key| channel.get(*key).is_some_and(nonempty))
+            && !["chat_id", "userid"].iter().any(|key| {
+                channel
+                    .get(*key)
+                    .is_some_and(|id| nonempty(id) || id.is_i64() || id.is_u64())
+            })
         {
             return Err("telegram 缺少必填参数 chat_id".into());
         }
         for name in required {
-            if !channel.get(*name).is_some_and(|v| {
-                nonempty(v) || (matches!(*name, "agentid" | "chat_id") && v.is_number())
-            }) {
+            if !channel
+                .get(*name)
+                .is_some_and(|v| nonempty(v) || (*name == "agentid" && v.is_number()))
+            {
                 return Err(format!("{provider} 缺少必填参数 {name}"));
             }
         }
@@ -1155,6 +1158,18 @@ mod tests {
             .unwrap_err()
             .contains("暂不支持")
         );
+    }
+
+    /// Telegram 群组编号可为负整数，历史字段和现行字段都需要保留类型。
+    #[test]
+    fn telegram_accepts_numeric_chat_ids() {
+        for key in ["chat_id", "userid"] {
+            let mut channel = json!({"provider":"telegram","token":"fixture"});
+            channel[key] = json!(-1001234567890_i64);
+            assert!(
+                validate(&json!({"push":{"push_channel_settings":{"channels":[channel]}}})).is_ok()
+            );
+        }
     }
 
     /// Preserves legacy Telegram userid and api_url aliases on a local server.
