@@ -536,7 +536,11 @@ def _run_gui(config_path):
     try:
         document = _open_document(config_path)
     except ConfigReadError:
-        _write_stderr('无法读取配置文件，请检查路径与内容\n')
+        message = '无法读取配置文件，请检查路径与内容。'
+        if sys.stderr is None:
+            _native_fatal(message)
+        else:
+            _write_stderr(f'{message}\n')
         return _EXIT_FAILED
     resources = _build_resources()
     transport = WorkerTransport()

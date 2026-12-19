@@ -1397,3 +1397,14 @@ def test_entry_recover_transaction_reports_start_failure(
     assert sessions == []
     assert reports == [
         ('无法启动安装恢复，请保留 .2rpm-update 并人工处理。', True)]
+
+
+def test_invalid_config_without_console_reports_native_error(monkeypatch, tmp_path):
+    """窗口版读取失败时提供可见提示，隐藏实际路径。"""
+    from modules.webgui import entry
+
+    reports = []
+    monkeypatch.setattr(entry.sys, 'stderr', None)
+    monkeypatch.setattr(entry, '_native_fatal', reports.append)
+    assert entry._run_gui(str(tmp_path / 'private.yaml')) == 1
+    assert reports == ['无法读取配置文件，请检查路径与内容。']
