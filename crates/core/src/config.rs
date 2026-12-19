@@ -137,6 +137,24 @@ pub fn validate(config: &Value, dir: &Path) -> Result<(), String> {
     rpm_monitor::validate(config, dir)?;
     rpm_notification::validate(config)?;
     rpm_capture::validate(config)?;
+    for path in [
+        "/log/max_log_files",
+        "/log/retention_days",
+        "/push/screenshot/retention/max_days",
+        "/push/retry/max_count",
+    ] {
+        if config
+            .pointer(path)
+            .and_then(Value::as_u64)
+            .is_none_or(|n| n == 0)
+        {
+            return Err(format!("{path} 必须为正整数"));
+        }
+    }
+    let enabled = &config["push"]["screenshot"]["retention"]["enabled"];
+    if !enabled.is_boolean() && !enabled.is_null() {
+        return Err("截图保留开关必须为布尔值或空值".into());
+    }
     for event in EVENTS {
         let template = &config["push"]["templates"][event];
         rpm_notification::references(template)?;

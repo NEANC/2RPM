@@ -75,7 +75,7 @@ fn validate_upload_host(host: &Value) -> Result<(), String> {
 }
 
 /// 捕获配置的目标并返回通知模板可使用的截图变量。
-pub fn prepare(config: &Value, _program_dir: &Path) -> Value {
+pub fn prepare(config: &Value, root: &Path, event: &str, refs: &[String]) -> Value {
     let mut variables = serde_json::Map::new();
     let hosts = config
         .pointer("/push/screenshot/image_host")
@@ -92,18 +92,37 @@ pub fn prepare(config: &Value, _program_dir: &Path) -> Value {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("screenshot_{}", index + 1));
+            if !refs.iter().any(|key| key == "screenshot" || key == &name) {
+                continue;
+            }
             let source = item.get("provider").and_then(Value::as_str).unwrap_or("");
             let target = item.get("target").and_then(Value::as_str).unwrap_or("");
-            let markdown = if let Some(hosts) = hosts.filter(|list| !list.is_empty()) {
+            let keep = config["push"]["screenshot"]["retention"]["enabled"] == true;
+            let hosts = hosts.filter(|list| !list.is_empty());
+            let markdown = if keep || hosts.is_some() {
                 let captured = match source {
-                    "adb" => capture_adb(target, "png"),
-                    "window" => capture_window(target, "png"),
+                    "adb" => capture_adb(target, "jpeg"),
+                    "window" => capture_window(target, "jpeg"),
                     _ => Err("截图来源无效".into()),
                 };
-                captured
-                    .and_then(|bytes| upload_with_fallback(hosts, bytes, &format!("{name}.png")))
-                    .map(|url| format!("![{name}]({url})"))
-                    .unwrap_or_default()
+                match captured {
+                    Ok(bytes) => {
+                        let failed = keep && save_retained(root, event, index, &bytes).is_err();
+                        if failed {
+                            eprintln!("自动截图保存失败");
+                        }
+                        if let Some(list) = hosts {
+                            upload_with_fallback(list, bytes, &format!("{name}.jpg"))
+                                .map(|url| format!("![{name}]({url})"))
+                                .unwrap_or_else(|_| "截图上传失败".into())
+                        } else if failed {
+                            "自动截图保存失败".into()
+                        } else {
+                            "截图已保存在本地".into()
+                        }
+                    }
+                    Err(_) => "截图失败，请检查目标".into(),
+                }
             } else {
                 String::new()
             };
@@ -115,6 +134,28 @@ pub fn prepare(config: &Value, _program_dir: &Path) -> Value {
     }
     variables.insert("screenshot".into(), Value::String(aggregate.join("\n")));
     Value::Object(variables)
+}
+
+/// 使用时间、进程和目标序号避免不同任务互相覆盖。
+fn save_retained(root: &Path, event: &str, index: usize, bytes: &[u8]) -> Result<(), String> {
+    if !matches!(
+        event,
+        "on_end" | "on_wait_timeout" | "on_timeout" | "on_external"
+    ) {
+        return Err("截图事件无效".into());
+    }
+    let now = chrono::Local::now();
+    let folder = root
+        .join("screenshot/v5")
+        .join(now.format("%Y_%m_%d").to_string());
+    fs::create_dir_all(&folder).map_err(|_| "不能创建截图目录")?;
+    let name = format!(
+        "2RPM_{event}_{}_{}_{:02}.jpg",
+        now.format("%H%M%S%3f"),
+        std::process::id(),
+        index + 1
+    );
+    save_new_file(&folder.join(name), bytes)
 }
 
 /// 从标题精确匹配的窗口捕获 PNG，并编码为请求格式。
@@ -1118,6 +1159,8 @@ mod tests {
         let values = prepare(
             &json!({"push":{"screenshot":{"targets":[{"provider":"unsupported","target":"local","out":"image"}]}}}),
             Path::new("."),
+            "on_end",
+            &["screenshot".into()],
         );
         assert_eq!(values["image"], "");
         assert_eq!(values["screenshot"], "");
@@ -1183,6 +1226,28 @@ mod tests {
         let second = save_output(Path::new(""), dir.path(), &png).unwrap();
         assert_ne!(first, second);
         assert!(first.starts_with(dir.path().join("screenshot")));
+    }
+
+    /// 合成截图只保存到隔离的自动保留目录。
+    #[test]
+    fn writes_managed_screenshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = encode(&sample_png(), "jpeg").unwrap();
+        save_retained(dir.path(), "on_end", 0, &bytes).unwrap();
+        let date = fs::read_dir(dir.path().join("screenshot/v5"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let file = fs::read_dir(date).unwrap().next().unwrap().unwrap();
+        assert!(
+            file.file_name()
+                .to_str()
+                .unwrap()
+                .starts_with("2RPM_on_end_")
+        );
+        assert_eq!(fs::read(file.path()).unwrap(), bytes);
     }
 
     /// 输出操作拒绝覆盖已有文件。

@@ -36,7 +36,7 @@ fn conditions(data: &Value, event: &str) -> Value {
     json!({"enabled":tpl["enable"]==true&&tpl["capture_screenshot"]==true,
         "channels":!rows(data,CHANNELS).is_empty()&&rpm_notification::validate(data).is_ok(),
         "references":references_capture(data,event),
-        "targets":!rows(data,TARGETS).is_empty()&&!rows(data,HOSTS).is_empty()&&rpm_capture::validate(data).is_ok()})
+        "targets":!rows(data,TARGETS).is_empty()&&(!rows(data,HOSTS).is_empty()||data["push"]["screenshot"]["retention"]["enabled"]==true)&&rpm_capture::validate(data).is_ok()})
 }
 
 /// 仅使用示例文本渲染占位符，预览不连接目标设备或图床。

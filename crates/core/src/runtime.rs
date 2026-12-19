@@ -67,7 +67,10 @@ fn open_log(config: &Value, root: &Path) -> io::Result<File> {
         Local::now().format("%Y-%m-%d_%H-%M-%S%.3f"),
         std::process::id()
     );
-    File::create_new(dir.join(name))
+    let file = File::create_new(dir.join(name))?;
+    crate::retention::logs(&dir, &config["log"]);
+    crate::retention::screenshots(root, config);
+    Ok(file)
 }
 
 /// 判定通知中直接使用的截图变量，忽略双写花括号的文本。
@@ -117,7 +120,8 @@ pub fn run(config: &Value, dir: &Path, root: &Path) -> Result<(), String> {
             return;
         }
         if template["capture_screenshot"] == true && references_capture(config, event) {
-            let capture = rpm_capture::prepare(config, root);
+            let refs = rpm_notification::references(template).unwrap_or_default();
+            let capture = rpm_capture::prepare(config, root, event, &refs);
             if let (Some(data), Value::Object(values)) = (variables.as_object_mut(), capture) {
                 for (name, value) in values {
                     data.entry(name).or_insert(value);

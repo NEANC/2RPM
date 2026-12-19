@@ -123,6 +123,33 @@ fn screenshot_argument_errors_return_two() {
     assert!(!dir.path().join("config.yaml").exists());
 }
 
+/// 清理仅限程序自己的历史文件，目录中其他文件应保持原样。
+#[test]
+fn retention_only_touches_managed_files() {
+    let (dir, mut cmd) = sandbox();
+    let logs = dir.path().join("logs");
+    let shots = dir.path().join("screenshot/v5/2000_01_01");
+    fs::create_dir_all(&logs).unwrap();
+    fs::create_dir_all(&shots).unwrap();
+    let old = logs.join("2RPM_2000-01-01_08-00-01.123_4200.log");
+    let old_shot = shots.join("2RPM_on_end_080001123_4200_01.jpg");
+    for path in [
+        &old,
+        &old_shot,
+        &logs.join("manual.log"),
+        &shots.join("my-photo.jpg"),
+    ] {
+        fs::write(path, "fixture").unwrap();
+    }
+    let exe = std::env::var("SystemRoot").unwrap() + r"\System32\whoami.exe";
+    fs::write(dir.path().join("test.yaml"),format!("monitor: {{mode: launch, target: '{exe}', common: {{loop_interval: 0.05s}}}}\npush:\n  screenshot:\n    retention: {{enabled: true, max_days: 3}}\nlog: {{max_log_files: 1, retention_days: 3}}\n")).unwrap();
+    let out = cmd.arg("test.yaml").output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(!old.exists() && !old_shot.exists());
+    assert!(logs.join("manual.log").is_file());
+    assert!(shots.join("my-photo.jpg").is_file());
+}
+
 /// launch 启动短命系统程序，等待退出并写出真实事件日志。
 #[test]
 fn launch_records_end_without_network() {
