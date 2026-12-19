@@ -8,6 +8,9 @@ on:
       - 'crates/**'
       - 'apps/**'
       - 'frontend/**'
+      - 'tools/*.ps1'
+      - 'tools/rust_identity.rs'
+      - 'docs/Rust版使用说明.md'
       - '.github/workflows/rust.yml'
 
 permissions:
@@ -31,7 +34,8 @@ jobs:
           npm ci
           npm run typecheck
           npm test
-          npm run build
+          npx playwright install chromium
+          npm run test:e2e
 
       - name: 配置 Windows Rust 工具链
         run: |
@@ -58,12 +62,19 @@ jobs:
           .\target\release\2RPM.exe --version
           .\target\release\2RPM.exe --check -c "$PWD\crates\core\src\default.yaml"
 
-      - name: 保存可移植测试包
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: 使用 Velopack 构建两种发行包和更新源
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          dotnet tool install vpk --tool-path .\target\tools --version 1.2.161
+          .\tools\pack-windows.ps1 -Vpk "$PWD\target\tools\vpk.exe" -OutputDir "$PWD\target\dist"
+
+      - name: 保存安装版、便携版与更新源
         uses: actions/upload-artifact@v7
         with:
           name: 2RPM-Windows-x64
           if-no-files-found: error
-          path: |
-            target/release/2RPM.exe
-            target/release/2RPM-GUI.exe
-            target/release/WebView2Loader.dll
+          path: target/dist/*
