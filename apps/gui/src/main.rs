@@ -85,7 +85,7 @@ fn main() {
         return rpm_gui::worker::serve();
     }
     if args.iter().any(|s| s == "--self-update-verify") {
-        std::process::exit(rpm_core::verify(&exe, &args));
+        std::process::exit(rpm_core::verify(&exe, &args, "gui"));
     }
     let smoke = args == ["--smoke-test"];
     let path = if smoke {

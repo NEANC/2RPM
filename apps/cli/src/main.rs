@@ -13,7 +13,7 @@ const USAGE: &str = "2RPM Windows 进程监视器
 fn execute(exe: &Path, args: &[String]) -> Result<i32, String> {
     let root = exe.parent().ok_or("无法解析程序目录")?;
     if args.iter().any(|s| s == "--self-update-verify") {
-        return Ok(rpm_core::verify(exe, args));
+        return Ok(rpm_core::verify(exe, args, "cli"));
     }
     if args.first().is_some_and(|s| s == "screenshot")
         && args.get(1).is_some_and(|s| s.starts_with('-'))

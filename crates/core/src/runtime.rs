@@ -9,7 +9,7 @@ use std::{
 };
 
 /// 在任何配置读取或日志初始化前验证当前程序，退出码兼容 V4 更新器。
-pub fn verify(exe: &Path, args: &[String]) -> i32 {
+pub fn verify(exe: &Path, args: &[String], component: &str) -> i32 {
     let mut digest = None;
     let mut version = None;
     let mut requested = false;
@@ -43,8 +43,14 @@ pub fn verify(exe: &Path, args: &[String]) -> i32 {
     if !format!("{:x}", hash.finalize()).eq_ignore_ascii_case(expected) {
         return 2;
     }
-    if version != env!("CARGO_PKG_VERSION") {
+    if version.strip_prefix('v').unwrap_or(version) != env!("CARGO_PKG_VERSION") {
         return 3;
+    }
+    #[cfg(windows)]
+    if crate::identity::version(exe, component)
+        .is_none_or(|v| v.to_string() != env!("CARGO_PKG_VERSION"))
+    {
+        return 4;
     }
     0
 }

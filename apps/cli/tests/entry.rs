@@ -83,6 +83,7 @@ fn self_verify_has_distinct_exit_codes() {
         ("bad", "v1", 1),
         (&"0".repeat(64), "v1", 2),
         (&digest, "v1", 3),
+        (&digest, concat!("v", env!("CARGO_PKG_VERSION")), 0),
         (&digest, env!("CARGO_PKG_VERSION"), 0),
     ] {
         let result = Command::new(cmd.get_program())

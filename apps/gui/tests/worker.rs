@@ -1,4 +1,17 @@
 use serde_json::{Value, json};
+
+/// 资源读取应识别当前 GUI，并拒绝把同一份文件当作 CLI。
+#[test]
+fn gui_component_is_not_a_cli() {
+    let path = std::path::Path::new(env!("CARGO_BIN_EXE_2RPM-GUI"));
+    assert_eq!(
+        rpm_core::identity::version(path, "gui")
+            .unwrap()
+            .to_string(),
+        env!("CARGO_PKG_VERSION")
+    );
+    assert!(rpm_core::identity::version(path, "cli").is_none());
+}
 use std::{
     io::{Read, Write},
     net::TcpListener,
