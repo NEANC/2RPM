@@ -46,6 +46,8 @@ Test-RpmArchive $portable 'current/'
 Test-RpmArchive $package 'lib/app/'
 $base = (Resolve-Path -LiteralPath $Sandbox).Path.TrimEnd('\')
 $work = Join-Path $base ('便携 测试 ' + [guid]::NewGuid().ToString('N'))
+# 构建机的解释器仅运行回环测试服务，被测程序的搜索路径中没有 Python。
+$driver = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
 $original = @{}
 foreach ($name in @('Path', 'PYTHONHOME', 'PYTHONPATH', 'VIRTUAL_ENV')) {
     $original[$name] = [Environment]::GetEnvironmentVariable($name)
@@ -69,6 +71,8 @@ try {
     if ((Test-Path -LiteralPath (Join-Path $work 'logs')) -or (Test-Path -LiteralPath (Join-Path $work 'config.yaml'))) {
         throw '只读检查产生了用户文件。'
     }
+    & $driver -I -S -B (Join-Path $PSScriptRoot 'check-delivery.py') $work
+    if ($LASTEXITCODE -ne 0) { throw '便携包的通知回环测试失败。' }
     Write-Output "安装包摘要、更新索引、包内容与便携版离线校验通过 $($asset.Version)。"
 } finally {
     foreach ($name in $original.Keys) { [Environment]::SetEnvironmentVariable($name, $original[$name]) }
