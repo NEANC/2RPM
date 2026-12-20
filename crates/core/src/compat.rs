@@ -240,7 +240,7 @@ fn provider_fields(provider: &str) -> Vec<String> {
             .map(|field| (*field).to_owned())
             .collect();
     }
-    rpm_notification::providers()
+    rpm_notification::bridge::providers()
         .as_array()
         .into_iter()
         .flatten()
@@ -254,7 +254,7 @@ fn provider_fields(provider: &str) -> Vec<String> {
 
 /// 判断通道名是否为通知模块支持的名称。
 fn known_provider(provider: &str) -> bool {
-    rpm_notification::providers()
+    rpm_notification::bridge::providers()
         .as_array()
         .into_iter()
         .flatten()

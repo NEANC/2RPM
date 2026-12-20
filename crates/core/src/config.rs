@@ -145,7 +145,7 @@ pub fn effective(raw: &Value) -> Value {
 pub fn validate(config: &Value, dir: &Path) -> Result<(), String> {
     compat::validate_numeric_values(config)?;
     rpm_monitor::validate(config, dir)?;
-    rpm_notification::validate(config)?;
+    rpm_notification::bridge::validate(config)?;
     rpm_capture::validate(config)?;
     for path in [
         "/log/max_log_files",
@@ -167,7 +167,7 @@ pub fn validate(config: &Value, dir: &Path) -> Result<(), String> {
     }
     for event in EVENTS {
         let template = &config["push"]["templates"][event];
-        rpm_notification::references(template)?;
+        rpm_notification::bridge::references(template)?;
         if !template["enable"].is_boolean()
             || !template["capture_screenshot"].is_boolean()
             || !template["title"].is_string()

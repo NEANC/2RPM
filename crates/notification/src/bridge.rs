@@ -1,0 +1,93 @@
+//! 只把本次事件所需的通知参数交给内嵌模块，监视及截图始终由 Rust 负责。
+
+use crate::embedded::invoke;
+use serde_json::{Value, json};
+use std::sync::OnceLock;
+
+const CHANNELS: &str = "/push/push_channel_settings/channels";
+
+/// 在宿主进程内缓存静态表单描述，不缓存用户配置或密钥。
+pub fn providers() -> &'static Value {
+    static CATALOG: OnceLock<Value> = OnceLock::new();
+    CATALOG.get_or_init(|| invoke("catalog", &Value::Null).unwrap_or_else(|_| json!([])))
+}
+
+/// 读取运行配置中的通道列表，不把其他配置发送给 Python。
+fn channels(config: &Value) -> Result<&Value, String> {
+    config
+        .pointer(CHANNELS)
+        .ok_or_else(|| "缺少推送通道配置".into())
+}
+
+/// 仅校验本地参数，保留 Python 生成的可展示诊断。
+pub fn validate(config: &Value) -> Result<(), String> {
+    invoke("validate", channels(config)?).map(|_| ())
+}
+
+/// 保持输出名和采集顺序一致，避免将目标设备名或图床凭据交给模板。
+pub fn target_names(config: &Value) -> Vec<String> {
+    config
+        .pointer("/push/screenshot/targets")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .map(|(i, item)| {
+            item["out"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("screenshot_{}", i + 1))
+        })
+        .collect()
+}
+
+/// 只读预览和正式通知使用相同的变量与模板结构。
+fn event_request(config: &Value, event: &str, variables: &Value) -> Result<Value, String> {
+    let template = config["push"]["templates"]
+        .get(event)
+        .ok_or("未配置通知模板")?;
+    Ok(json!({"template":template,"variables":variables,"targets":target_names(config)}))
+}
+
+/// 在动态采集之前解析引用，识别双花括号及嵌套格式。
+pub fn references(template: &Value) -> Result<Vec<String>, String> {
+    serde_json::from_value(invoke("references", template)?).map_err(|_| "通知变量列表无效".into())
+}
+
+/// 预览不会触发网络或截图。
+pub fn preview(config: &Value, event: &str, variables: &Value) -> Result<(String, String), String> {
+    let request = event_request(config, event, variables)?;
+    serde_json::from_value(invoke("preview", &request)?).map_err(|_| "通知预览结果无效".into())
+}
+
+/// 普通变量与采集结果分开传入，防止外部文本被当作可嵌入的图片。
+pub fn send(
+    config: &Value,
+    event: &str,
+    variables: &Value,
+    screenshots: &Value,
+) -> Result<(), String> {
+    let mut request = event_request(config, event, variables)?;
+    request["screenshots"] = screenshots.clone();
+    request["channels"] = channels(config)?.clone();
+    request["retry"] = config["push"]["retry"].clone();
+    let report = invoke("send", &request)?;
+    if report["status"] == "success" {
+        return Ok(());
+    }
+    let failures = report["channels"]
+        .as_array()
+        .ok_or("通知回执无效")?
+        .iter()
+        .filter(|row| row["status"] != "success")
+        .map(|row| {
+            format!(
+                "{}：{}",
+                row["provider"].as_str().unwrap_or("未知通道"),
+                row["reason"].as_str().unwrap_or("无有效回执")
+            )
+        })
+        .collect::<Vec<_>>();
+    Err(failures.join("；"))
+}

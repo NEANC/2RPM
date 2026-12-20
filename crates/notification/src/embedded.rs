@@ -34,9 +34,15 @@ pub fn invoke(method: &'static str, input: &Value) -> Result<Value, String> {
             .import("notification")
             .map_err(|_| "无法载入 Python 通知模块")?;
         let arg = pythonize(py, input).map_err(|_| "通知参数转换失败")?;
-        let result = module
-            .call_method1(method, (arg,))
-            .map_err(|_| "通知模块执行失败")?;
+        let result = module.call_method1(method, (arg,)).map_err(|error| {
+            // 只有通知模块主动构造的固定诊断允许越过进程内边界。
+            if let Ok(safe) = module.getattr("NotificationError")
+                && let Ok(true) = error.matches(py, &safe)
+            {
+                return error.value(py).to_string();
+            }
+            "通知模块执行失败".to_owned()
+        })?;
         depythonize(&result).map_err(|_| "通知结果格式错误".to_string())
     })
 }

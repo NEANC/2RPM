@@ -49,6 +49,23 @@ fn managed_packages_use_persistent_data_directory() {
     }
 }
 
+/// 内嵌通知模块只检查本地配置，既不发送请求，也不回显密钥。
+#[test]
+fn check_validates_embedded_channel_settings() {
+    let (dir, mut cmd) = sandbox();
+    let path = dir.path().join("测试 配置.yaml");
+    let yaml = "monitor: {target: demo.exe}\npush:\n  push_channel_settings:\n    channels:\n    - {provider: smtp, host: localhost, port: 70000, user: name, password: hidden-marker}\n";
+    fs::write(&path, yaml).unwrap();
+    cmd.arg("--check").arg(&path);
+    let result = cmd.output().unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    let error = String::from_utf8(result.stderr).unwrap();
+    assert!(error.contains("SMTP 端口无效") && !error.contains("hidden-marker"));
+    fs::write(&path, yaml.replace("70000", "587")).unwrap();
+    assert!(cmd.output().unwrap().status.success());
+    assert!(!dir.path().join("logs").exists());
+}
+
 /// 显式指定的路径不存在时，不允许回退成默认配置。
 #[test]
 fn missing_explicit_path_does_not_generate() {

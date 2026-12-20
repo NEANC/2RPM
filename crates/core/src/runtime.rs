@@ -1,5 +1,6 @@
-use crate::config::{CHANNELS, TARGETS};
+use crate::config::CHANNELS;
 use chrono::Local;
+use rpm_notification::bridge as notification;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -81,22 +82,18 @@ fn open_log(config: &Value, root: &Path) -> io::Result<File> {
 
 /// 判定通知中直接使用的截图变量，忽略双写花括号的文本。
 pub fn references_capture(config: &Value, event: &str) -> bool {
+    !capture_refs(config, event, &Value::Null).is_empty()
+}
+
+/// 只采集尚未被事件变量占用的输出，聚合引用允许没有配置目标。
+fn capture_refs(config: &Value, event: &str, variables: &Value) -> Vec<String> {
     let template = &config["push"]["templates"][event];
-    let Some(targets) = config.pointer(TARGETS).and_then(Value::as_array) else {
-        return false;
-    };
-    let mut names = vec!["screenshot".to_owned()];
-    for (i, item) in targets.iter().enumerate() {
-        names.push(
-            item["out"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("screenshot_{}", i + 1)),
-        );
-    }
-    rpm_notification::references(template)
-        .is_ok_and(|refs| refs.iter().any(|name| names.contains(name)))
+    let names = notification::target_names(config);
+    notification::references(template)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|key| (key == "screenshot" || names.contains(key)) && variables.get(key).is_none())
+        .collect()
 }
 
 /// 监视事件只在模板已启用且有渠道时转发；单次通知失败不应结束监视。
@@ -110,7 +107,7 @@ pub fn run(config: &Value, dir: &Path, root: &Path) -> Result<(), String> {
         }
     };
     record("开始监视");
-    let result = rpm_monitor::run(config, dir, |event, mut variables| {
+    let result = rpm_monitor::run(config, dir, |event, variables| {
         record(event);
         let template = &config["push"]["templates"][event];
         if template["enable"] != true
@@ -121,21 +118,18 @@ pub fn run(config: &Value, dir: &Path, root: &Path) -> Result<(), String> {
         {
             return;
         }
-        if rpm_notification::preview(config, event, &variables).is_err() {
+        if notification::preview(config, event, &variables).is_err() {
             record("通知模板无效或缺少事件变量，已跳过截图和发送");
             return;
         }
-        if template["capture_screenshot"] == true && references_capture(config, event) {
-            let refs = rpm_notification::references(template).unwrap_or_default();
-            let capture = rpm_capture::prepare(config, root, event, &refs);
-            if let (Some(data), Value::Object(values)) = (variables.as_object_mut(), capture) {
-                for (name, value) in values {
-                    data.entry(name).or_insert(value);
-                }
-            }
-        }
-        if rpm_notification::send(config, event, &variables).is_err() {
-            record("通知发送失败，请检查通道或模板配置");
+        let refs = capture_refs(config, event, &variables);
+        let screenshots = if template["capture_screenshot"] == true && !refs.is_empty() {
+            rpm_capture::prepare(config, root, event, &refs)
+        } else {
+            serde_json::json!({})
+        };
+        if let Err(reason) = notification::send(config, event, &variables, &screenshots) {
+            record(&format!("通知发送未全部成功，{reason}"));
         } else {
             record("通知发送成功");
         }
@@ -159,5 +153,13 @@ fn capture_references_follow_template_syntax() {
     ] {
         data["push"]["templates"]["on_end"]["content"] = Value::from(text);
         assert_eq!(references_capture(&data, "on_end"), expected);
+        assert!(
+            capture_refs(
+                &data,
+                "on_end",
+                &serde_json::json!({"screenshot":"外部文字"})
+            )
+            .is_empty()
+        );
     }
 }
