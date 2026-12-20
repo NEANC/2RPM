@@ -5,8 +5,9 @@ from urllib.parse import quote_plus
 
 from onepush import get_notifier
 
-from .catalog import NotificationError
+from .catalog import ALIASES, NotificationError
 from .rendering import build_smtp_message
+from .serverchan import sc_send
 from .transport import TIMEOUT, UnknownDelivery, check_receipt, request
 
 
@@ -111,6 +112,9 @@ def deliver(provider, title, content, params):
     try:
         if provider == "smtp":
             return _smtp(title, content, params)
+        if provider in ("serverchan", "serverchanturbo"):
+            sc_send(params[ALIASES[provider][0]], title, content, params)
+            return
         if provider == "custom":
             response = _custom(title, content, params)
         else:

@@ -100,7 +100,7 @@ def send(channel, image=True):
     deliver(channel["provider"], *prepare_channel(channel, message))
 
 
-@pytest.mark.parametrize("case,channel", [row for row in PROVIDER_CASES if not row[0].startswith("serverchan")])
+@pytest.mark.parametrize("case,channel", PROVIDER_CASES)
 def test_payloads(case, channel, calls):
     """所有通道只发送一次，验证请求内容及地址。"""
     http, smtp = calls
@@ -113,6 +113,14 @@ def test_payloads(case, channel, calls):
         return
     assert len(http) == (2 if case.startswith("wechatworkapp") else 1)
     method, url, kwargs = http[-1]
+    if case.startswith("serverchan"):
+        assert method == "post" and url.startswith("https://sctapi.ftqq.com/")
+        assert kwargs["headers"]["Content-Type"] == "application/json;charset=utf-8"
+        expected = {"title": "T", "desp": IMAGE}
+        if case == "serverchanturbo":
+            expected.update(channel="1", openid="openid")
+        assert json.loads(kwargs["data"]) == expected
+        return
     data = kwargs.get("json") or kwargs.get("data") or kwargs.get("params")
     if case == "dingtalk":
         assert url == "https://oapi.dingtalk.com/robot/send?access_token=DINGTALK"

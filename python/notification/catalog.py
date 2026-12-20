@@ -104,6 +104,11 @@ def validate(channels):
                 continue
             if not isinstance(value, str) or not value.strip():
                 raise NotificationError(f"{provider} 缺少必填参数 {name}")
+        if provider in ("serverchan", "serverchanturbo"):
+            from .serverchan import options_for_send, resolve_url
+
+            resolve_url(params[ALIASES[provider][0]])
+            options_for_send(params)
         if provider == "smtp" and "port" in params:
             port = params["port"]
             if type(port) is not int or not 1 <= port <= 65535:

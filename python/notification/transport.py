@@ -12,7 +12,7 @@ class UnknownDelivery(NotificationError):
     """请求可能已送达，这次事件不能向同一通道重发。"""
 
 
-def request(method, url, proxies=None, **kwargs):
+def request(method, url, proxies=None, *, check_http=True, **kwargs):
     """替代 OnePush 默认传输，避免 TLS 降级、读取 netrc 或转发凭据。"""
     try:
         with requests.Session() as session:
@@ -25,7 +25,7 @@ def request(method, url, proxies=None, **kwargs):
         raise NotificationError("TLS 证书或握手验证失败") from None
     except requests.exceptions.RequestException:
         raise NotificationError("网络请求失败") from None
-    if not 200 <= response.status_code < 300:
+    if check_http and not 200 <= response.status_code < 300:
         raise NotificationError(f"HTTP {response.status_code}")
     return response
 
