@@ -2,6 +2,7 @@
 import sys
 
 from .catalog import NotificationError, catalog, validate
+from .rendering import preview, references
 
 
 def probe(value):
