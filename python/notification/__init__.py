@@ -1,6 +1,8 @@
 """2RPM 进程内的通知模块。"""
 import sys
 
+from .catalog import NotificationError, catalog, validate
+
 
 def probe(value):
     """供嵌入环境验证解释器身份、隔离属性和参数转换。"""

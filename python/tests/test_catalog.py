@@ -1,0 +1,52 @@
+"""新旧通道参数在同一处归一化，避免界面和命令行使用不同字段。"""
+import onepush
+import pytest
+
+from notification import NotificationError, catalog, validate
+from notification.catalog import normalize
+
+
+def test_all_providers():
+    """所有通道有默认表单，必填字段与校验保持一致。"""
+    entries = catalog()
+    assert len(entries) == 18
+    assert {item["provider"] for item in entries} == set(onepush.all_providers())
+    for item in entries:
+        channel = {"provider": item["provider"]}
+        with pytest.raises(NotificationError):
+            validate([channel])
+        channel.update({f["name"]: "demo" for f in item["fields"] if f["required"]})
+        assert validate([channel]) is None
+    assert validate([]) is None
+
+
+@pytest.mark.parametrize("provider,key,value,actual", [
+    ("dingtalk", "webhook", "hook", "token"),
+    ("dingtalk", "token", "old", "token"),
+    ("bark", "token", "token", "device_key"),
+    ("bark", "key", "key", "device_key"),
+    ("telegram", "chat_id", -10, "userid"),
+    ("telegram", "userid", 11, "userid"),
+    ("serverchan", "key", "SCT-example", "sckey"),
+    ("serverchanturbo", "key", "SCT-example", "sctkey"),
+    ("pushdeer", "key", "id", "pushkey"),
+])
+def test_accepts_legacy_and_gui_names(provider, key, value, actual):
+    """别名只在运行副本中转换，不改写旧配置。"""
+    channel = {"provider": provider, key: value}
+    if provider == "telegram":
+        channel["token"] = "T"
+    validate([channel])
+    assert normalize(channel)[actual] == value
+    assert channel[key] == value
+
+
+@pytest.mark.parametrize("bad", [None, {}, [None], [{}], [{"provider":"unknown"}],
+    [{"provider":"telegram","token":"demo","chat_id":True}],
+    [{"provider":"dingtalk","webhook":"  "}],
+    [{"provider":"smtp","host":"mail","user":"a","password":"demo","port":99999}]])
+def test_rejects_incomplete_or_mistyped_inputs(bad):
+    """参数错误不能输出任何凭据或整个对象。"""
+    with pytest.raises(NotificationError) as result:
+        validate(bad)
+    assert "demo" not in str(result.value)

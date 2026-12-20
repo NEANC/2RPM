@@ -1,0 +1,110 @@
+"""统一 CLI、GUI 和发送端的通道字段与历史别名。"""
+
+
+class NotificationError(Exception):
+    """只携带可直接展示给用户的固定诊断或数字回执。"""
+
+
+def field(name, label, required=True, secret=False):
+    """返回 Vue 通道编辑器使用的字段格式。"""
+    return dict(name=name, label=label, required=required, secret=secret)
+
+
+def server_fields(key):
+    """两个配置名均由 SendKey 选择服务，保留原有密钥字段。"""
+    return [
+        field(key, "推送密钥", secret=True),
+        field("short", "摘要（留空直接展示正文）", False),
+        field("tags", "标签（SC3 / Max）", False),
+        field("noip", "隐藏调用 IP（Turbo，填 1 或留空）", False),
+        field("channel", "推送通道（Turbo）", False),
+        field("openid", "抄送 OpenID（Turbo）", False, True),
+    ]
+
+
+PROVIDERS = {
+    "bark": ("Bark", [field("token", "访问令牌", secret=True)]),
+    "discord": ("Discord", [field("webhook", "Webhook 地址", secret=True)]),
+    "telegram": ("Telegram", [field("token", "机器人令牌", secret=True), field("chat_id", "会话 ID")]),
+    "serverchan": ("Server酱", server_fields("sckey")),
+    "serverchanturbo": ("Server酱 Turbo", server_fields("sctkey")),
+    "wechatworkbot": ("企业微信机器人", [field("key", "Webhook 密钥或地址", secret=True)]),
+    "pushplus": ("PushPlus", [field("token", "令牌", secret=True)]),
+    "qmsg": ("Qmsg", [field("key", "推送密钥", secret=True)]),
+    "dingtalk": ("钉钉", [field("webhook", "Webhook 地址或令牌", secret=True),
+                         field("secret", "签名密钥", False, True)]),
+    "lark": ("飞书", [field("webhook", "Webhook 地址", secret=True),
+                      field("sign", "签名密钥", False, True)]),
+    "custom": ("自定义请求", [field("url", "请求地址", secret=True)]),
+    "pushdeer": ("PushDeer", [field("pushkey", "推送密钥", secret=True)]),
+    "gotify": ("Gotify", [field("url", "服务地址"), field("token", "令牌", secret=True)]),
+    "ntfy": ("ntfy", [field("topic", "主题")]),
+    "wechatworkapp": ("企业微信应用", [field("corpid", "企业 ID"),
+                                      field("corpsecret", "应用密钥", secret=True),
+                                      field("agentid", "应用 ID")]),
+    "gocqhttp": ("go-cqhttp", [field("endpoint", "服务地址")]),
+    "wpush": ("WPush", [field("apikey", "API 密钥", secret=True)]),
+    "smtp": ("SMTP 邮件", [field("host", "服务器"), field("port", "端口", False),
+                          field("ssl", "启用 SSL", False), field("user", "用户"),
+                          field("password", "密码", secret=True)]),
+}
+
+# 优先使用用户在当前表单里编辑的值，不能在清空后误用旧凭据。
+ALIASES = {
+    "bark": ("device_key", ("token", "key", "device_key")),
+    "dingtalk": ("token", ("webhook", "token")),
+    "telegram": ("userid", ("chat_id", "userid")),
+    "serverchan": ("sckey", ("sckey", "key")),
+    "serverchanturbo": ("sctkey", ("sctkey", "key")),
+    "pushdeer": ("pushkey", ("pushkey", "key")),
+}
+
+
+def catalog(_request=None):
+    """仅提供用户可编辑的字段，不加载发送依赖。"""
+    return [dict(provider=name, label=label, fields=fields)
+            for name, (label, fields) in PROVIDERS.items()]
+
+
+def normalize(channel):
+    """将通道的表单名和历史别名映射到发送参数，剔除保留字段。"""
+    provider = channel["provider"]
+    params = {k: v for k, v in channel.items() if k not in ("provider", "title", "content")}
+    if provider in ALIASES:
+        target, aliases = ALIASES[provider]
+        value = next((params[k] for k in aliases if k in params), None)
+        for name in aliases:
+            params.pop(name, None)
+        params[target] = value
+    if provider == "ntfy":
+        params.setdefault("url", "https://ntfy.sh")
+    if provider == "smtp" and params.get("port") in (None, ""):
+        params.pop("port", None)
+    return params
+
+
+def validate(channels):
+    """只校验配置，不获取令牌或访问推送服务。"""
+    if not isinstance(channels, list):
+        raise NotificationError("推送通道必须是数组")
+    for channel in channels:
+        if not isinstance(channel, dict) or not isinstance(channel.get("provider"), str):
+            raise NotificationError("推送通道缺少 provider")
+        provider = channel["provider"]
+        if provider not in PROVIDERS:
+            raise NotificationError("暂不支持该推送通道")
+        params = normalize(channel)
+        for item in PROVIDERS[provider][1]:
+            if not item["required"]:
+                continue
+            name = item["name"]
+            target, aliases = ALIASES.get(provider, (name, ()))
+            value = params.get(target if name in aliases else name)
+            if name in ("chat_id", "agentid") and type(value) is int:
+                continue
+            if not isinstance(value, str) or not value.strip():
+                raise NotificationError(f"{provider} 缺少必填参数 {name}")
+        if provider == "smtp" and "port" in params:
+            port = params["port"]
+            if type(port) is not int or not 1 <= port <= 65535:
+                raise NotificationError("SMTP 端口无效")
