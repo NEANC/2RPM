@@ -29,6 +29,18 @@ foreach ($name in @('2RPM.exe', '2RPM-GUI.exe')) {
     if ($check.ExitCode -ne 0) { throw "$name 版本或身份不匹配。" }
     Copy-Item -LiteralPath $file -Destination $inputDir
 }
+$launcher = Join-Path $release '2RPM-Launcher.exe'
+Copy-Item -LiteralPath $launcher -Destination $inputDir
+foreach ($name in @('python312.dll', 'python3.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'python312._pth', 'python')) {
+    Copy-Item -LiteralPath (Join-Path $release $name) -Destination $inputDir -Recurse
+}
+# 通知代码随版本包一起切换，禁止使用上次构建的模块。
+foreach ($src in (Get-ChildItem -LiteralPath (Join-Path $repo 'python\notification') -Filter '*.py' -File)) {
+    $copy = Join-Path $inputDir ('python\notification\' + $src.Name)
+    if ((Get-FileHash -LiteralPath $src.FullName).Hash -ne (Get-FileHash -LiteralPath $copy).Hash) {
+        throw '通知模块已变更，请先重新运行 tools\prepare-python.ps1。'
+    }
+}
 $loader = Join-Path $release 'WebView2Loader.dll'
 if (Test-Path -LiteralPath $loader) { Copy-Item -LiteralPath $loader -Destination $inputDir }
 Copy-Item -LiteralPath (Join-Path $repo 'LICENSE') -Destination $inputDir
@@ -45,6 +57,19 @@ if ($Vpk.EndsWith('.dll')) {
     & $Vpk @arguments
 }
 if ($LASTEXITCODE -ne 0) { throw 'Velopack 打包失败。' }
+
+# Velopack 为主程序创建 GUI 入口，CLI 入口仅补到便携 ZIP，更新包保留版本化副本。
+Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+$portable = Join-Path $output 'NEANC.2RPM-win-Portable.zip'
+$zip = [IO.Compression.ZipFile]::Open($portable, [IO.Compression.ZipArchiveMode]::Update)
+try {
+    if ($zip.GetEntry('2RPM.exe') -or -not $zip.GetEntry('2RPM-GUI.exe') -or -not $zip.GetEntry('.portable')) {
+        throw '无法识别便携版目录结构。'
+    }
+    [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $launcher, '2RPM.exe')
+} finally {
+    $zip.Dispose()
+}
 
 $asset = (Get-Content -LiteralPath (Join-Path $output 'releases.win.json') -Raw -Encoding UTF8 | ConvertFrom-Json).Assets[0]
 $package = "NEANC.2RPM-$version-full.nupkg"
