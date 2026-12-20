@@ -1,4 +1,6 @@
 use serde_json::{Value, json};
+#[path = "../../../tools/http_fixture.rs"]
+mod http_fixture;
 
 /// 资源读取应识别当前 GUI，并拒绝把同一份文件当作 CLI。
 #[test]
@@ -13,7 +15,7 @@ fn gui_component_is_not_a_cli() {
     assert!(rpm_core::identity::version(path, "cli").is_none());
 }
 use std::{
-    io::{Read, Write},
+    io::Write,
     net::TcpListener,
     process::{Command, Stdio},
     thread,
@@ -52,14 +54,52 @@ fn worker_delivers_only_test_content() {
     let url = format!("http://{}/private-endpoint", listener.local_addr().unwrap());
     let server = thread::spawn(move || {
         let (mut conn, _) = listener.accept().unwrap();
-        let mut buf = [0u8; 8192];
-        let size = conn.read(&mut buf).unwrap();
+        let request = http_fixture::read_request(&conn);
         conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
             .unwrap();
-        String::from_utf8_lossy(&buf[..size]).into_owned()
+        request
     });
     let result = request(json!({"kind":"notify","channels":[{"provider":"custom","url":url}]}));
     assert_eq!(result["status"], "success");
     assert!(!result.to_string().contains("private-endpoint"));
-    assert!(server.join().unwrap().contains("2RPM 通知测试"));
+    let request = server.join().unwrap();
+    let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["title"], "2RPM 通知测试");
+}
+
+/// 同一确认的多个通道只发送一次，超时后不得重试或回显凭据。
+#[test]
+fn worker_batches_channels_and_preserves_unknown_status() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let mut paths = Vec::new();
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let msg = http_fixture::read_request(&stream);
+            let path = msg.split_whitespace().nth(1).unwrap();
+            let status = if path == "/first" {
+                "200 OK"
+            } else {
+                "504 Gateway Timeout"
+            };
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            )
+            .unwrap();
+            paths.push(path.to_owned());
+        }
+        paths.sort();
+        paths
+    });
+    let result = request(json!({"kind":"notify","channels":[
+        {"provider":"custom","url":format!("{url}/first")},
+        {"provider":"custom","url":format!("{url}/private")}
+    ]}));
+    assert_eq!(result["status"], "partial");
+    assert_eq!(result["channels"][0]["status"], "success");
+    assert_eq!(result["channels"][1]["status"], "unknown");
+    assert!(!result.to_string().contains("private"));
+    assert_eq!(server.join().unwrap(), ["/first", "/private"]);
 }

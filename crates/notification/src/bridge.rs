@@ -61,6 +61,11 @@ pub fn preview(config: &Value, event: &str, variables: &Value) -> Result<(String
     serde_json::from_value(invoke("preview", &request)?).map_err(|_| "通知预览结果无效".into())
 }
 
+/// GUI 确认后只向内嵌模块提交一次通道列表。
+pub fn send_test(channels: &Value) -> Result<Value, String> {
+    invoke("send_test", channels)
+}
+
 /// 普通变量与采集结果分开传入，防止外部文本被当作可嵌入的图片。
 pub fn send(
     config: &Value,

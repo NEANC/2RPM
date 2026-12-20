@@ -61,4 +61,6 @@ def send(request):
         rows = list(workers.map(send_one, channels))
     sent = sum(row["status"] == "success" for row in rows)
     status = "success" if sent == len(rows) else "partial" if sent else "failure"
+    if all(row["status"] == "unknown" for row in rows):
+        status = "unknown"
     return {"status": status, "channels": rows}

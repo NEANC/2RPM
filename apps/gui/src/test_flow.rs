@@ -163,6 +163,9 @@ impl TestFlow {
         if self.worker.is_some() && p["active_request_id"] == self.view["request_id"] {
             let mut result = failure("测试已取消");
             result["status"] = json!("cancelled");
+            if self.view["kind"] == "notify" {
+                result["solution"] = json!("已发出的消息无法撤回，请先核对收件端。");
+            }
             self.finish(result);
         } else if self.view["stage"] == "preparing"
             && p["transaction_id"] == self.view["transaction_id"]
@@ -176,7 +179,11 @@ impl TestFlow {
 
     /// 将子进程输出接入正常的 Vue 轮询链路。
     pub fn poll(&mut self) -> bool {
-        if let Some(value) = self.worker.as_mut().and_then(Worker::poll) {
+        if let Some(mut value) = self.worker.as_mut().and_then(Worker::poll) {
+            if self.view["kind"] == "notify" && value.get("channels").is_none() {
+                value["status"] = json!("unknown");
+                value["solution"] = json!("请先核对收件端，避免重复发送。");
+            }
             self.finish(value);
             true
         } else {
@@ -202,4 +209,25 @@ impl TestFlow {
         self.view["visible"] = json!(true);
         self.view["stage"] = json!("finished");
     }
+}
+
+/// 发送确认只消费一次，过期的取消标识不能终止新请求。
+#[test]
+fn notify_confirmation_is_single_use() {
+    let mut flow = TestFlow::default();
+    let data = json!({"push":{"push_channel_settings":{"channels":[{"provider":"custom","url":"http://127.0.0.1:1"}]}}});
+    let editor = Editor::new(&data);
+    flow.prepare("notify", json!("draft"), 1, 2).unwrap();
+    let confirm =
+        json!({"document":"draft","revision":1,"transaction_id":"test-2","choice":"send"});
+    flow.select(&confirm, &editor, &data).unwrap();
+    assert_eq!(flow.confirm(&confirm), Ok("started"));
+    assert_eq!(flow.confirm(&confirm), Err("test_stale"));
+    assert_eq!(
+        flow.cancel(&json!({"active_request_id":"test-1"})),
+        Err("test_stale")
+    );
+    flow.cancel(&json!({"active_request_id":"test-2"})).unwrap();
+    assert_eq!(flow.view["result"]["status"], "cancelled");
+    assert!(flow.worker.is_none() && flow.job.is_null());
 }

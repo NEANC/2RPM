@@ -74,6 +74,19 @@ def test_retry_recovery(monkeypatch):
     assert deliver.call_count == 2
 
 
+def test_gui_test_cannot_replace_body(monkeypatch):
+    """历史配置的原始自定义载荷及邮件不得覆盖确认过的测试正文。"""
+    deliver = MagicMock(side_effect=UnknownDelivery("超时"))
+    monkeypatch.setattr(batch, "deliver", deliver)
+    result = send_test([
+        {"provider": "custom", "url": "http://localhost", "data": "private-body"},
+        {"provider": "smtp", "host": "localhost", "user": "u", "password": "p", "msg": "private-body"},
+        {"provider": "bark", "key": "demo", "body": "private-body", "ciphertext": "private-body"},
+    ])
+    assert "private-body" not in str(deliver.call_args_list)
+    assert result["status"] == "unknown"
+
+
 def test_wrapped_read_timeout(monkeypatch):
     """requests 读取响应体超时有时会被包装为 ConnectionError。"""
     data = event()

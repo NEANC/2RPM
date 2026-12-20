@@ -20,6 +20,7 @@ const STATUS_LABELS: Record<string, string> = {
   failure: '失败',
   partial: '部分成功',
   cancelled: '已取消',
+  unknown: '送达状态未知',
 }
 
 const previewSrc = ref<string | null>(null)

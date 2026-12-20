@@ -94,35 +94,10 @@ pub(crate) fn failure(message: &str) -> Value {
     json!({"status":"failure","problem":message,"solution":"请检查参数、设备或网络连接后重试。"})
 }
 
-/// 对每个通道发送固定测试正文，不执行用户模板中的截图或外部动作。
-fn notify(channels: &[Value]) -> Value {
-    let mut rows = vec![];
-    let mut sent = 0;
-    for channel in channels {
-        let cfg = json!({"push":{"push_channel_settings":{"channels":[channel]},"templates":{"test":{"enable":true,"title":"2RPM 通知测试","content":"这是一条来自 2RPM 的测试消息。"}},"retry":{"max_count":1}}});
-        let (status, reason) = match rpm_notification::send(&cfg, "test", &json!({})) {
-            Ok(()) => {
-                sent += 1;
-                ("success", String::new())
-            }
-            Err(reason) => ("failure", reason),
-        };
-        rows.push(json!({"provider":channel["provider"], "status":status, "reason":reason}));
-    }
-    let status = if sent == 0 {
-        "failure"
-    } else if sent == channels.len() {
-        "success"
-    } else {
-        "partial"
-    };
-    json!({"status":status,"channels":rows})
-}
-
 /// 只接受固定类型的请求，上传从管道接收选定图片，不接受任意磁盘路径。
 fn process(input: &Value) -> Result<Value, String> {
     match input["kind"].as_str() {
-        Some("notify") => Ok(notify(input["channels"].as_array().ok_or("缺少测试通道")?)),
+        Some("notify") => rpm_notification::bridge::send_test(&input["channels"]),
         Some("capture") => {
             let target = input["target"]
                 .as_str()
@@ -163,6 +138,10 @@ pub fn serve() {
     let _ = serde_json::to_writer(io::stdout().lock(), &result);
 }
 
+#[cfg(test)]
+#[path = "../../../tools/http_fixture.rs"]
+mod http_fixture;
+
 /// 失败回执只显示服务错误码，不能泄露地址、令牌或响应正文。
 #[test]
 fn notify_keeps_error_code_without_body_or_credentials() {
@@ -174,8 +153,8 @@ fn notify_keeps_error_code_without_body_or_credentials() {
     );
     let server = thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
-        let mut request = [0; 4096];
-        let _ = stream.read(&mut request).unwrap();
+        let request = http_fixture::read_request(&stream);
+        assert!(request.contains("timestamp=") && request.contains("sign="));
         let body = r#"{"errcode":310000,"errmsg":"private-body"}"#;
         write!(
             stream,
@@ -185,16 +164,44 @@ fn notify_keeps_error_code_without_body_or_credentials() {
         )
         .unwrap();
     });
-    let result = notify(&[json!({"provider":"dingtalk","webhook":url,"secret":"private-secret"})]);
+    let result = process(&json!({"kind":"notify","channels":[{"provider":"dingtalk","webhook":url,"secret":"private-secret"}]})).unwrap();
     server.join().unwrap();
     assert_eq!(result["status"], "failure");
     assert!(
         result["channels"][0]["reason"]
             .as_str()
             .unwrap()
-            .contains("310000")
+            .contains("310000"),
+        "{result}"
     );
     assert!(!result.to_string().contains("private-"));
+}
+
+/// 取消阻塞中的网络测试时立即回收子进程，不能留在后台继续发送。
+#[test]
+fn cancelling_network_worker_reaps_child() {
+    let mut child = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Start-Sleep -Seconds 30",
+        ])
+        .creation_flags(0x08000000)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = child.stdout.take().unwrap();
+    let (_tx, response) = mpsc::channel();
+    let started = Instant::now();
+    drop(Worker {
+        child: Some(child),
+        response,
+        started,
+        window_preview: false,
+    });
+    assert_eq!(output.read(&mut [0; 1]).unwrap(), 0);
+    assert!(started.elapsed() < Duration::from_secs(5));
 }
 
 /// 用本地子进程模拟临时还原后等待重绘，验证取消不会打断恢复步骤。

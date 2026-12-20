@@ -787,6 +787,7 @@ describe('测试结果弹窗', () => {
           solution: '请检查通道参数',
           channels: [
             { provider: 'bark', status: 'failure', reason: '令牌无效' },
+            { provider: 'dingtalk', status: 'unknown', reason: '读取回执超时' },
           ],
         }),
       }) }),
@@ -794,7 +795,8 @@ describe('测试结果弹窗', () => {
     await settle()
     expect(mounted.wrapper.find('[data-test-result]').exists()).toBe(true)
     const channels = mounted.wrapper.findAll('[data-test-channel]')
-    expect(channels).toHaveLength(1)
+    expect(channels).toHaveLength(2)
+    expect(channels[1].text()).toContain('送达状态未知')
     expect(channels[0].text()).toContain('bark')
     expect(channels[0].text()).toContain('令牌无效')
     cleanupApps()

@@ -13,7 +13,19 @@ def send(request):
 
 def send_test(channels):
     """只接收已确认的测试通道，不执行用户事件或截图。"""
-    return send({"channels": channels, "retry": {"max_count": 1},
+    if not channels:
+        raise NotificationError("请先添加推送通道")
+    # 旧通道允许自定义原始载荷或附件，测试时只发送确认框约定的固定内容。
+    overrides = {
+        "custom": ("data",), "smtp": ("msg", "subject"),
+        "bark": ("body", "markdown", "ciphertext", "image", "copy", "subtitle"),
+        "telegram": ("text",), "ntfy": ("attach", "actions"),
+        "wechatworkapp": ("media_id",), "wechatworkbot": ("markdown",),
+        "serverchan": ("short",), "serverchanturbo": ("short",),
+    }
+    prepared = [{k: v for k, v in row.items() if k not in overrides.get(row["provider"], ())}
+                for row in channels]
+    return send({"channels": prepared, "retry": {"max_count": 1},
                  "template": {"title": "2RPM 通知测试", "content": "这是一条来自 2RPM 的测试消息。",
                               "capture_screenshot": False}})
 
