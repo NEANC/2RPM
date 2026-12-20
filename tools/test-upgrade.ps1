@@ -3,7 +3,8 @@
 param(
     [Parameter(Mandatory = $true)][string]$PreviousZip,
     [Parameter(Mandatory = $true)][string]$ReleaseDir,
-    [string]$OlderLauncher = ''
+    [string]$OlderLauncher = '',
+    [switch]$SimulatePreviousLayout
 )
 
 $ErrorActionPreference = 'Stop'
@@ -31,6 +32,16 @@ try {
     foreach ($kind in @('installed', 'portable')) {
         $root = Join-Path $work "沙盒 $kind"
         [IO.Compression.ZipFile]::ExtractToDirectory($old, $root)
+        # 无历史产物的 CI 使用当前 ZIP 与合成旧清单，真实升级验收仍传入旧版 ZIP。
+        if ($SimulatePreviousLayout) {
+            $manifest = Join-Path $root 'current\sq.version'
+            $text = [IO.File]::ReadAllText($manifest)
+            $oldVersion = '<version>5.0.0-alpha.0</version>'
+            $updated = $text.Replace("<version>$($asset.Version)</version>", $oldVersion)
+            if ($updated -eq $text) { throw '不能创建旧版测试清单。' }
+            [IO.File]::WriteAllText($manifest, $updated)
+            Remove-Item -LiteralPath (Join-Path $root 'current\2RPM-Launcher.exe')
+        }
         $marker = Join-Path $root '.portable'
         if (-not (Test-Path -LiteralPath $marker)) { throw '旧版包缺少便携标记。' }
         if ($kind -eq 'installed') { Remove-Item -LiteralPath $marker }

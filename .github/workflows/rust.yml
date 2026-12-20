@@ -1,4 +1,4 @@
-name: Windows Rust 与 Vue
+name: Windows Rust、Vue 与内嵌 Python
 
 on:
   push:
@@ -10,8 +10,10 @@ on:
       - 'crates/**'
       - 'apps/**'
       - 'frontend/**'
-      - 'tools/*.ps1'
-      - 'tools/rust_identity.rs'
+      - 'python/**'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - 'tools/**'
       - 'docs/Rust版使用说明.md'
       - '.github/workflows/rust.yml'
 
@@ -23,6 +25,21 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12.10'
+          architecture: x64
+      - name: 锁定推送依赖并制备内嵌运行库
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install --disable-pip-version-check uv==0.13.13
+          $python = (Get-Command python.exe).Source
+          "PYO3_PYTHON=$python" | Add-Content -LiteralPath $env:GITHUB_ENV
+          uv lock --check
+          uv sync --locked --python $python
+          uv run --locked --offline python -m pytest -q
+          powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\tools\prepare-python.ps1
+
       - uses: actions/setup-node@v6
         with:
           node-version: '22'
@@ -55,8 +72,11 @@ jobs:
       - name: 运行 Rust 测试
         run: cargo test --workspace --locked
 
-      - name: 构建独立程序
-        run: cargo build --workspace --release --locked
+      - name: 构建宿主与启动器并隔离验证运行库
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo build --workspace --release --locked
+          powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\tools\test-python-runtime.ps1 -Release
 
       - name: 校验 CLI 示例配置
         run: |
@@ -73,6 +93,13 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           dotnet tool install vpk --tool-path .\target\tools --version 1.2.161
           .\tools\pack-windows.ps1 -Vpk "$PWD\target\tools\vpk.exe" -OutputDir "$PWD\target\dist"
+
+      - name: 验证文件摘要、双入口与合成旧布局升级
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $release = "$PWD\target\dist"
+          powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\tools\test-packages.ps1 -ReleaseDir $release
+          powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\tools\test-upgrade.ps1 -ReleaseDir $release -PreviousZip "$release\NEANC.2RPM-win-Portable.zip" -SimulatePreviousLayout
 
       - name: 保存安装版、便携版与更新源
         uses: actions/upload-artifact@v7
