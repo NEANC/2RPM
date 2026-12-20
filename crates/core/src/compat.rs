@@ -105,7 +105,7 @@ fn channel_from_items(items: Vec<(String, Value)>) -> Option<Value> {
             if i == index {
                 continue;
             }
-            if value.is_null() {
+            if value.is_null() && !named_parameter(&provider, key) {
                 positional.push(scalar_value(key));
             } else {
                 named.insert(key.clone(), value.clone());
@@ -171,6 +171,34 @@ fn channel_from_items(items: Vec<(String, Value)>) -> Option<Value> {
     channel.insert("provider".into(), Value::String(provider));
     channel.extend(named);
     Some(Value::Object(channel))
+}
+
+/// 显式写出 provider 时已知字段及别名保留空值，无头简写仍按原顺序接收位置参数。
+fn named_parameter(provider: &str, key: &str) -> bool {
+    let provider = provider.trim().to_lowercase();
+    if provider_fields(&provider).iter().any(|name| name == key) {
+        return true;
+    }
+    rpm_notification::bridge::providers()
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|entry| entry["provider"] == provider)
+        .is_some_and(|entry| {
+            entry["fields"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|field| {
+                    let name = field["name"].as_str().unwrap();
+                    name == key
+                        || entry["aliases"][name]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|alias| alias == key)
+                })
+        })
 }
 
 /// 返回旧位置参数对应的通道字段顺序。
@@ -370,6 +398,30 @@ mod tests {
         assert_eq!(
             effective.pointer(crate::config::CHANNELS).unwrap(),
             &json!([{"provider":"telegram","token":"zzz","userid":"aaa"}])
+        );
+    }
+
+    /// YAML 空字段不能作为实际密钥或挤占旧式参数的位置。
+    #[test]
+    fn named_null_is_not_a_credential() {
+        for (provider, params, valid) in [
+            ("serverchan", json!({"sckey": null}), false),
+            ("serverchanturbo", json!({"key": null}), false),
+            ("dingtalk", json!({"webhook": null}), false),
+            ("serverchan", json!({"key": "SCT-demo","short":null}), true),
+            ("dingtalk", json!({"webhook": "local","secret":null}), true),
+        ] {
+            let mut row = params;
+            row["provider"] = json!(provider);
+            let data = crate::config::effective(
+                &json!({"push":{"push_channel_settings":{"channels":[row]}}}),
+            );
+            assert_eq!(data.pointer(crate::config::CHANNELS).unwrap()[0], row);
+            assert_eq!(rpm_notification::bridge::validate(&data).is_ok(), valid);
+        }
+        assert_eq!(
+            parse_channels(&json!("{provider: dingtalk, example, secret: null}")).unwrap(),
+            vec![json!({"provider":"dingtalk","token":"example","secret":null})]
         );
     }
 
