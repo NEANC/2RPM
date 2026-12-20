@@ -68,6 +68,7 @@ pub fn validate(config: &Value) -> Result<(), String> {
         let required: &[&str] = match provider {
             "serverchan" | "serverchanturbo" => {
                 serverchan::resolve_url(serverchan::sendkey(channel))?;
+                serverchan::params("", "", channel)?;
                 &[]
             }
             "bark" => &[],
@@ -469,33 +470,37 @@ fn dingtalk_endpoint(channel: &Value) -> Result<reqwest::Url, String> {
     Ok(endpoint)
 }
 
+/// 各 HTTP 通道使用相同的单次等待时限。
+fn http_client() -> Result<Client, String> {
+    Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|_| "HTTP 客户端初始化失败".to_string())
+}
+
+/// 网络错误对象可能包含带有密钥的请求地址，仅返回故障类别。
+fn network_error(error: reqwest::Error) -> String {
+    if error.is_timeout() {
+        "网络请求超时，未确认是否送达"
+    } else if error.is_connect() {
+        "无法连接推送服务"
+    } else {
+        "网络请求失败"
+    }
+    .to_string()
+}
+
 /// Sends one HTTP request using provider-specific payload conventions.
 fn deliver(provider: &str, c: &Value, title: &str, content: &str) -> Result<(), String> {
     if provider == "smtp" {
         return deliver_smtp(c, title, content);
     }
-    let client = Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|_| "HTTP 客户端初始化失败".to_string())?;
+    if matches!(provider, "serverchan" | "serverchanturbo") {
+        return serverchan::sc_send(serverchan::sendkey(c), title, content, c)?.check();
+    }
+    let client = http_client()?;
     let s = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or("");
     let (url, method, body, headers) = match provider {
-        "serverchan" | "serverchanturbo" => {
-            let mut body = json!({"title":title,"desp":content});
-            if provider == "serverchanturbo" {
-                for name in ["channel", "openid"] {
-                    if !c[name].is_null() {
-                        body[name] = c[name].clone();
-                    }
-                }
-            }
-            (
-                serverchan::resolve_url(serverchan::sendkey(c))?,
-                "POST",
-                body,
-                vec![],
-            )
-        }
         "bark" => (
             format!(
                 "{}/push",
@@ -736,23 +741,14 @@ fn deliver(provider: &str, c: &Value, title: &str, content: &str) -> Result<(), 
     } else {
         req.json(&body).send()
     }
-    .map_err(|error| {
-        if error.is_timeout() {
-            "网络请求超时，未确认是否送达"
-        } else if error.is_connect() {
-            "无法连接推送服务"
-        } else {
-            "网络请求失败"
-        }
-        .to_string()
-    })?;
+    .map_err(network_error)?;
     if !response.status().is_success() {
         return Err(format!("HTTP {}", response.status().as_u16()));
     }
     let text = response.text().unwrap_or_default();
     if let Ok(v) = serde_json::from_str::<Value>(&text) {
         check_business_response(provider, &v)?;
-    } else if matches!(provider, "dingtalk" | "serverchan" | "serverchanturbo") {
+    } else if provider == "dingtalk" {
         return Err("服务端未返回有效发送结果".into());
     }
     Ok(())
@@ -1079,16 +1075,30 @@ mod tests {
     };
 
     /// Starts a loopback HTTP server that captures one request and returns a fixed response.
-    fn local_server(status: &str, response_body: &str) -> (String, thread::JoinHandle<String>) {
+    pub(super) fn local_server(
+        status: &str,
+        response_body: &str,
+    ) -> (String, thread::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let status = status.to_string();
         let response_body = response_body.to_string();
         let handle = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut buf = [0; 8192];
-            let n = stream.read(&mut buf).unwrap();
-            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            // 请求头和正文可能分包到达，按字节长度读完 UTF-8 正文。
+            let mut reader = BufReader::new(&stream);
+            let mut req = String::new();
+            while !req.ends_with("\r\n\r\n") {
+                assert_ne!(reader.read_line(&mut req).unwrap(), 0);
+            }
+            let len = req
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                .map_or(0, |(_, value)| value.trim().parse().unwrap());
+            let mut buf = vec![0; len];
+            reader.read_exact(&mut buf).unwrap();
+            req.push_str(&String::from_utf8_lossy(&buf));
             write!(
                 stream,
                 "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -1439,6 +1449,25 @@ mod tests {
                 let error = validate(&config).unwrap_err();
                 assert!(!error.contains("private"));
             }
+        }
+    }
+
+    /// noip 只允许数字 1，配置写成其他值时应在发送前提示。
+    #[test]
+    fn serverchan_checks_optional_parameters_without_sending() {
+        for invalid in [
+            json!({"noip":2}),
+            json!({"noip":true}),
+            json!({"tags":["tag"]}),
+            json!({"channel":{}}),
+        ] {
+            let mut channel = json!({"provider":"serverchan","sckey":"SCT-local"});
+            channel
+                .as_object_mut()
+                .unwrap()
+                .extend(invalid.as_object().unwrap().clone());
+            let config = json!({"push":{"push_channel_settings":{"channels":[channel]}}});
+            assert!(validate(&config).is_err());
         }
     }
 
