@@ -1,5 +1,7 @@
 //! Rust notification rendering, provider metadata, and delivery.
 
+pub mod serverchan;
+
 use base64::Engine;
 use native_tls::TlsConnector;
 use reqwest::blocking::Client;
@@ -64,8 +66,10 @@ pub fn validate(config: &Value) -> Result<(), String> {
             return Err(format!("暂不支持推送通道：{provider}"));
         }
         let required: &[&str] = match provider {
-            "serverchan" => &["sckey"],
-            "serverchanturbo" => &["sctkey"],
+            "serverchan" | "serverchanturbo" => {
+                serverchan::resolve_url(serverchan::sendkey(channel))?;
+                &[]
+            }
             "bark" => &[],
             "custom" => &["url"],
             "dingtalk" => &[],
@@ -478,18 +482,15 @@ fn deliver(provider: &str, c: &Value, title: &str, content: &str) -> Result<(), 
     let (url, method, body, headers) = match provider {
         "serverchan" | "serverchanturbo" => {
             let mut body = json!({"title":title,"desp":content});
-            let key = if provider == "serverchanturbo" {
+            if provider == "serverchanturbo" {
                 for name in ["channel", "openid"] {
                     if !c[name].is_null() {
                         body[name] = c[name].clone();
                     }
                 }
-                s("sctkey")
-            } else {
-                s("sckey")
-            };
+            }
             (
-                format!("https://sctapi.ftqq.com/{key}.send"),
+                serverchan::resolve_url(serverchan::sendkey(c))?,
                 "POST",
                 body,
                 vec![],
@@ -1417,6 +1418,28 @@ mod tests {
         assert!(message.contains("RCPT TO:<recipient@example.invalid>"));
         assert!(message.contains("Subject: Mail title"));
         assert!(message.contains("Mail body"));
+    }
+
+    /// 两种旧配置都应在联网前拒绝格式损坏的专用密钥，且错误中不包含密钥。
+    #[test]
+    fn serverchan_rejects_invalid_keys_before_sending() {
+        for (provider, field) in [("serverchan", "sckey"), ("serverchanturbo", "sctkey")] {
+            for key in [
+                "  ",
+                "scx-0-private",
+                "scx-01-private",
+                "scx-123456789012345678901-private",
+                "scx-1-",
+                "scx-1a-private",
+                "sctptprivate",
+                "sctp1private",
+                "sctp１tprivate",
+            ] {
+                let config = json!({"push":{"push_channel_settings":{"channels":[{"provider":provider, (field):key}]}}});
+                let error = validate(&config).unwrap_err();
+                assert!(!error.contains("private"));
+            }
+        }
     }
 
     /// 仅将 Server 酱明确返回的成功码视为受理，同时识别嵌套错误。
