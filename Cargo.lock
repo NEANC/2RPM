@@ -2971,6 +2971,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpm-launcher"
+version = "5.0.0-alpha.2"
+dependencies = [
+ "tauri-winres",
+ "tempfile",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "rpm-monitor"
 version = "5.0.0-alpha.2"
 dependencies = [

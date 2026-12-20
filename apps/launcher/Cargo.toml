@@ -1,0 +1,17 @@
+[package]
+name = "rpm-launcher"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "2RPM-Launcher"
+path = "src/main.rs"
+
+[dependencies]
+windows-sys = { version = "0.59", features = ["Win32_System_Console"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[build-dependencies]
+tauri-winres = "0.3"
