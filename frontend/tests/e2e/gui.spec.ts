@@ -59,6 +59,34 @@ test('外壳包含七页、固定状态栏与深色主题', async ({ page }) => 
   await expect(page.locator('.status-state')).toHaveText('已保存')
 })
 
+// 检查实际绘制的背景，防止侧栏、输入框或弹窗混用另一套主题色。
+for (const palette of [
+  { theme: 'dark', base: 'rgb(31, 31, 31)', panel: 'rgb(43, 43, 43)',
+    field: 'rgb(50, 50, 50)', selected: 'rgb(50, 50, 50)', mask: 'rgb(27, 27, 27)' },
+  { theme: 'light', base: 'rgb(242, 245, 249)', panel: 'rgb(255, 255, 255)',
+    field: 'rgb(245, 247, 250)', selected: 'rgb(229, 239, 255)', mask: 'rgb(230, 235, 242)' },
+] as const) {
+  test(`${palette.theme} 主题按层级显示页面、控件和弹窗背景`, async ({ page }) => {
+    await installFakeBridge(page, buildState({ theme: palette.theme }))
+    await page.goto('/')
+    const summary = page.locator('.monitor-summary')
+    await expect(summary).toHaveCSS('background-color', palette.field)
+    await summary.hover()
+    await expect(summary).not.toHaveCSS('background-color', palette.field)
+    await page.locator('[data-page="push"]').click()
+    await expect(page.locator('.app')).toHaveCSS('background-color', palette.base)
+    for (const selector of ['.sidebar', '[data-card="channels"]', '.status-bar']) {
+      await expect(page.locator(selector)).toHaveCSS('background-color', palette.panel)
+    }
+    await expect(page.locator('.nav-item.active')).toHaveCSS('background-color', palette.selected)
+    await expect(page.locator('[data-field="push.retry.interval"]')).toHaveCSS('background-color', palette.field)
+    await page.locator('[data-action="add_channel"]').click()
+    const dialog = page.getByRole('dialog', { name: '添加通道' })
+    await expect(dialog).toHaveCSS('background-color', palette.panel)
+    expect(await dialog.evaluate(el => getComputedStyle(el, '::backdrop').backgroundColor)).toBe(palette.mask)
+  })
+}
+
 test('七页逐项切换且外壳与状态栏常驻', async ({ page }) => {
   await installFakeBridge(page)
   await page.goto('/')

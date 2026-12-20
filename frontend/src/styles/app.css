@@ -741,7 +741,7 @@ details[open] .summary-entry svg {
 
 .monitor-summary:hover,
 .metric:hover {
-  background: var(--selected);
+  background: var(--summary-hover);
 }
 
 .summary-panels {

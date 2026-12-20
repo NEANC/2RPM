@@ -74,7 +74,7 @@ function summary() {
 
 /** 构造满足七页渲染所需的最小 StateView。 */
 export function buildState(
-  overrides: { path?: string } = {},
+  overrides: { path?: string; theme?: 'dark' | 'light' } = {},
 ): Record<string, unknown> {
   return {
     document: { document_id: 'doc-e2e', generation: 1 },
@@ -102,7 +102,7 @@ export function buildState(
     path: overrides.path ?? DEFAULT_PATH,
     page_data: {
       summary: summary(),
-      preferences: { theme: 'dark', auto_save: false },
+      preferences: { theme: overrides.theme ?? 'dark', auto_save: false },
       channel_catalog: [
         { provider: 'catbox', label: 'Catbox', fields: [] },
       ],
