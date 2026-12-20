@@ -285,7 +285,6 @@ fn normalize_numeric_values(config: &mut Value) {
         ("/monitor/common/check_interval", "time"),
         ("/monitor/common/timeout_threshold", "integer"),
         ("/monitor/watch/lookback_minutes", "lookback"),
-        ("/push/retry/interval", "time"),
         ("/push/retry/max_count", "integer"),
         ("/log/max_log_files", "integer"),
         ("/log/retention_days", "integer"),
@@ -340,7 +339,6 @@ pub(super) fn validate_numeric_values(config: &Value) -> Result<(), String> {
         ("/monitor/common/check_interval", "time"),
         ("/monitor/common/timeout_threshold", "integer"),
         ("/monitor/watch/lookback_minutes", "lookback"),
-        ("/push/retry/interval", "time"),
         ("/push/retry/max_count", "integer"),
         ("/log/max_log_files", "integer"),
         ("/log/retention_days", "integer"),
@@ -441,6 +439,27 @@ mod tests {
             json!([{"provider":"serverchan", "sckey":"key-value"}])
         );
         assert_eq!(effective["custom_field"]["keep"], true);
+    }
+
+    /// 校验和实际发送共用同一套重试间隔格式。
+    #[test]
+    fn retry_interval_matches_notification_parser() {
+        for (value, valid) in [
+            (json!("1h30m5s"), true),
+            (json!("0.5s"), true),
+            (json!(4), true),
+            (json!("bad"), false),
+            (json!("nanS"), false),
+        ] {
+            let data = crate::config::effective(
+                &json!({"monitor":{"target":"demo.exe"},"push":{"retry":{"interval":value}}}),
+            );
+            assert_eq!(
+                crate::config::validate(&data, std::path::Path::new(".")).is_ok(),
+                valid,
+                "{value}"
+            );
+        }
     }
 
     /// 验证无效回看时间和重试间隔不会被运行时回退掩盖。

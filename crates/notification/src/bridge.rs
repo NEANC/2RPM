@@ -21,6 +21,9 @@ fn channels(config: &Value) -> Result<&Value, String> {
 
 /// 仅校验本地参数，保留 Python 生成的可展示诊断。
 pub fn validate(config: &Value) -> Result<(), String> {
+    if let Some(value) = config.pointer("/push/retry/interval") {
+        invoke("interval", value)?;
+    }
     invoke("validate", channels(config)?).map(|_| ())
 }
 

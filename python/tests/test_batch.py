@@ -21,10 +21,22 @@ def event():
 
 
 @pytest.mark.parametrize("value,seconds", [("1h30m5s", 5405), ("2days1hr5min", 176700),
-    (" 3minutes10seconds ", 190), ("0s", 0), (None, 3), ("5", 3), ("invalid", 3)])
+    (" 3minutes10seconds ", 190), ("0s", 0), ("5", 5), (2, 2), ("0.25s", 0.25), ("-1.5M", 90)])
 def test_intervals(value, seconds):
-    """保留组合时间单位和无效值的默认退避间隔。"""
+    """重试间隔兼容旧配置的纯秒数、小数、负值和组合单位。"""
     assert batch.interval(value) == seconds
+
+
+@pytest.mark.parametrize("value", [None, True, "5q", "1h5", "nan", "invalid", "1s2q", "99999999999days"])
+def test_invalid_interval_stops_before_network(monkeypatch, value):
+    """错误的重试配置应在第一个通道发送前被拒绝。"""
+    deliver = MagicMock()
+    monkeypatch.setattr(batch, "deliver", deliver)
+    data = event()
+    data["retry"]["interval"] = value
+    with pytest.raises(NotificationError, match="retry/interval"):
+        send(data)
+    deliver.assert_not_called()
 
 
 def test_independent_retries_and_order(monkeypatch):

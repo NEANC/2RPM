@@ -1,8 +1,34 @@
 """统一 CLI、GUI 和发送端的通道字段与历史别名。"""
+import re
 
 
 class NotificationError(Exception):
     """只携带可直接展示给用户的固定诊断或数字回执。"""
+
+
+_UNITS = {"s": 1, "sec": 1, "seconds": 1, "m": 60, "min": 60, "minutes": 60,
+          "h": 3600, "hr": 3600, "hours": 3600, "d": 86400, "days": 86400}
+
+
+def interval(value):
+    """校验和发送统一按秒解析，兼容旧版小数、负号及组合单位。"""
+    text = str(value).strip().lower().lstrip("-").strip()
+    number = r"(?:[0-9]+(?:[.][0-9]*)?|[.][0-9]+)"
+    if re.fullmatch(number, text):
+        text += "s"
+    total = 0
+    offset = 0
+    segment = re.compile(rf"({number})([a-z]+)")
+    while part := segment.match(text, offset):
+        amount, unit = part.groups()
+        if unit not in _UNITS:
+            break
+        total += float(amount) * _UNITS[unit]
+        offset = part.end()
+    # time.sleep 使用有符号 64 位纳秒。
+    if not offset or offset != len(text) or total * 1e9 >= 2 ** 63:
+        raise NotificationError("/push/retry/interval 推送重试间隔无效")
+    return total
 
 
 def field(name, label, required=True, secret=False):

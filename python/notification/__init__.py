@@ -1,7 +1,7 @@
 """2RPM 进程内的通知模块。"""
 import sys
 
-from .catalog import NotificationError, catalog, validate
+from .catalog import NotificationError, catalog, interval, validate
 from .rendering import preview, references
 
 
