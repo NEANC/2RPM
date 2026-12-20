@@ -93,6 +93,10 @@ fn main() {
         // 安装与升级回调必须早于参数解析。取消过的下载不能在下次启动时自动安装。
         velopack::VelopackApp::build()
             .set_auto_apply_on_startup(false)
+            .on_after_update_fast_callback(|_| {
+                // 若入口正被占用，下一次正常启动会重试并显示诊断。
+                let _ = rpm_gui::refresh_launcher(root);
+            })
             .run();
     }
     let path = if smoke {

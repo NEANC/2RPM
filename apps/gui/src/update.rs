@@ -14,6 +14,41 @@ use velopack::{UpdateManager, locator, sources::NoneSource};
 
 const APP_ID: &str = "NEANC.2RPM";
 
+/// 仅补齐受管便携目录，已存在的文件必须是本产品的旧版启动器。
+pub fn refresh_launcher(bin: &Path) -> Result<(), &'static str> {
+    let root = rpm_core::data_directory(bin);
+    if root == bin || !root.join(".portable").is_file() {
+        return Ok(());
+    }
+    let _lock =
+        rpm_core::running_package(root).map_err(|_| "程序正在更新，请稍后重新打开界面。")?;
+    let Some(package) = Package::locate(root).filter(|package| package.portable) else {
+        return Ok(());
+    };
+    let source = bin.join("2RPM-Launcher.exe");
+    let version = rpm_core::identity::version(&source, "launcher")
+        .filter(|v| {
+            v.to_string() == package.version && package.version == env!("CARGO_PKG_VERSION")
+        })
+        .ok_or("便携启动器身份或版本不匹配，请重新解压完整包。")?;
+    let target = root.join("2RPM.exe");
+    let replace = match target.symlink_metadata() {
+        Ok(meta) if meta.is_file() => {
+            let current = rpm_core::identity::version(&target, "launcher")
+                .ok_or("根目录已有同名程序，已保留原文件。可运行 current\\2RPM.exe。")?;
+            if current >= version {
+                return Ok(());
+            }
+            true
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        _ => return Err("无法安全写入便携入口，请检查根目录的 2RPM.exe。"),
+    };
+    let bytes = std::fs::read(source).map_err(|_| "无法读取便携启动器。")?;
+    rpm_core::config::write_atomic(&target, &bytes, replace)
+        .map_err(|_| "无法写入便携启动器，请关闭监视进程并检查目录权限。")
+}
+
 pub struct Package {
     portable: bool,
     version: String,
@@ -486,6 +521,28 @@ mod tests {
         } else {
             updates.cancel(&confirm).unwrap();
         }
+    }
+
+    /// 非便携包不部署根入口，便携包拒绝未知来源并尊重更新独占锁。
+    #[test]
+    fn launcher_respects_layout_identity_and_update_lock() {
+        for (id, portable) in [(APP_ID, false), ("Other.App", true)] {
+            let dir = fixture(id, portable);
+            let bin = dir.path().join("current");
+            assert!(refresh_launcher(&bin).is_ok());
+            assert!(!dir.path().join("2RPM.exe").exists());
+        }
+        let dir = fixture(APP_ID, true);
+        let bin = dir.path().join("current");
+        let path = dir.path().join("2RPM.exe");
+        fs::write(&path, "private file").unwrap();
+        fs::write(bin.join("2RPM-Launcher.exe"), "untrusted").unwrap();
+        let manifest = File::open(bin.join("sq.version")).unwrap();
+        manifest.try_lock().unwrap();
+        assert!(refresh_launcher(&bin).unwrap_err().contains("更新"));
+        manifest.unlock().unwrap();
+        assert!(refresh_launcher(&bin).unwrap_err().contains("身份"));
+        assert_eq!(fs::read(&path).unwrap(), b"private file");
     }
 
     /// 开发目录和不属于本应用的安装目录不启用更新。

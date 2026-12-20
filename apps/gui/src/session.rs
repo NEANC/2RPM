@@ -43,6 +43,9 @@ impl Session {
     pub fn new(bin: PathBuf, path: Option<PathBuf>, picker: fn(&str) -> Option<PathBuf>) -> Self {
         let root = rpm_core::data_directory(&bin).to_owned();
         let mut diagnostics = vec![];
+        if let Err(message) = crate::refresh_launcher(&bin) {
+            diagnostics.push(issue(message));
+        }
         let doc = path
             .as_deref()
             .map(Document::load)

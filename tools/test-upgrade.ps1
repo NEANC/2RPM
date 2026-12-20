@@ -2,10 +2,12 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$PreviousZip,
-    [Parameter(Mandatory = $true)][string]$ReleaseDir
+    [Parameter(Mandatory = $true)][string]$ReleaseDir,
+    [string]$OlderLauncher = ''
 )
 
 $ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression.FileSystem
 $repo = Split-Path -Parent $PSScriptRoot
 $feed = (Resolve-Path -LiteralPath $ReleaseDir).Path
 $old = (Resolve-Path -LiteralPath $PreviousZip).Path
@@ -14,15 +16,28 @@ $work = Join-Path $repo ('target\upgrade-' + [Guid]::NewGuid().ToString('N'))
 $originalRoot = $env:RPM_TEST_PACKAGE_ROOT
 $originalFeed = $env:RPM_TEST_PACKAGE_FEED
 $originalWeb = $env:WEBVIEW2_USER_DATA_FOLDER
+
+# 调用隐藏的 GUI，覆盖 SDK 快速回调及 Vue 首个快照，限制单次验证时间。
+function Invoke-RpmGuiCheck([string]$File, [string]$Arguments) {
+    $app = Start-Process -FilePath $File -ArgumentList $Arguments -WindowStyle Hidden -PassThru
+    [void]$app.Handle
+    if (-not $app.WaitForExit(30000)) { $app.Kill(); throw 'GUI 验证超时。' }
+    if ($app.ExitCode -ne 0) { throw "GUI 验证退出码 $($app.ExitCode)。" }
+}
+
 Push-Location $repo
 try {
     $env:RPM_TEST_PACKAGE_FEED = $feed
     foreach ($kind in @('installed', 'portable')) {
         $root = Join-Path $work "沙盒 $kind"
-        Expand-Archive -LiteralPath $old -DestinationPath $root
+        [IO.Compression.ZipFile]::ExtractToDirectory($old, $root)
         $marker = Join-Path $root '.portable'
         if (-not (Test-Path -LiteralPath $marker)) { throw '旧版包缺少便携标记。' }
         if ($kind -eq 'installed') { Remove-Item -LiteralPath $marker }
+        $launcher = Join-Path $root '2RPM.exe'
+        $copy = Join-Path $root 'current\2RPM-Launcher.exe'
+        # 模拟旧版便携包缺少根入口，改动仅限本次新建的沙盒。
+        if (Test-Path -LiteralPath $launcher) { Remove-Item -LiteralPath $launcher }
         $env:RPM_TEST_PACKAGE_ROOT = $root
         $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $work "web-$kind"
         [IO.File]::WriteAllText((Join-Path $root '.2rpm-test-fixture'), $kind)
@@ -44,6 +59,7 @@ try {
             if ((Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash -ne $asset.SHA256) {
                 throw '安装版更新包校验失败。'
             }
+            if (Test-Path -LiteralPath $launcher) { throw '安装版不应增加便携入口。' }
             Write-Output '安装版布局的离线检查、下载、校验与取消通过。'
             continue
         }
@@ -60,9 +76,35 @@ try {
         if ((& $cli --version) -ne "2RPM $($asset.Version)") { throw 'CLI 升级失败。' }
         & $cli --check
         if ($LASTEXITCODE -ne 0) { throw '升级后无法读取原配置。' }
-        $smoke = Start-Process -FilePath $gui -ArgumentList '--smoke-test' -WindowStyle Hidden -PassThru
-        if (-not $smoke.WaitForExit(25000)) { $smoke.Kill(); throw 'GUI 验证超时。' }
-        if ($smoke.ExitCode -ne 0) { throw '升级后无法启动 GUI。' }
+        $deadline = [DateTime]::UtcNow.AddSeconds(15)
+        while (-not (Test-Path -LiteralPath $launcher) -and [DateTime]::UtcNow -lt $deadline) {
+            Start-Sleep -Milliseconds 200
+        }
+        if (-not (Test-Path -LiteralPath $launcher)) { throw '旧包升级后缺少根目录 CLI。' }
+        if ((Get-FileHash -LiteralPath $launcher).Hash -ne (Get-FileHash -LiteralPath $copy).Hash) {
+            throw '升级回调未写入当前版本启动器。'
+        }
+        if (-not (Test-Path -LiteralPath (Join-Path $root '2RPM-GUI.exe'))) { throw 'GUI 入口缺失。' }
+        & $launcher --check
+        if ($LASTEXITCODE -ne 0) { throw '升级后根目录 CLI 无法读取原配置。' }
+
+        # 即使首次回调被中断，下次启动也补齐；同名用户文件绝不覆盖。
+        Remove-Item -LiteralPath $launcher
+        Invoke-RpmGuiCheck $gui '--smoke-test'
+        $expected = (Get-FileHash -LiteralPath $copy).Hash
+        if ((Get-FileHash -LiteralPath $launcher).Hash -ne $expected) { throw '首次启动没有补齐入口。' }
+        $hook = "--veloapp-updated $($asset.Version)"
+        if ($OlderLauncher) {
+            Copy-Item -LiteralPath $OlderLauncher -Destination $launcher -Force
+            Invoke-RpmGuiCheck $gui $hook
+            if ((Get-FileHash -LiteralPath $launcher).Hash -ne $expected) { throw '识别到旧启动器后没有升级。' }
+        }
+        [IO.File]::WriteAllText($launcher, 'user-file')
+        Invoke-RpmGuiCheck $gui $hook
+        if ([IO.File]::ReadAllText($launcher) -cne 'user-file') { throw '用户文件被覆盖。' }
+        Remove-Item -LiteralPath $launcher
+        Invoke-RpmGuiCheck $gui $hook
+        if ((Get-FileHash -LiteralPath $launcher).Hash -ne $expected) { throw '回调无法恢复入口。' }
         foreach ($key in $files.Keys) {
             if ([IO.File]::ReadAllText((Join-Path $root $key)) -cne $files[$key]) { throw "$key 发生变化。" }
         }
