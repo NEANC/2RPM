@@ -2,6 +2,7 @@
 import re
 
 import requests
+from urllib3.exceptions import ReadTimeoutError
 
 from .catalog import NotificationError
 
@@ -23,8 +24,12 @@ def request(method, url, proxies=None, *, check_http=True, **kwargs):
         raise UnknownDelivery("请求超时，送达状态未知") from None
     except requests.exceptions.SSLError:
         raise NotificationError("TLS 证书或握手验证失败") from None
-    except requests.exceptions.RequestException:
+    except requests.exceptions.RequestException as error:
+        if any(isinstance(arg, ReadTimeoutError) for arg in error.args):
+            raise UnknownDelivery("读取回执超时，送达状态未知") from None
         raise NotificationError("网络请求失败") from None
+    if response.status_code in (408, 504):
+        raise UnknownDelivery(f"HTTP {response.status_code} 超时，送达状态未知")
     if check_http and not 200 <= response.status_code < 300:
         raise NotificationError(f"HTTP {response.status_code}")
     return response
