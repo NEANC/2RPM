@@ -37,8 +37,18 @@ try {
     & uv pip install --python 3.12 --target $packages --only-binary :all: --no-deps --require-hashes --link-mode copy -r $requirements
     if ($LASTEXITCODE) { throw '安装推送依赖失败。' }
     Remove-Item -LiteralPath $requirements
-    $tests = Join-Path $packages 'Crypto\SelfTest'
-    if (Test-Path -LiteralPath $tests) { Remove-Item -LiteralPath $tests -Recurse -Force }
+    # 只保留宿主需要的运行模块和许可证，不分发依赖的命令行入口或自测。
+    foreach ($relative in @('bin', 'Crypto\SelfTest')) {
+        $path = Join-Path $packages $relative
+        if (Test-Path -LiteralPath $path) {
+            $resolved = (Resolve-Path -LiteralPath $path).Path
+            if ($resolved -ne "$packages\$relative") { throw "暂存路径异常 $path" }
+            Remove-Item -LiteralPath $resolved -Recurse -Force
+        }
+    }
+    if (Get-ChildItem -LiteralPath $runtime -File -Recurse -Filter '*.exe') {
+        throw '内嵌运行库不允许包含额外可执行入口。'
+    }
     $src = Join-Path $repo 'python\notification'
     if (Test-Path -LiteralPath $src) {
         $dest = New-Item -ItemType Directory -Path (Join-Path $runtime 'notification')
