@@ -1,10 +1,10 @@
 //! 将 Rust 配置和模板预览转换为 Vue 页面数据。
-use crate::editor::output;
 use rpm_core::{
     config::{CHANNELS, EVENTS, HOSTS, TARGETS},
     document::Document,
     references_capture,
 };
+use rpm_notification::bridge::target_names;
 use serde_json::{Value, json};
 
 const TITLES: [&str; 4] = ["目标结束", "运行超时", "等待启动超时", "外部程序执行通知"];
@@ -44,8 +44,8 @@ pub fn preview(data: &Value, event: &str) -> Value {
     let mut vars = json!({"process_name":data["monitor"]["target"],"process_pid":1234,
         "process_wait_time":"00:00:30","process_run_time":"00:15:00","external_program_name":"example.exe",
         "external_program_path":r"C:\Apps\example.exe","trigger_event":"on_end","screenshot":"[截图预览]"});
-    for (i, t) in rows(data, TARGETS).iter().enumerate() {
-        vars[output(t, i)] = json!(format!("[截图 {}]", i + 1));
+    for (i, name) in target_names(data).into_iter().enumerate() {
+        vars[name] = json!(format!("[截图 {}]", i + 1));
     }
     let mut result = json!({"template_key":event,"conditions":conditions(data,event)});
     match rpm_notification::bridge::preview(data, event, &vars) {
@@ -131,8 +131,8 @@ pub fn view(doc: &Document, prefs: &Value, preview: &Value, windows: &[String]) 
     let channels = rows(data, CHANNELS).len();
     let targets = rows(data, TARGETS);
     let mut screenshots = vec![json!({"name":"screenshot","label":"全部截图"})];
-    for (i, t) in targets.iter().enumerate() {
-        screenshots.push(json!({"name":output(t,i),"label":format!("截图 {}",i+1)}));
+    for (i, name) in target_names(data).into_iter().enumerate() {
+        screenshots.push(json!({"name":name,"label":format!("截图 {}",i+1)}));
     }
     let monitor = &data["monitor"];
     let target = monitor["target"].as_str().unwrap_or("");
@@ -149,4 +149,14 @@ pub fn view(doc: &Document, prefs: &Value, preview: &Value, windows: &[String]) 
         "preferences":prefs,"channel_catalog":rpm_notification::bridge::providers(),"image_host_providers":rpm_capture::providers(),
         "event_variables":event_variables,"screenshot_variables":screenshots,"windows":windows,"preview":preview
     })
+}
+
+/// 预览与运行时使用相同的截图名称，避免掩盖同名的事件变量。
+#[test]
+fn capture_preview_uses_unique_names() {
+    let data = rpm_core::config::effective(&json!({"monitor":{"target":"app.exe"},
+        "push":{"screenshot":{"targets":[{"out":"process_name"},{"out":"screenshot_1"}]},
+            "templates":{"on_end":{"content":"{process_name} {screenshot_2} {screenshot_1}"}}}}));
+    let rendered = preview(&data, "on_end");
+    assert_eq!(rendered["content"], "app.exe [截图 1] [截图 2]");
 }

@@ -124,7 +124,13 @@ pub fn run(config: &Value, dir: &Path, root: &Path) -> Result<(), String> {
         }
         let refs = capture_refs(config, event, &variables);
         let screenshots = if template["capture_screenshot"] == true && !refs.is_empty() {
-            rpm_capture::prepare(config, root, event, &refs)
+            rpm_capture::prepare(
+                config,
+                root,
+                event,
+                notification::target_names(config),
+                &refs,
+            )
         } else {
             serde_json::json!({})
         };
@@ -162,4 +168,31 @@ fn capture_references_follow_template_syntax() {
             .is_empty()
         );
     }
+}
+
+/// 截图输出名和模板变量冲突时不能触发采集，也不能吞掉普通正文。
+#[test]
+fn capture_preserves_reserved_variables() {
+    let mut data = crate::config::effective(&serde_json::json!({"push":{"screenshot":{
+        "targets":[{"out":"host_name"},{"out":"process_name"},{"out":"screenshot"},{"out":"shot"},{"out":"shot"},{"out":"screenshot_1"}]
+    }}}));
+    data["push"]["templates"]["on_end"]["content"] = Value::from("{host_name} {process_name}");
+    assert!(capture_refs(&data, "on_end", &serde_json::json!({"process_name":"demo"})).is_empty());
+    assert_eq!(
+        notification::target_names(&data),
+        [
+            "screenshot_2",
+            "screenshot_3",
+            "screenshot_4",
+            "shot",
+            "screenshot_5",
+            "screenshot_1"
+        ]
+    );
+    data["push"]["templates"]["on_end"]["capture_screenshot"] = Value::Bool(false);
+    let vars = serde_json::json!({"host_name":"local","process_name":"demo"});
+    assert_eq!(
+        notification::preview(&data, "on_end", &vars).unwrap().1,
+        "local demo"
+    );
 }

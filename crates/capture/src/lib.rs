@@ -481,7 +481,13 @@ fn validate_upload_host(host: &Value) -> Result<(), String> {
 }
 
 /// 捕获配置的目标并返回通知模板可使用的截图变量。
-pub fn prepare(config: &Value, root: &Path, event: &str, refs: &[String]) -> Value {
+pub fn prepare(
+    config: &Value,
+    root: &Path,
+    event: &str,
+    names: Vec<String>,
+    refs: &[String],
+) -> Value {
     let mut variables = serde_json::Map::new();
     let hosts = config
         .pointer("/push/screenshot/image_host")
@@ -491,13 +497,7 @@ pub fn prepare(config: &Value, root: &Path, event: &str, refs: &[String]) -> Val
         .pointer("/push/screenshot/targets")
         .and_then(Value::as_array)
     {
-        for (index, item) in items.iter().enumerate() {
-            let name = item
-                .get("out")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("screenshot_{}", index + 1));
+        for (index, (item, name)) in items.iter().zip(names).enumerate() {
             if !refs.iter().any(|key| key == "screenshot" || key == &name) {
                 continue;
             }
@@ -2134,9 +2134,10 @@ mod tests {
             &json!({"push":{"screenshot":{"targets":[{"provider":"unsupported","target":"local","out":"image"}]}}}),
             Path::new("."),
             "on_end",
+            vec!["screenshot_1".into()],
             &["screenshot".into()],
         );
-        assert_eq!(values["image"], "");
+        assert_eq!(values["screenshot_1"], "");
         assert_eq!(values["screenshot"], "");
     }
 

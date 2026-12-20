@@ -24,22 +24,54 @@ pub fn validate(config: &Value) -> Result<(), String> {
     invoke("validate", channels(config)?).map(|_| ())
 }
 
-/// 保持输出名和采集顺序一致，避免将目标设备名或图床凭据交给模板。
+/// 按旧版顺序分配唯一截图变量，避免保留名触发采集或覆盖普通正文。
 pub fn target_names(config: &Value) -> Vec<String> {
-    config
+    use std::collections::HashSet;
+    const RESERVED: &[&str] = &[
+        "screenshot",
+        "host_name",
+        "current_time",
+        "short_current_time",
+        "process_name",
+        "process_pid",
+        "process_run_time",
+        "process_wait_time",
+        "external_program_name",
+        "external_program_path",
+        "trigger_event",
+    ];
+    let mut names: Vec<_> = config
         .pointer("/push/screenshot/targets")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .enumerate()
-        .map(|(i, item)| {
-            item["out"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("screenshot_{}", i + 1))
+        .map(|(i, item)| match item.get("out") {
+            None => format!("screenshot_{}", i + 1),
+            Some(value) => value.as_str().unwrap_or_default().to_owned(),
         })
-        .collect()
+        .collect();
+    let declared: HashSet<_> = names.iter().cloned().collect();
+    let mut assigned = HashSet::new();
+    for (i, name) in names.iter_mut().enumerate() {
+        let valid = !name.is_empty()
+            && !name.as_bytes()[0].is_ascii_digit()
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if valid && !RESERVED.contains(&name.as_str()) && assigned.insert(name.clone()) {
+            continue;
+        }
+        let start = name
+            .strip_prefix("screenshot_")
+            .and_then(|digits| digits.parse::<usize>().ok())
+            .and_then(|n| n.checked_add(1))
+            .unwrap_or(i + 1);
+        *name = (start..=usize::MAX)
+            .chain(1..)
+            .map(|n| format!("screenshot_{n}"))
+            .find(|candidate| !declared.contains(candidate) && assigned.insert(candidate.clone()))
+            .unwrap();
+    }
+    names
 }
 
 /// 只读预览和正式通知使用相同的变量与模板结构。

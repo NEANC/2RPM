@@ -229,6 +229,7 @@ impl Editor {
             _ => return Err("unknown_list"),
         };
         let k = key(path);
+        let names = rpm_notification::bridge::target_names(data);
         let entries = data
             .pointer_mut(path)
             .and_then(Value::as_array_mut)
@@ -250,12 +251,7 @@ impl Editor {
                 TARGETS => {
                     let name = (1..)
                         .map(|i| format!("screenshot_{i}"))
-                        .find(|name| {
-                            !entries
-                                .iter()
-                                .enumerate()
-                                .any(|(n, e)| output(e, n) == *name)
-                        })
+                        .find(|name| !names.contains(name))
                         .unwrap();
                     json!({"provider":"window","target":"","out":name})
                 }
@@ -278,7 +274,7 @@ impl Editor {
                 return Err("invalid_list");
             }
             if to.is_none() {
-                let pattern = format!("{{{}}}", output(&entries[i], i));
+                let pattern = format!("{{{}}}", names[i]);
                 if config::EVENTS.iter().any(|event| {
                     ["title", "content"].iter().any(|f| {
                         data["push"]["templates"][event][f]
@@ -292,10 +288,8 @@ impl Editor {
         }
         let entries = data.pointer_mut(path).unwrap().as_array_mut().unwrap();
         if path == TARGETS {
-            for (n, item) in entries.iter_mut().enumerate() {
-                if item["out"].as_str().is_none_or(str::is_empty) {
-                    item["out"] = json!(output(item, n));
-                }
+            for (item, name) in entries.iter_mut().zip(names) {
+                item["out"] = Value::String(name);
             }
         }
         let ids = self.ids.get_mut(&k).unwrap();
@@ -308,15 +302,6 @@ impl Editor {
         }
         Ok("changed")
     }
-}
-
-/// 取得模板使用的截图输出名。
-pub fn output(item: &Value, i: usize) -> String {
-    item["out"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("screenshot_{}", i + 1))
 }
 
 /// 历史别名和可选的 Server酱字段都通过同一份通道目录投影。
