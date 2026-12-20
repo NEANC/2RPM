@@ -46,6 +46,27 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// 同一个测试二进制在开发目录和跨盘便携沙盒运行，不连接任何外部服务。
+    #[test]
+    fn portable_runtime() {
+        let start = std::time::Instant::now();
+        invoke("probe", &Value::Null).unwrap();
+        let cold = start.elapsed();
+        Python::attach(|py| {
+            py.run(
+                ffi::c_str!(include_str!("../../../python/tests/runtime_check.py")),
+                None,
+                None,
+            )
+            .unwrap();
+        });
+        let warm = std::time::Instant::now();
+        for _ in 0..100 {
+            invoke("probe", &Value::Null).unwrap();
+        }
+        println!("initialize={cold:?} repeat={:?}", warm.elapsed() / 100);
+    }
+
     /// 用多个调用线程检验解释器隔离、复用和数据往返。
     #[test]
     fn uses_one_isolated_interpreter() {
