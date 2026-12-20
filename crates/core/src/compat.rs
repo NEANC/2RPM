@@ -84,7 +84,7 @@ fn channel_from_value(raw: &Value) -> Option<Value> {
     channel_from_items(items)
 }
 
-/// 定位通道名、映射位置参数并改写已知别名。
+/// 定位通道名并映射位置参数，具名字段保留原键供编辑器写回。
 fn channel_from_items(items: Vec<(String, Value)>) -> Option<Value> {
     if items.is_empty() {
         return None;
@@ -166,18 +166,6 @@ fn channel_from_items(items: Vec<(String, Value)>) -> Option<Value> {
         }
         named.insert(fields[slot].clone(), value);
         slot += 1;
-    }
-    let alias = match provider.as_str() {
-        "serverchan" => Some(("key", "sckey")),
-        "serverchanturbo" => Some(("key", "sctkey")),
-        "pushdeer" => Some(("key", "pushkey")),
-        _ => None,
-    };
-    if let Some((old, new)) = alias
-        && !named.contains_key(new)
-        && let Some(value) = named.remove(old)
-    {
-        named.insert(new.to_owned(), value);
     }
     let mut channel = Map::new();
     channel.insert("provider".into(), Value::String(provider));
@@ -417,7 +405,7 @@ mod tests {
         );
         assert_eq!(
             Value::Array(parse_channels(&json!("{provider: serverchan, key: SCT-key}")).unwrap()),
-            json!([{"provider":"serverchan", "sckey":"SCT-key"}])
+            json!([{"provider":"serverchan", "key":"SCT-key"}])
         );
         assert!(parse_channels(&json!("{smtp, a, b, c, d, e, f, g, h, i, j, overflow}")).is_none());
     }

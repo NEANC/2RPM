@@ -123,21 +123,11 @@ fn overlay(dest: &mut Value, src: &Value) {
     }
 }
 
-/// 生成与文档分离的运行配置，兼容历史 Server 酱参数名。
+/// 生成与文档分离的运行配置，通道别名由通知模块解析。
 pub fn effective(raw: &Value) -> Value {
     let mut config: Value = oneyaml::from_str(EXAMPLE).expect("内置配置应可解析");
     overlay(&mut config, raw);
     compat::normalize_effective(&mut config);
-    if let Some(channels) = config.pointer_mut(CHANNELS).and_then(Value::as_array_mut) {
-        for channel in channels {
-            if channel["provider"] == "serverchan"
-                && channel.get("sckey").is_none()
-                && channel.get("key").is_some()
-            {
-                channel["sckey"] = channel["key"].clone();
-            }
-        }
-    }
     config
 }
 

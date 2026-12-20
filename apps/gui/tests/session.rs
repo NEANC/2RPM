@@ -108,6 +108,49 @@ fn blank_target_is_reported_before_save_dialog() {
     assert!(!dir.path().join("config.yaml").exists());
 }
 
+/// 老配置在原字段替换凭据，不能残留旧值或新增同义字段。
+#[test]
+fn save_legacy_channel_credentials_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.yaml");
+    let key = "push.push_channel_settings.channels";
+    for (provider, legacy, field) in [
+        ("serverchan", "key", "sckey"),
+        ("serverchanturbo", "key", "sctkey"),
+        ("pushdeer", "key", "pushkey"),
+        ("dingtalk", "token", "webhook"),
+        ("telegram", "userid", "chat_id"),
+    ] {
+        let extra = if provider == "telegram" {
+            "        token: bot\n"
+        } else {
+            ""
+        };
+        let original = format!(
+            "monitor: {{target: app.exe}}\npush:\n  push_channel_settings:\n    channels:\n      - provider: {provider}\n{extra}        {legacy}: before  # 用户注释\n"
+        );
+        fs::write(&file, &original).unwrap();
+        let mut session = Session::new(dir.path().to_owned(), Some(file.clone()), |_| None);
+        let id = session.poll(0)["state"]["rows"][key][0].clone();
+        let result = edit(&mut session, &format!("{key}.{field}"), id, json!("after"));
+        assert_eq!(result["status"], "ok", "{provider}");
+        assert_eq!(
+            act(&mut session, "save", json!({}))["code"],
+            "saved",
+            "{provider}"
+        );
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            original.replace("before", "after")
+        );
+        let reopened = rpm_core::document::Document::load(&file).unwrap();
+        assert_eq!(
+            reopened.data.pointer(config::CHANNELS).unwrap()[0][legacy],
+            "after"
+        );
+    }
+}
+
 /// 首次进入和从已有文件新建都从未绑定、无演示业务内容的草稿开始。
 #[test]
 fn new_document_has_no_demo_values() {
