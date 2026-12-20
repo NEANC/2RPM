@@ -1,5 +1,6 @@
 //! Rust notification rendering, provider metadata, and delivery.
 
+pub mod embedded;
 pub mod serverchan;
 
 use base64::Engine;

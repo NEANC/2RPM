@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+pyo3 = { version = "0.30.1", default-features = false }
+pythonize = "0.30"
 serde_json = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 reqwest = { version = "0.12", features = ["blocking", "json", "native-tls"], default-features = false }
