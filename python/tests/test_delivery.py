@@ -165,13 +165,15 @@ def test_payloads(case, channel, calls):
 def test_signed_hooks_and_custom_endpoints(calls):
     """保留裸令牌、加签、HTTP 回环和私有服务地址。"""
     http, _ = calls
-    for token in ("a+b&c=1", "http://127.0.0.1:8080/hook"):
+    for token in ("a+b&c=1", "http://127.0.0.1:8080/hook", "https://example.invalid/hook?access_token=test"):
         send({"provider": "dingtalk", "webhook": token, "secret": "demo"})
         parsed = urlsplit(http[-1][1])
         query = parse_qs(parsed.query)
         assert "timestamp" in query and "sign" in query
         if token.startswith("http"):
             assert parsed.path == "/hook"
+            if token.startswith("https"):
+                assert query["access_token"] == ["test"]
         else:
             assert query["access_token"] == [token]
     base = "http://127.0.0.1:8080"

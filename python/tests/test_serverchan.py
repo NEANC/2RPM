@@ -1,11 +1,40 @@
 """仅用本地合成数据验证三种入口、可选参数和分层回执。"""
 import json
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 import requests
 
 from notification import NotificationError, validate
 from notification.serverchan import resolve_url, sc_send
+
+
+def test_loopback_markdown_request(monkeypatch):
+    """在真实回环套接字上核对路径、请求头及字节，不接触外部服务。"""
+    captured = []
+
+    class Receiver(BaseHTTPRequestHandler):
+        """仅处理本次测试的单个合成请求。"""
+
+        def do_POST(self):
+            """接收字节并返回明确的成功回执。"""
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            captured.append((self.path, self.headers["Content-Type"], json.loads(body)))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"code":0,"data":{"errno":0}}')
+
+    with HTTPServer(("127.0.0.1", 0), Receiver) as server:
+        server.timeout = 5
+        worker = threading.Thread(target=server.handle_request)
+        worker.start()
+        url = f"http://127.0.0.1:{server.server_port}/test.send"
+        monkeypatch.setattr("notification.serverchan.resolve_url", lambda key: url)
+        message = "本地回环\n\n![测试](https://example.invalid/test.png)"
+        sc_send("SCT-demo", "测试", message, {"unknown": "private"})
+        worker.join()
+    assert captured == [("/test.send", "application/json;charset=utf-8", {"title": "测试", "desp": message})]
 
 
 @pytest.mark.parametrize("key,url", [
