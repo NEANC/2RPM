@@ -1,9 +1,18 @@
 """新旧通道参数在同一处归一化，避免界面和命令行使用不同字段。"""
+import json
+from pathlib import Path
+
 import onepush
 import pytest
 
 from notification import NotificationError, catalog, validate
 from notification.catalog import normalize
+
+
+def test_frontend_fixture_matches_embedded_catalog():
+    """防止 Vue 测试绕过实际通道字段、历史别名或敏感标记。"""
+    fixture = Path(__file__).parents[2] / "frontend/tests/channel-catalog.json"
+    assert json.loads(fixture.read_text(encoding="utf-8")) == catalog()
 
 
 def test_all_providers():

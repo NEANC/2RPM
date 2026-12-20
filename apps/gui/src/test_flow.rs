@@ -104,7 +104,7 @@ impl TestFlow {
                     .and_then(Value::as_array)
                     .filter(|list| !list.is_empty())
                     .ok_or("incomplete")?;
-                rpm_notification::validate(data).map_err(|_| "incomplete")?;
+                rpm_notification::bridge::validate(data).map_err(|_| "incomplete")?;
                 self.job = json!({"kind":"notify","channels":channels});
             }
             Some("upload") => {

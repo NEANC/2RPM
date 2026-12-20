@@ -62,8 +62,14 @@ ALIASES = {
 
 def catalog(_request=None):
     """仅提供用户可编辑的字段，不加载发送依赖。"""
-    return [dict(provider=name, label=label, fields=fields)
-            for name, (label, fields) in PROVIDERS.items()]
+    entries = []
+    for name, (label, fields) in PROVIDERS.items():
+        entry = dict(provider=name, label=label, fields=fields)
+        if name in ALIASES:
+            _, aliases = ALIASES[name]
+            entry["aliases"] = {aliases[0]: list(aliases[1:])}
+        entries.append(entry)
+    return entries
 
 
 def normalize(channel):

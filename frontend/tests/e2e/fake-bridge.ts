@@ -1,3 +1,4 @@
+import channelCatalog from '../channel-catalog.json' with { type: 'json' }
 import type { Page } from '@playwright/test'
 
 /**
@@ -103,9 +104,7 @@ export function buildState(
     page_data: {
       summary: summary(),
       preferences: { theme: overrides.theme ?? 'dark', auto_save: false },
-      channel_catalog: [
-        { provider: 'catbox', label: 'Catbox', fields: [] },
-      ],
+      channel_catalog: structuredClone(channelCatalog),
       image_host_providers: ['catbox'],
       event_variables: {},
       screenshot_variables: [],

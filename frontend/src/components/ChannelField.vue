@@ -25,9 +25,9 @@ const key = fieldKey(field)
 const revealed = ref(false)
 
 const isBoolean = computed(
-  () => props.name === 'ssl' || typeof props.value === 'boolean')
+  () => props.name === 'ssl' || (props.name !== 'noip' && typeof props.value === 'boolean'))
 const isNumeric = computed(() => !isBoolean.value
-  && (/port/i.test(props.name) || typeof props.value === 'number'))
+  && (['port', 'noip'].includes(props.name) || typeof props.value === 'number'))
 
 const checked = computed(() => draft.value.value === true)
 

@@ -36,17 +36,22 @@ fn collect(schema: &Value, data: &Value, prefix: &str, out: &mut Value) {
     }
 }
 
-/// 钉钉旧配置沿用 token 键，表单统一通过受保护的 webhook 输入框读写。
+/// 同一份 Python 目录同时决定表单字段与旧配置中应原位写回的键。
 fn storage_key<'a>(item: &Value, field: &'a str) -> &'a str {
-    if field == "webhook"
-        && item["provider"] == "dingtalk"
-        && item.get("webhook").is_none()
-        && item.get("token").is_some()
-    {
-        "token"
-    } else {
-        field
+    if item.get(field).is_some() {
+        return field;
     }
+    rpm_notification::bridge::providers()
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|entry| entry["provider"] == item["provider"])
+        .and_then(|entry| entry["aliases"][field].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .find(|alias| item.get(*alias).is_some())
+        .unwrap_or(field)
 }
 
 /// 根据渠道目录返回可编辑的字段和凭据标记。
@@ -56,7 +61,7 @@ fn fields(path: &str, provider: &Value) -> Vec<(String, bool)> {
         TARGETS => fields.extend([("target".to_owned(), false), ("out".to_owned(), false)]),
         HOSTS => fields.push(("token".to_owned(), true)),
         CHANNELS => {
-            let catalog = rpm_notification::providers();
+            let catalog = rpm_notification::bridge::providers();
             if let Some(list) = catalog
                 .as_array()
                 .and_then(|entries| entries.iter().find(|p| p["provider"] == *provider))
@@ -179,8 +184,8 @@ impl Editor {
                 return Ok("edited");
             }
             let name = storage_key(item, name);
-            let boolean = name == "ssl" || item[name].is_boolean();
-            (&mut item[name], name == "port", boolean)
+            let boolean = name == "ssl" || (name != "noip" && item[name].is_boolean());
+            (&mut item[name], matches!(name, "port" | "noip"), boolean)
         } else {
             let schema = self
                 .schema
@@ -232,7 +237,7 @@ impl Editor {
             let entry = match path {
                 CHANNELS => {
                     let provider = &p["provider"];
-                    if !rpm_notification::providers()
+                    if !rpm_notification::bridge::providers()
                         .as_array()
                         .unwrap()
                         .iter()
@@ -314,6 +319,52 @@ pub fn output(item: &Value, i: usize) -> String {
         .unwrap_or_else(|| format!("screenshot_{}", i + 1))
 }
 
+/// 历史别名和可选的 Server酱字段都通过同一份通道目录投影。
+#[test]
+fn edits_legacy_aliases_and_server_options() {
+    for (provider, old, field_name) in [
+        ("telegram", "userid", "chat_id"),
+        ("bark", "device_key", "token"),
+        ("bark", "key", "token"),
+        ("serverchan", "key", "sckey"),
+        ("serverchanturbo", "key", "sctkey"),
+        ("pushdeer", "key", "pushkey"),
+    ] {
+        let mut data = json!({"push":{"push_channel_settings":{"channels":[{"provider":provider,(old):"existing"}]}}});
+        let editor = Editor::new(&data);
+        let path = key(CHANNELS);
+        let id = &editor.ids[&path][0];
+        let view = editor.view(&data);
+        assert_eq!(
+            view["items"][&path][id][field_name], "existing",
+            "{provider}"
+        );
+        let field =
+            json!({"path":["push","push_channel_settings","channels",field_name],"item_id":id});
+        editor
+            .edit(&mut data, &field, &json!("replacement"))
+            .unwrap();
+        let item = &data.pointer(CHANNELS).unwrap()[0];
+        assert_eq!(item[old], "replacement");
+        assert!(item.get(field_name).is_none());
+        if provider.starts_with("serverchan") {
+            assert!(
+                view["sensitive"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(format!("{path}[{id}].openid")))
+            );
+            let noip =
+                json!({"path":["push","push_channel_settings","channels","noip"],"item_id":id});
+            for (input, expected) in [("1", json!(1)), ("", json!(""))] {
+                editor.edit(&mut data, &noip, &json!(input)).unwrap();
+                assert_eq!(data.pointer(CHANNELS).unwrap()[0]["noip"], expected);
+                rpm_notification::bridge::validate(&data).unwrap();
+            }
+        }
+    }
+}
+
 /// 旧配置中的钉钉令牌应在同一敏感输入框中显示、编辑和清空。
 #[test]
 fn edits_existing_dingtalk_token_in_place() {
@@ -336,5 +387,5 @@ fn edits_existing_dingtalk_token_in_place() {
         assert_eq!(item["token"], value);
         assert!(item.get("webhook").is_none());
     }
-    assert!(rpm_notification::validate(&data).is_err());
+    assert!(rpm_notification::bridge::validate(&data).is_err());
 }

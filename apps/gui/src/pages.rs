@@ -34,7 +34,7 @@ pub fn target_kind(target: &str) -> &'static str {
 fn conditions(data: &Value, event: &str) -> Value {
     let tpl = &data["push"]["templates"][event];
     json!({"enabled":tpl["enable"]==true&&tpl["capture_screenshot"]==true,
-        "channels":!rows(data,CHANNELS).is_empty()&&rpm_notification::validate(data).is_ok(),
+        "channels":!rows(data,CHANNELS).is_empty()&&rpm_notification::bridge::validate(data).is_ok(),
         "references":references_capture(data,event),
         "targets":!rows(data,TARGETS).is_empty()&&(!rows(data,HOSTS).is_empty()||data["push"]["screenshot"]["retention"]["enabled"]==true)&&rpm_capture::validate(data).is_ok()})
 }
@@ -48,7 +48,7 @@ pub fn preview(data: &Value, event: &str) -> Value {
         vars[output(t, i)] = json!(format!("[截图 {}]", i + 1));
     }
     let mut result = json!({"template_key":event,"conditions":conditions(data,event)});
-    match rpm_notification::preview(data, event, &vars) {
+    match rpm_notification::bridge::preview(data, event, &vars) {
         Ok((title, content)) => {
             result["title"] = json!(title);
             result["content"] = json!(content);
@@ -142,11 +142,11 @@ pub fn view(doc: &Document, prefs: &Value, preview: &Value, windows: &[String]) 
             "path":{"text":path,"full":path,"saved":doc.path().is_some()&&!doc.dirty()},
             "monitor":{"mode":if monitor["mode"]=="launch"{"主动启动目标"}else{"等待目标运行"},"kind":target_kind(target),
                 "target":if target.is_empty(){"未配置"}else{"已配置"},"max_wait":monitor["common"]["max_wait"].as_str().map(str::to_owned).unwrap_or_else(||monitor["common"]["max_wait"].to_string())},
-            "channels":{"count":channels,"invalid":rpm_notification::validate(data).is_err()},
+            "channels":{"count":channels,"invalid":rpm_notification::bridge::validate(data).is_err()},
             "targets":{"count":targets.len(),"invalid":rpm_capture::validate(data).is_err()},
             "events":events,"external":external,"counts":{"channels":channels,"targets":targets.len(),"capture_satisfied":ready,"enabled_events":enabled,"external_configured":actions}
         },
-        "preferences":prefs,"channel_catalog":rpm_notification::providers(),"image_host_providers":rpm_capture::providers(),
+        "preferences":prefs,"channel_catalog":rpm_notification::bridge::providers(),"image_host_providers":rpm_capture::providers(),
         "event_variables":event_variables,"screenshot_variables":screenshots,"windows":windows,"preview":preview
     })
 }

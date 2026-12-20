@@ -241,7 +241,27 @@ describe('稳定列表', () => {
       .includes(command.field.path[command.field.path.length - 1]))).toBe(false)
   })
 
-  it('添加通道弹窗展示 13 项、未选择时禁用且删除真正移除该行', async () => {
+  it('Server酱可选参数可编辑，密钥和抄送标识默认隐藏', async () => {
+    const key = 'push.push_channel_settings.channels'
+    const items = makeItems()
+    items[key].ch1 = { provider: 'serverchan', sckey: 'demo', openid: 'id' }
+    const { wrapper, calls } = await mountApp({ state: makeState({ items }) })
+    await openPage(wrapper, 'push')
+    const row = wrapper.find('[data-list="channels"] [data-item-id="ch1"]')
+    await row.find('[data-channel-toggle]').trigger('click')
+    await settle()
+    for (const name of ['sckey', 'openid']) {
+      expect(row.get(`input[data-field="${key}[ch1].${name}"]`).attributes('type')).toBe('password')
+    }
+    const noip = row.get(`input[data-field="${key}[ch1].noip"]`)
+    expect(noip.attributes('inputmode')).toBe('numeric')
+    await noip.setValue('1')
+    await settle()
+    expect(editCalls(calls).at(-1)?.field.path.at(-1)).toBe('noip')
+    expect(row.get(`input[data-field="${key}[ch1].short"]`).attributes('type')).toBe('text')
+  })
+
+  it('添加通道弹窗展示 18 项、未选择时禁用且删除真正移除该行', async () => {
     const key = 'push.push_channel_settings.channels'
     const { wrapper, calls } = await mountApp({
       state: makeState(),
@@ -273,7 +293,7 @@ describe('稳定列表', () => {
     const modal = wrapper.find('.modal')
     expect(modal.exists()).toBe(true)
     const options = modal.findAll('select[data-channel-select] option')
-    expect(options).toHaveLength(14)
+    expect(options).toHaveLength(19)
     expect(options.slice(1).map((option) => option.attributes('value')))
       .toContain('smtp')
 

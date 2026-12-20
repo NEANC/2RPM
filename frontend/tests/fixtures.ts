@@ -1,3 +1,4 @@
+import channelCatalog from './channel-catalog.json'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { nextTick } from 'vue'
 
@@ -198,79 +199,6 @@ export function makeSummary(
   return { ...baseSummary(), ...overrides }
 }
 
-const CHANNEL_PROVIDERS: ReadonlyArray<[string, string]> = [
-  ['bark', 'Bark'],
-  ['discord', 'Discord'],
-  ['telegram', 'Telegram'],
-  ['serverchan', 'Server酱'],
-  ['serverchanturbo', 'Server酱 Turbo'],
-  ['wechatworkapp', '企业微信应用'],
-  ['wechatworkbot', '企业微信机器人'],
-  ['pushplus', 'PushPlus'],
-  ['gocqhttp', 'go-cqhttp'],
-  ['qmsg', 'Qmsg'],
-  ['dingtalk', '钉钉'],
-  ['lark', '飞书'],
-  ['smtp', 'SMTP 邮件'],
-]
-
-interface CatalogField {
-  name: string
-  required: boolean
-  secret: boolean
-  label: string
-}
-
-function field(
-  name: string,
-  label: string,
-  required = true,
-  secret = false,
-): CatalogField {
-  return { name, label, required, secret }
-}
-
-const CHANNEL_FIELDS: Record<string, CatalogField[]> = {
-  bark: [field('token', '访问令牌', true, true)],
-  discord: [field('webhook', 'Webhook 地址', true, true)],
-  telegram: [
-    field('token', '机器人令牌', true, true),
-    field('chat_id', '会话 ID'),
-  ],
-  serverchan: [field('sckey', '推送密钥', true, true)],
-  serverchanturbo: [field('sctkey', '推送密钥', true, true)],
-  wechatworkapp: [
-    field('corpid', '企业 ID'),
-    field('corpsecret', '应用密钥', true, true),
-    field('agentid', '应用 ID'),
-  ],
-  wechatworkbot: [field('webhook', 'Webhook 地址', true, true)],
-  pushplus: [field('token', '令牌', true, true)],
-  gocqhttp: [
-    field('host', '服务地址'),
-    field('port', '端口'),
-    field('access_token', '访问令牌', false, true),
-  ],
-  qmsg: [field('key', '推送密钥', true, true)],
-  dingtalk: [field('webhook', 'Webhook 地址', true, true)],
-  lark: [field('webhook', 'Webhook 地址', true, true)],
-  smtp: [
-    field('host', '服务器'),
-    field('port', '端口', false),
-    field('ssl', '启用 SSL', false),
-    field('user', '用户'),
-    field('password', '密码', true, true),
-  ],
-}
-
-function channelCatalog(): Array<Record<string, unknown>> {
-  return CHANNEL_PROVIDERS.map(([provider, label]) => ({
-    provider,
-    label,
-    fields: CHANNEL_FIELDS[provider].map((entry) => ({ ...entry })),
-  }))
-}
-
 const COMMON_VARIABLES = [
   { name: 'host_name', label: '主机名称' },
   { name: 'current_time', label: '当前时间' },
@@ -308,7 +236,7 @@ export function makePageData(
       auto_save: false,
       allow_prerelease: false,
     },
-    channel_catalog: channelCatalog(),
+    channel_catalog: structuredClone(channelCatalog),
     image_host_providers: ['wmimg', 'beeimg', 'beeimg_cn', 'superbed', 'boltp'],
     event_variables: eventVariables(),
     screenshot_variables: [

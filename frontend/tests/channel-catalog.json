@@ -1,0 +1,20 @@
+[
+  {"provider": "bark", "label": "Bark", "fields": [{"name": "token", "label": "访问令牌", "required": true, "secret": true}], "aliases": {"token": ["key", "device_key"]}},
+  {"provider": "discord", "label": "Discord", "fields": [{"name": "webhook", "label": "Webhook 地址", "required": true, "secret": true}]},
+  {"provider": "telegram", "label": "Telegram", "fields": [{"name": "token", "label": "机器人令牌", "required": true, "secret": true}, {"name": "chat_id", "label": "会话 ID", "required": true, "secret": false}], "aliases": {"chat_id": ["userid"]}},
+  {"provider": "serverchan", "label": "Server酱", "fields": [{"name": "sckey", "label": "推送密钥", "required": true, "secret": true}, {"name": "short", "label": "摘要（留空直接展示正文）", "required": false, "secret": false}, {"name": "tags", "label": "标签（SC3 / Max）", "required": false, "secret": false}, {"name": "noip", "label": "隐藏调用 IP（Turbo，填 1 或留空）", "required": false, "secret": false}, {"name": "channel", "label": "推送通道（Turbo）", "required": false, "secret": false}, {"name": "openid", "label": "抄送 OpenID（Turbo）", "required": false, "secret": true}], "aliases": {"sckey": ["key"]}},
+  {"provider": "serverchanturbo", "label": "Server酱 Turbo", "fields": [{"name": "sctkey", "label": "推送密钥", "required": true, "secret": true}, {"name": "short", "label": "摘要（留空直接展示正文）", "required": false, "secret": false}, {"name": "tags", "label": "标签（SC3 / Max）", "required": false, "secret": false}, {"name": "noip", "label": "隐藏调用 IP（Turbo，填 1 或留空）", "required": false, "secret": false}, {"name": "channel", "label": "推送通道（Turbo）", "required": false, "secret": false}, {"name": "openid", "label": "抄送 OpenID（Turbo）", "required": false, "secret": true}], "aliases": {"sctkey": ["key"]}},
+  {"provider": "wechatworkbot", "label": "企业微信机器人", "fields": [{"name": "key", "label": "Webhook 密钥或地址", "required": true, "secret": true}]},
+  {"provider": "pushplus", "label": "PushPlus", "fields": [{"name": "token", "label": "令牌", "required": true, "secret": true}]},
+  {"provider": "qmsg", "label": "Qmsg", "fields": [{"name": "key", "label": "推送密钥", "required": true, "secret": true}]},
+  {"provider": "dingtalk", "label": "钉钉", "fields": [{"name": "webhook", "label": "Webhook 地址或令牌", "required": true, "secret": true}, {"name": "secret", "label": "签名密钥", "required": false, "secret": true}], "aliases": {"webhook": ["token"]}},
+  {"provider": "lark", "label": "飞书", "fields": [{"name": "webhook", "label": "Webhook 地址", "required": true, "secret": true}, {"name": "sign", "label": "签名密钥", "required": false, "secret": true}]},
+  {"provider": "custom", "label": "自定义请求", "fields": [{"name": "url", "label": "请求地址", "required": true, "secret": true}]},
+  {"provider": "pushdeer", "label": "PushDeer", "fields": [{"name": "pushkey", "label": "推送密钥", "required": true, "secret": true}], "aliases": {"pushkey": ["key"]}},
+  {"provider": "gotify", "label": "Gotify", "fields": [{"name": "url", "label": "服务地址", "required": true, "secret": false}, {"name": "token", "label": "令牌", "required": true, "secret": true}]},
+  {"provider": "ntfy", "label": "ntfy", "fields": [{"name": "topic", "label": "主题", "required": true, "secret": false}]},
+  {"provider": "wechatworkapp", "label": "企业微信应用", "fields": [{"name": "corpid", "label": "企业 ID", "required": true, "secret": false}, {"name": "corpsecret", "label": "应用密钥", "required": true, "secret": true}, {"name": "agentid", "label": "应用 ID", "required": true, "secret": false}]},
+  {"provider": "gocqhttp", "label": "go-cqhttp", "fields": [{"name": "endpoint", "label": "服务地址", "required": true, "secret": false}]},
+  {"provider": "wpush", "label": "WPush", "fields": [{"name": "apikey", "label": "API 密钥", "required": true, "secret": true}]},
+  {"provider": "smtp", "label": "SMTP 邮件", "fields": [{"name": "host", "label": "服务器", "required": true, "secret": false}, {"name": "port", "label": "端口", "required": false, "secret": false}, {"name": "ssl", "label": "启用 SSL", "required": false, "secret": false}, {"name": "user", "label": "用户", "required": true, "secret": false}, {"name": "password", "label": "密码", "required": true, "secret": true}]}
+]
