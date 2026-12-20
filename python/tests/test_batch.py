@@ -1,11 +1,12 @@
 """批次并行、一次性测试和重试边界。"""
 import threading
 from collections import Counter
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest.mock import MagicMock
 
 import pytest
 import requests
-from urllib3.exceptions import ReadTimeoutError
+from urllib3.exceptions import MaxRetryError, NewConnectionError, ReadTimeoutError
 
 from notification import NotificationError, send, send_test
 from notification import batch
@@ -97,6 +98,50 @@ def test_gui_test_cannot_replace_body(monkeypatch):
     ])
     assert "private-body" not in str(deliver.call_args_list)
     assert result["status"] == "unknown"
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_disconnect_after_post_never_resends(partial):
+    """接收端读完 POST 后直接断连或只返回部分回执，均禁止自动重发。"""
+    received = []
+
+    class Receiver(BaseHTTPRequestHandler):
+        """接收完整请求，模拟已经处理消息的服务断开连接。"""
+
+        def do_POST(self):
+            """按用例在响应头之前或响应体中间断开。"""
+            received.append(self.rfile.read(int(self.headers["Content-Length"])))
+            if partial:
+                self.send_response_only(200)
+                self.send_header("Content-Length", "30")
+                self.end_headers()
+                self.wfile.write(b'{"code":')
+
+    with HTTPServer(("127.0.0.1", 0), Receiver) as server:
+        data = event()
+        data["channels"] = [{"provider": "custom", "url": f"http://127.0.0.1:{server.server_port}/private"}]
+        data["retry"]["max_count"] = 2
+        worker = threading.Thread(target=server.serve_forever, args=(0.02,))
+        worker.start()
+        try:
+            result = send(data)
+        finally:
+            server.shutdown()
+            worker.join()
+    assert len(received) == 1
+    assert result["status"] == "unknown" and "private" not in str(result)
+
+
+def test_refused_connection_can_retry(monkeypatch):
+    """TCP 连接尚未建立时可以按配置重试，诊断不能包含原始地址。"""
+    error = requests.ConnectionError(MaxRetryError(None, "/private", NewConnectionError(None, "private")))
+    post = MagicMock(side_effect=error)
+    monkeypatch.setattr(requests.Session, "request", post)
+    data = event()
+    data["channels"] = data["channels"][:1]
+    result = send(data)
+    assert post.call_count == 3
+    assert result["status"] == "failure" and "private" not in str(result)
 
 
 def test_wrapped_read_timeout(monkeypatch):
