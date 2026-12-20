@@ -2,34 +2,36 @@
 
 2RPM 可以等待进程出现，也可以启动程序或计划任务并跟踪运行状态。当目标迟迟没有启动、运行超时或退出时，可以发送通知、保存截图或执行外部程序。
 
-**5.0.0-alpha.2** 面向 Windows x64。命令行和桌面宿主以 Rust 实现，共享配置、监视、通知和截图逻辑。桌面界面使用 Vue 3 与 Tauri 3 Alpha，安装与自更新使用 Velopack。运行发行包无需安装 Rust、Python 或 Node.js。
+**5.0.0-alpha.3** 是 Windows x64 预览版。Rust 负责命令行、监视、截图和图床上传，Vue 3 与 Tauri 3 Alpha 提供桌面界面。CLI 和 GUI 都通过 PyO3 在进程内调用随包附带的 Python 通知模块。钉钉由 OnePush 直连机器人，Server酱使用独立的 Python 适配器。
+
+运行发行包无需另装 Python、uv、Rust 或 Node.js。GUI 需要 Microsoft Edge WebView2 Runtime。安装版和便携版均由 Velopack 更新。
 
 ## 开始使用
 
 | 发行文件 | 适用场景 | 启动方法 |
 | --- | --- | --- |
 | `NEANC.2RPM-win-Setup.exe` | 在当前用户下安装 | 从开始菜单打开 2RPM-GUI |
-| `NEANC.2RPM-win-Portable.zip` | 解压到有写入权限的文件夹 | 打开解压根目录的 `2RPM-GUI.exe` |
+| `NEANC.2RPM-win-Portable.zip` | 解压到有写入权限的文件夹 | 在根目录运行 `2RPM.exe` 或 `2RPM-GUI.exe` |
 | `SHA256SUMS.txt` | 核对下载文件 | 在 PowerShell 中使用 `Get-FileHash` |
 
-发行包由[项目发布页](https://github.com/NEANC/2RPM/releases)分发。预览版可能尚未公开发布。桌面界面需要 Microsoft Edge WebView2 Runtime。完整保留便携包中的 `.portable`、`Update.exe` 和 `current` 目录。
+发行包由 [项目发布页](https://github.com/NEANC/2RPM/releases) 分发。预览版可能尚未公开发布。完整保留便携包中的 `.portable`、`Update.exe` 和 `current` 目录。
 
 1. 在“监视设置”中选择运行方式，填写监视目标。新建配置从空白草稿开始，通知模板和外部动作均未启用。
 2. 回到主页校验并保存。建议将默认配置保存为应用根目录的 `config.yaml`。
 3. 点击“启动 CLI”。监视在独立控制台运行，关闭界面后仍会继续。在控制台按 Ctrl+C 可停止监视。
 
-命令行入口位于应用根目录下的 `current\2RPM.exe`。在根目录执行以下命令即可检查版本和现有配置。
+在便携版解压根目录执行以下命令。安装版请在应用根目录使用 `.\current\2RPM.exe`。
 
 ```powershell
-.\current\2RPM.exe --version
-.\current\2RPM.exe --check -c config.yaml
+.\2RPM.exe --version
+.\2RPM.exe --check -c config.yaml
 ```
 
 直接无参数启动 CLI 且没有默认配置时，它会生成一个示例文件后退出。GUI 的“新建”始终使用空白草稿。配置可以运行外部程序或发送数据，请只运行可信文件。
 
 ## 更新与迁移
 
-打开“设置”，点击“检查更新”，下载完整包并确认安装。安装版与便携版都会同时更新 GUI 和 CLI。预览版用户可打开“预发布版本”。更新前请保存修改，并关闭同一目录下的其他窗口和监视进程。
+打开“设置”，点击“检查更新”，下载完整包并确认安装。安装版与便携版都会同时更新 GUI、CLI 和通知运行库。旧便携包升级后，GUI 会补齐根目录的 CLI 启动器。若目录中已有无法识别的同名文件，程序会保留它，仍可使用 `current\2RPM.exe`。预览版用户可打开“预发布版本”。更新前请保存修改，并关闭同一目录下的其他窗口和监视进程。
 
 旧版用户请先备份 YAML，再用新版本打开副本并校验。旧实现与原 Python 测试可从 Git 提交 `ec6e22d` 查阅。
 
