@@ -107,7 +107,7 @@ jobs:
       - name: 使用 Velopack 构建两种发行包和更新源
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          dotnet tool install vpk --tool-path .\target\tools --version 1.2.161
+          dotnet tool install vpk --tool-path .\target\tools --version 1.3.39-g8d2844f
           .\tools\pack-windows.ps1 -Vpk "$PWD\target\tools\vpk.exe" -OutputDir "$PWD\target\dist"
 
       - name: 验证文件摘要、双入口与合成旧布局升级
