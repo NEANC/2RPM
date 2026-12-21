@@ -1,6 +1,7 @@
 [package]
 name = "rpm-gui"
 edition.workspace = true
+license.workspace = true
 version.workspace = true
 
 [[bin]]

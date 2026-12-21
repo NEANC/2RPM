@@ -24,11 +24,20 @@ function Test-RpmArchive([string]$Name, [string]$Prefix) {
     try {
         $entries = @($archive.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
         $required = @('2RPM.exe', '2RPM-GUI.exe', '2RPM-Launcher.exe', 'sq.version', 'python312.dll',
-            'python312._pth', 'python/python312.zip', 'python/LICENSE.txt', 'python/_ssl.pyd',
+            'LICENSE', 'LICENSE-Velopack.txt', 'python312._pth', 'python/python312.zip', 'python/LICENSE.txt', 'python/_ssl.pyd',
             'python/site-packages/onepush/core.py', 'python/site-packages/certifi/cacert.pem',
             'python/notification/batch.py', 'python/notification/serverchan.py')
         foreach ($file in $required) {
             if ($entries -notcontains "$Prefix$file") { throw "$Name 缺少 $Prefix$file" }
+        }
+        $license = $archive.GetEntry("${Prefix}LICENSE").Open()
+        try {
+            $source = Join-Path $PSScriptRoot '..\LICENSE'
+            if ((Get-FileHash -InputStream $license).Hash -ne (Get-FileHash -LiteralPath $source).Hash) {
+                throw "$Name 中的项目许可证与仓库不一致。"
+            }
+        } finally {
+            $license.Dispose()
         }
         if ($Prefix -eq 'current/') {
             foreach ($file in @('.portable', '2RPM.exe', '2RPM-GUI.exe', 'Update.exe')) {
