@@ -29,6 +29,17 @@ if (-not $cert) {
     $cert = New-SelfSignedCertificate @options
 }
 
+# 同名证书可能由其他工具创建，返回指纹前核对实际私钥的类型、长度和导出策略。
+$key = [Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($cert)
+try {
+    if ($key -isnot [Security.Cryptography.RSACng] -or $key.KeySize -ne 3072 -or
+        $key.Key.ExportPolicy -ne [Security.Cryptography.CngExportPolicies]::None) {
+        throw "证书 $($cert.Thumbprint) 的密钥不符合要求，请核对个人证书库中的 2RPM 证书。"
+    }
+} finally {
+    if ($key) { $key.Dispose() }
+}
+
 $directory = Join-Path (Split-Path -Parent $PSScriptRoot) 'target\signing'
 [void][IO.Directory]::CreateDirectory($directory)
 [IO.File]::WriteAllBytes((Join-Path $directory '2RPM.cer'), $cert.RawData)
