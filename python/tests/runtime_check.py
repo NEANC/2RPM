@@ -15,9 +15,15 @@ home = Path(notification.__file__).resolve().parents[1]
 assert sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode
 assert sys.version_info[:2] == (3, 12)
 assert all(Path(p).resolve().is_relative_to(home) for p in sys.path), sys.path
-assert home.is_relative_to(Path(sys.executable).resolve().parent) or (
-    Path(sys.executable).parent.name == "deps" and home.parent == Path(sys.executable).resolve().parents[1]
-)
+# 便携宿主紧邻运行库，Cargo 的测试程序可能位于 deps 或按构建标识划分的 out 目录。
+exe = Path(sys.executable).resolve()
+root = home.parent
+test_id = exe.stem.removeprefix("rpm_notification-")
+assert home.name == "python" and exe.parent in {
+    root,
+    root / "deps",
+    root / "build" / "rpm-notification" / test_id / "out",
+}, (exe, home)
 assert len(onepush.all_providers()) == 18
 for provider in onepush.all_providers():
     assert onepush.get_notifier(provider).params
