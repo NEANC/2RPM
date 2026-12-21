@@ -2,20 +2,15 @@ name: Windows Rust、Vue 与内嵌 Python
 
 on:
   push:
+    branches: [v5]
     tags: ['v5.*']
   workflow_dispatch:
   pull_request:
-    paths:
-      - 'Cargo.*'
-      - 'crates/**'
-      - 'apps/**'
-      - 'frontend/**'
-      - 'python/**'
-      - 'pyproject.toml'
-      - 'uv.lock'
-      - 'tools/**'
-      - 'docs/Rust版使用说明.md'
-      - '.github/workflows/rust.yml'
+    branches: [v5]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 permissions:
   contents: read
@@ -25,6 +20,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12.10'
@@ -69,8 +66,11 @@ jobs:
           cargo fmt --all --check
           cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: 运行 Rust 测试
-        run: cargo test --workspace --locked
+      - name: 运行调试版和发行版 Rust 测试
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --workspace --locked
+          cargo test --workspace --release --locked
 
       - name: 构建宿主与启动器并隔离验证运行库
         run: |
