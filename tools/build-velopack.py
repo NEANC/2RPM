@@ -1,4 +1,4 @@
-"""用项目锁定的 ZIP 依赖重建 vpk 随包分发的 Windows 程序。"""
+"""用已锁定的安全更新重建 vpk 随包分发的 Windows 程序。"""
 
 import os
 import subprocess
@@ -41,7 +41,7 @@ def prepare_source(source: Path, tool_version: str) -> None:
     )
     subprocess.run(["git", "checkout", "--quiet", "--detach", "HEAD"], cwd=source, check=True)
     # 仅应用已验证的锁文件差异，打包期间不动态重新解析依赖。
-    patch = REPO / "tools" / "velopack-zip.patch"
+    patch = REPO / "tools" / "velopack-deps.patch"
     subprocess.run(["git", "apply", patch], cwd=source, check=True)
     for manifest in (source / "Cargo.toml", source / "Cargo.lock"):
         manifest.write_bytes(manifest.read_bytes().replace(b"0.0.0-local", sdk.encode()))
