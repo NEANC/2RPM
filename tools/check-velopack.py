@@ -9,13 +9,15 @@ from zipfile import ZipFile
 def check_zip(name: str, binary: bytes) -> None:
     """检查 Rust 程序中留下的 crate 路径，拒绝受已知公告影响的 ZIP 版本。"""
     versions = set(re.findall(rb"[\\/]zip-(\d+\.\d+\.\d+)[\\/]", binary))
+    if not versions:
+        raise SystemExit(f"无法识别 {name} 的 zip 版本，请核对构建产物。")
     for version in versions:
         if tuple(map(int, version.split(b"."))) < (9, 0, 5):
             raise SystemExit(f"{name} 仍包含 zip {version.decode()}，最低修复版本为 9.0.5。")
 
 
 def check_release(package: Path) -> None:
-    """确认安装器嵌入本次完整包，且便携版与完整包包含相同的更新器。"""
+    """确认安装器嵌入本次完整包，且便携版与完整包的更新器和 GUI 一致。"""
     release = package.parent
     setup = (release / "NEANC.2RPM-win-Setup.exe").read_bytes()
     if not setup.endswith(package.read_bytes()):
@@ -26,7 +28,10 @@ def check_release(package: Path) -> None:
         if updater != full.read("lib/app/Squirrel.exe"):
             raise SystemExit("便携版和完整包的更新器不同。")
         check_zip("Update.exe", updater)
-        check_zip("2RPM-GUI.exe", portable.read("current/2RPM-GUI.exe"))
+        gui = portable.read("current/2RPM-GUI.exe")
+        if gui != full.read("lib/app/2RPM-GUI.exe"):
+            raise SystemExit("便携版和完整包的 GUI 不同。")
+        check_zip("2RPM-GUI.exe", gui)
 
 
 if __name__ == "__main__":
