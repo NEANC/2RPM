@@ -46,6 +46,8 @@ jobs:
           python -m pip install -r requirements-webgui-build.lock.txt
 
       - name: Run Unit Tests
+        env:
+          PYTHONIOENCODING: utf-8
         run: |
           python -m pytest tests/ --ignore=tests/webgui_desktop -v --tb=short --color=yes --junitxml=test-results.xml --durations=10 -p no:cacheprovider
 
