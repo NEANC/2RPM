@@ -138,10 +138,23 @@ jobs:
 
       - name: 复核版本和文件摘要
         working-directory: dist
+        shell: bash
         run: |
-          sha256sum --check SHA256SUMS.txt
-          test "v$(jq -r '.Assets[0].Version' releases.win.json)" = "$GITHUB_REF_NAME"
-          test -f "$(jq -r '.Assets[0].FileName' releases.win.json)"
+          version=${GITHUB_REF_NAME#v}
+          package="NEANC.2RPM-$version-full.nupkg"
+          packages=(NEANC.2RPM-*-full.nupkg)
+          [[ ${#packages[@]} == 1 && ${packages[0]} == "$package" ]]
+
+          # 按打包脚本的顺序重算清单，兼容 Windows 换行并拒绝缺项。
+          sha256sum --binary NEANC.2RPM-win-Setup.exe NEANC.2RPM-win-Portable.zip "$package" releases.win.json |
+            sed 's/ [*]/  /' | diff -u <(sed 's/\r$//' SHA256SUMS.txt) -
+          jq -e --arg version "$version" --arg package "$package" \
+            --arg sha "$(sha256sum "$package" | cut -d' ' -f1)" --argjson size "$(stat -c %s "$package")" '
+            (.Assets | length) == 1 and
+            (.Assets[0] | .PackageId == "NEANC.2RPM" and .Type == "Full" and
+              .Version == $version and .FileName == $package and .Size == $size and
+              (.SHA256 | ascii_downcase) == $sha)
+          ' releases.win.json
 
       - name: 同时发布应用与 Velopack 更新源
         uses: softprops/action-gh-release@v3
