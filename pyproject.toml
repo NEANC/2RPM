@@ -1,6 +1,7 @@
 [project]
 name = "rpm-notification"
 version = "0.1.0"
+license = "MIT"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "onepush==1.10.0",

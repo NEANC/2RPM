@@ -40,6 +40,6 @@
 - [使用说明与命令示例](docs/Rust版使用说明.md)
 - [开发、测试、打包与发布](docs/开发者文档.md)
 - [CLI 示例配置](crates/core/src/default.yaml)
-- [许可证](LICENSE)
+- [MIT 许可证](LICENSE)
 
 项目源于 [MaaPiCli 运行监视脚本](https://gist.github.com/NEANC/ebd9fbec7d736dd16311047ba2cf5d9e)。本分支包含 AI 辅助开发的预览代码，投入生产前请在自己的测试环境验证监视和通知行为。

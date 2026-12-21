@@ -15,6 +15,9 @@
 /frontend/blob-report/
 
 # 本机配置、凭证、日志和截图
+*.pfx
+*.p12
+*.key
 .env
 .env.*
 !.env.example
