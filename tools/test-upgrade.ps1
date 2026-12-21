@@ -76,10 +76,13 @@ try {
         }
         $manifest = Join-Path $root 'current\sq.version'
         $deadline = [DateTime]::UtcNow.AddSeconds(90)
+        # 清单先于更新回调完成，过早启动的 CLI 会被 Velopack 结束。
+        $updater = Join-Path $root 'Update.exe'
         do {
             Start-Sleep -Milliseconds 300
             $ready = (Test-Path -LiteralPath $manifest) -and
-                ([IO.File]::ReadAllText($manifest).Contains("<version>$($asset.Version)</version>"))
+                ([IO.File]::ReadAllText($manifest).Contains("<version>$($asset.Version)</version>")) -and
+                -not (Get-Process -Name Update -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $updater })
         } until ($ready -or [DateTime]::UtcNow -ge $deadline)
         if (-not $ready) { throw "升级超时，请检查 $work 中的日志。" }
         $cli = Join-Path $root 'current\2RPM.exe'
