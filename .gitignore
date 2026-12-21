@@ -30,6 +30,8 @@ log/
 screenshot/
 
 # 本地工作区和旧分支缓存
+/build/
+/dist/
 docs/superpowers/
 /.trae/
 /.idea/
