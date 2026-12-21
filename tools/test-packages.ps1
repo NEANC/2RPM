@@ -2,7 +2,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$ReleaseDir,
-    [string]$Sandbox = [IO.Path]::GetTempPath()
+    [string]$Sandbox = [IO.Path]::GetTempPath(),
+    [ValidatePattern('\A[0-9A-Fa-f]{40}\z')][string]$SigningThumbprint
 )
 
 $ErrorActionPreference = 'Stop'
@@ -65,6 +66,13 @@ foreach ($name in @('Path', 'PYTHONHOME', 'PYTHONPATH', 'VIRTUAL_ENV')) {
 }
 try {
     [IO.Compression.ZipFile]::ExtractToDirectory((Join-Path $release $portable), $work)
+    if ($SigningThumbprint) {
+        # 完整包的程序已与便携版逐个比较。运行任何入口前先验签。
+        $programs = @((Join-Path $release 'NEANC.2RPM-win-Setup.exe'))
+        $programs += (Get-ChildItem -LiteralPath $work -Recurse -File -Filter '*.exe').FullName
+        & (Join-Path $PSScriptRoot 'test-signature.ps1') -Path $programs -SigningThumbprint $SigningThumbprint
+        Write-Output "已验证 $($programs.Count) 个程序的签名 $SigningThumbprint。"
+    }
     $cli = Join-Path $work '2RPM.exe'
     $copy = Join-Path $work 'current\2RPM-Launcher.exe'
     if ((Get-FileHash -LiteralPath $cli).Hash -ne (Get-FileHash -LiteralPath $copy).Hash) {

@@ -2,13 +2,21 @@
 [CmdletBinding()]
 param(
     [string]$Vpk = 'vpk',
-    [string]$OutputDir = ''
+    [string]$OutputDir = '',
+    [ValidatePattern('\A[0-9A-Fa-f]{40}\z')][string]$SigningThumbprint
 )
 
 $ErrorActionPreference = 'Stop'
 $env:VPK_DISABLE_TELEMETRY = 'true'
 $env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'
 $repo = Split-Path -Parent $PSScriptRoot
+if ($SigningThumbprint) {
+    $cert = Get-Item -LiteralPath "Cert:\CurrentUser\My\$SigningThumbprint"
+    if (-not $cert.HasPrivateKey) { throw '签名证书缺少私钥。' }
+    if ($env:VPK_SIGN_TEMPLATE -or $env:VPK_AZURE_TRUSTED_SIGN_FILE) {
+        throw '请先取消其他 Velopack 签名方式，再指定证书指纹。'
+    }
+}
 $release = Join-Path $repo 'target\release'
 $cli = Join-Path $release '2RPM.exe'
 $versionText = & $cli --version
@@ -69,8 +77,18 @@ $arguments = @('pack', '--packId', 'NEANC.2RPM', '--packVersion', $version,
     '--packDir', $inputDir, '--mainExe', '2RPM-GUI.exe', '--packTitle', '2RPM-GUI',
     '--packAuthors', 'NEANC', '--runtime', 'win-x64', '--icon', (Join-Path $repo 'apps\gui\icons\icon.ico'),
     '--framework', 'webview2', '--delta', 'None', '--outputDir', $output, '--skipVeloAppCheck')
+if ($SigningThumbprint) {
+    # /sha1 按指纹选择个人证书，文件摘要使用 SHA-256。保留 Python 和微软运行库原签名。
+    $signing = Join-Path $tool.DirectoryName '..\..\..\vendor\signing'
+    Copy-Item -LiteralPath $signing -Destination $vendor -Recurse
+    $arguments += @('--signParams', "/sha1 $SigningThumbprint /s My /fd SHA256",
+        '--signExclude', '(?i)^(?!.*\.exe$)')
+}
 & dotnet (Join-Path $private 'any\vpk.dll') @arguments
 if ($LASTEXITCODE -ne 0) { throw 'Velopack 打包失败。' }
+if ($SigningThumbprint) {
+    & (Join-Path $PSScriptRoot 'test-signature.ps1') -Path (Join-Path $output 'NEANC.2RPM-win-Setup.exe') -SigningThumbprint $SigningThumbprint
+}
 
 # Velopack 为主程序创建 GUI 入口，CLI 入口仅补到便携 ZIP，更新包保留版本化副本。
 Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
@@ -80,7 +98,14 @@ try {
     if ($zip.GetEntry('2RPM.exe') -or -not $zip.GetEntry('2RPM-GUI.exe') -or -not $zip.GetEntry('.portable')) {
         throw '无法识别便携版目录结构。'
     }
-    [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $launcher, '2RPM.exe')
+    # 从最终包复制启动器，避免用签名前的构建产物覆盖签名。
+    $source = $zip.GetEntry('current/2RPM-Launcher.exe').Open()
+    try {
+        $entry = $zip.CreateEntry('2RPM.exe').Open()
+        try { $source.CopyTo($entry) } finally { $entry.Dispose() }
+    } finally {
+        $source.Dispose()
+    }
 } finally {
     $zip.Dispose()
 }
