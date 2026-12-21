@@ -46,16 +46,30 @@ if (Test-Path -LiteralPath $loader) { Copy-Item -LiteralPath $loader -Destinatio
 Copy-Item -LiteralPath (Join-Path $repo 'LICENSE') -Destination $inputDir
 Copy-Item -LiteralPath (Join-Path $repo 'docs\Rust版使用说明.md') -Destination (Join-Path $inputDir 'README.md')
 
+# 仅使用本次构建的辅助程序，保留本机已安装的 vpk 和 NuGet 缓存原样。
+if ($Vpk.EndsWith('.dll')) {
+    $tool = Get-Item -LiteralPath $Vpk
+} else {
+    $toolRoot = Split-Path -Parent (Get-Command $Vpk -CommandType Application).Source
+    $tool = Get-Item -Path (Join-Path $toolRoot '.store\vpk\*\vpk\*\tools\net10.0\any\vpk.dll')
+}
+& python -I -B -X utf8 (Join-Path $PSScriptRoot 'build-velopack.py') $stage $tool.VersionInfo.ProductVersion
+if ($LASTEXITCODE -ne 0) { throw 'Velopack 辅助程序构建失败。' }
+$private = (New-Item -ItemType Directory -Path (Join-Path $stage 'tools\net10.0')).FullName
+Copy-Item -LiteralPath $tool.DirectoryName -Destination (Join-Path $private 'any') -Recurse
+$vendor = (New-Item -ItemType Directory -Path (Join-Path $stage 'vendor')).FullName
+$helpers = Join-Path $repo 'target\velopack-build\x86_64-pc-windows-msvc\release'
+foreach ($name in @('setup', 'update', 'stub')) {
+    Copy-Item -LiteralPath (Join-Path $helpers "$name.exe") -Destination (Join-Path $vendor "$($name)_x64.exe")
+}
+Copy-Item -LiteralPath (Join-Path $stage 'velopack\LICENSE') -Destination (Join-Path $inputDir 'LICENSE-Velopack.txt')
+
 # Rust 在 main 中调用 VelopackApp，跳过仅适用于托管程序集的入口检查。
 $arguments = @('pack', '--packId', 'NEANC.2RPM', '--packVersion', $version,
     '--packDir', $inputDir, '--mainExe', '2RPM-GUI.exe', '--packTitle', '2RPM-GUI',
     '--packAuthors', 'NEANC', '--runtime', 'win-x64', '--icon', (Join-Path $repo 'apps\gui\icons\icon.ico'),
     '--framework', 'webview2', '--delta', 'None', '--outputDir', $output, '--skipVeloAppCheck')
-if ($Vpk.EndsWith('.dll')) {
-    & dotnet $Vpk @arguments
-} else {
-    & $Vpk @arguments
-}
+& dotnet (Join-Path $private 'any\vpk.dll') @arguments
 if ($LASTEXITCODE -ne 0) { throw 'Velopack 打包失败。' }
 
 # Velopack 为主程序创建 GUI 入口，CLI 入口仅补到便携 ZIP，更新包保留版本化副本。

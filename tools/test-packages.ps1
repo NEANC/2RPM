@@ -48,6 +48,8 @@ $base = (Resolve-Path -LiteralPath $Sandbox).Path.TrimEnd('\')
 $work = Join-Path $base ('便携 测试 ' + [guid]::NewGuid().ToString('N'))
 # 构建机的解释器仅运行回环测试服务，被测程序的搜索路径中没有 Python。
 $driver = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
+& $driver -I -B -X utf8 (Join-Path $PSScriptRoot 'check-velopack.py') (Join-Path $release $package)
+if ($LASTEXITCODE -ne 0) { throw '安装器或更新器依赖校验失败。' }
 $original = @{}
 foreach ($name in @('Path', 'PYTHONHOME', 'PYTHONPATH', 'VIRTUAL_ENV')) {
     $original[$name] = [Environment]::GetEnvironmentVariable($name)
