@@ -21,11 +21,27 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
+          fetch-depth: ${{ github.ref_type == 'tag' && '0' || '1' }}
           persist-credentials: false
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12.10'
           architecture: x64
+      - name: 确认标签版本与 v5 分支历史
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        shell: python
+        run: |
+          import os
+          import subprocess
+          import tomllib
+
+          with open("Cargo.toml", "rb") as manifest:
+              version = tomllib.load(manifest)["workspace"]["package"]["version"]
+          if os.environ["GITHUB_REF_NAME"] != f"v{version}":
+              raise SystemExit(f"发布标签必须与工作区版本 v{version} 一致")
+          if subprocess.run(["git", "merge-base", "--is-ancestor", "HEAD", "refs/remotes/origin/v5"]).returncode:
+              raise SystemExit("只允许发布已进入 v5 分支的提交")
+
       - name: 锁定推送依赖并制备内嵌运行库
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
