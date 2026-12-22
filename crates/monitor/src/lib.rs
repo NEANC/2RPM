@@ -549,11 +549,11 @@ fn system_executable(name: &str) -> Result<PathBuf, String> {
     Ok(system_directory()?.join(name))
 }
 
-/// 按大小写敏感的进程名匹配并读取创建时间身份。
+/// 按完整进程名或路径忽略大小写匹配，并读取创建时间身份。
 fn find_processes(target: &str) -> Vec<(i32, String, u64)> {
     let path_target =
         target.contains('\\') || target.contains('/') || target.as_bytes().get(1) == Some(&b':');
-    let target_path = normalize_windows_path(target);
+    let normalized_target = normalize_windows_path(target);
     let mut system = System::new();
     system.refresh_processes(ProcessesToUpdate::All, true);
     system
@@ -563,10 +563,10 @@ fn find_processes(target: &str) -> Vec<(i32, String, u64)> {
             let name = p.name().to_string_lossy().into_owned();
             let matches = if path_target {
                 p.exe().is_some_and(|path| {
-                    normalize_windows_path(&path.to_string_lossy()) == target_path
+                    normalize_windows_path(&path.to_string_lossy()) == normalized_target
                 })
             } else {
-                name == target
+                name.to_lowercase() == normalized_target
             };
             matches.then(|| {
                 let pid = p.pid().as_u32();
@@ -1057,6 +1057,25 @@ mod tests {
         let start = process_started(filetime, 110.0, now);
         assert!(now.duration_since(start) >= Duration::from_secs(9));
         assert!(now.duration_since(start) <= Duration::from_secs(11));
+    }
+
+    /// 裸名称忽略大小写，仍要求完整名称并保留真实进程名。
+    #[cfg(windows)]
+    #[test]
+    fn finds_process_by_case_insensitive_name() {
+        let exe = std::env::current_exe().unwrap();
+        let name = exe.file_name().unwrap().to_str().unwrap();
+        let pid = std::process::id() as i32;
+        assert!(
+            find_processes(&name.to_uppercase())
+                .iter()
+                .any(|(id, actual, _)| *id == pid && actual == name)
+        );
+        assert!(
+            !find_processes(&name[1..])
+                .iter()
+                .any(|(id, _, _)| *id == pid)
+        );
     }
 
     /// 按 PID 和创建身份复查任务实例，不受进程名称差异影响。
