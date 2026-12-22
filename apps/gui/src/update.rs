@@ -13,6 +13,9 @@ use velopack::{UpdateCheck, UpdateInfo, sources::GithubSource};
 use velopack::{UpdateManager, locator, sources::NoneSource};
 
 const APP_ID: &str = "NEANC.2RPM";
+const RELEASES: &str = "https://api.github.com/repos/NEANC/2RPM/releases?per_page=10&page=1";
+const RELEASE_ERROR: &str = "无法检查发布页，请检查网络并稍后重试。";
+const INDEX_ERROR: &str = "无法读取最新版本的有效更新索引，请稍后重试。";
 
 /// 仅补齐受管便携目录，已存在的文件必须是本产品的旧版启动器。
 pub fn refresh_launcher(bin: &Path) -> Result<(), &'static str> {
@@ -146,12 +149,19 @@ impl Updates {
             return Err("install_disabled");
         }
         let manager = self.manager(prerelease)?;
+        let check = check_github;
+        #[cfg(test)]
+        let check = if self.source.is_some() {
+            check_feed
+        } else {
+            check
+        };
         self.manager = Some(manager.clone());
         self.view["phase"] = json!("checking");
         let (tx, rx) = mpsc::channel();
         self.worker = Some(rx);
         thread::spawn(move || {
-            let _ = tx.send(check_feed(&manager, prerelease).map(Completed::Checked));
+            let _ = tx.send(check(&manager, prerelease).map(Completed::Checked));
         });
         Ok("checking")
     }
@@ -325,13 +335,51 @@ fn verify_cache(folder: &Path, info: &UpdateInfo) -> Result<File, &'static str> 
     Ok(file)
 }
 
+/// 先核对公开发布列表，避免 SDK 跳过损坏的索引后误报无更新。
+fn check_github(manager: &UpdateManager, prerelease: bool) -> CheckResult {
+    let options = velopack::HttpOptions {
+        TimeoutMilliseconds: 30_000,
+        ..Default::default()
+    };
+    let body = velopack::download::download_url_as_string(RELEASES, Some(&options))
+        .map_err(|_| RELEASE_ERROR)?;
+    let releases: Vec<Value> = serde_json::from_str(&body).map_err(|_| RELEASE_ERROR)?;
+    check_releases(manager, prerelease, &releases)
+}
+
+/// 按版本号选择当前通道的最高版本。只有确实存在新版时才请求更新索引。
+fn check_releases(manager: &UpdateManager, prerelease: bool, releases: &[Value]) -> CheckResult {
+    let current = manager.get_current_version();
+    let mut latest = current.clone();
+    for release in releases {
+        if release["draft"] == true || (!prerelease && release["prerelease"] == true) {
+            continue;
+        }
+        let tag = release["tag_name"].as_str().ok_or(RELEASE_ERROR)?;
+        if let Some(version) = tag
+            .strip_prefix('v')
+            .and_then(|s| semver::Version::parse(s).ok())
+            && (prerelease || version.pre.is_empty())
+        {
+            latest = latest.max(version);
+        }
+    }
+    if latest == current {
+        return Ok(None);
+    }
+    let info = check_feed(manager, prerelease)?.ok_or(INDEX_ERROR)?;
+    if info.TargetFullRelease.Version != latest.to_string() {
+        return Err(INDEX_ERROR);
+    }
+    Ok(Some(info))
+}
+
 /// 只接受约定名称、产品标识与摘要均匹配的完整发行包。
 fn check_feed(manager: &UpdateManager, prerelease: bool) -> CheckResult {
-    let UpdateCheck::UpdateAvailable(mut info) = manager
-        .check_for_updates()
-        .map_err(|_| "无法检查发布页，请检查网络并稍后重试。")?
-    else {
-        return Ok(None);
+    let mut info = match manager.check_for_updates().map_err(|_| INDEX_ERROR)? {
+        UpdateCheck::RemoteIsEmpty => return Err(INDEX_ERROR),
+        UpdateCheck::NoUpdateAvailable => return Ok(None),
+        UpdateCheck::UpdateAvailable(info) => info,
     };
     let asset = &info.TargetFullRelease;
     if manager.get_app_id() != APP_ID
@@ -423,6 +471,60 @@ mod tests {
                 assert!(updates.candidate.is_none());
             }
         }
+    }
+
+    /// 索引不可用时清除上一轮候选，只有有效且没有新版的索引才报告无更新。
+    #[test]
+    fn unavailable_index_is_not_an_up_to_date_result() {
+        let dir = fixture(APP_ID, true);
+        let mut updates = local_updates(dir.path(), "8.0.0");
+        updates.check(false).unwrap();
+        settle(&mut updates);
+        assert!(updates.candidate.is_some());
+        let file = dir.path().join("releases.win.json");
+        let valid = fs::read_to_string(&file).unwrap();
+        for invalid in [r#"{"Assets":[]}"#, "{", r#"{"Assets":[{"Type":"Delta"}]}"#] {
+            fs::write(&file, invalid).unwrap();
+            updates.check(false).unwrap();
+            settle(&mut updates);
+            assert_eq!(updates.view["phase"], "failed");
+            assert_eq!(updates.view["error"]["code"], "check_failed");
+            assert!(updates.view["components"]["gui"]["candidate"].is_null());
+            assert!(updates.candidate.is_none());
+        }
+        fs::write(&file, valid.replace("8.0.0", env!("CARGO_PKG_VERSION"))).unwrap();
+        updates.check(false).unwrap();
+        settle(&mut updates);
+        assert_eq!(updates.view["phase"], "available");
+        assert!(updates.view["error"].is_null());
+        assert!(updates.candidate.is_none());
+    }
+
+    /// 旧索引不能掩盖新版索引异常，也不能把预发布或草稿当作正式版。
+    #[test]
+    fn check_release_requires_the_announced_version() {
+        let dir = fixture(APP_ID, true);
+        let updates = local_updates(dir.path(), "8.0.0");
+        let manager = updates.manager(false).unwrap();
+        let releases = json!([
+            {"tag_name":"v9.0.0","draft":true,"prerelease":false},
+            {"tag_name":"v8.1.0-rc.1","draft":false,"prerelease":true},
+            {"tag_name":"v8.0.0","draft":false,"prerelease":false},
+            {"tag_name":"v4.0.0","draft":false,"prerelease":false}
+        ]);
+        let list = releases.as_array().unwrap();
+        assert!(check_releases(&manager, false, list).unwrap().is_some());
+        assert!(check_releases(&manager, true, list).is_err());
+        assert!(
+            check_releases(&manager, false, &list[3..])
+                .unwrap()
+                .is_none()
+        );
+        assert!(check_releases(&manager, false, &[]).unwrap().is_none());
+        let newer = json!({"tag_name":"v8.2.0","draft":false,"prerelease":false});
+        assert!(check_releases(&manager, false, std::slice::from_ref(&newer)).is_err());
+        let updates = local_updates(dir.path(), "4.0.0");
+        assert!(check_releases(&updates.manager(false).unwrap(), false, &[newer]).is_err());
     }
 
     /// 使用两个独立安装目录验证下载、取消、缓存损坏和失效确认。
