@@ -225,6 +225,68 @@ fn retention_only_touches_managed_files() {
     assert!(shots.join("my-photo.jpg").is_file());
 }
 
+/// 启动失败必须写入日志并返回非零状态，不能发出外部程序成功事件。
+#[test]
+fn reports_failed_external_actions_and_keeps_watching() {
+    for event in ["on_end", "on_timeout", "on_wait_timeout"] {
+        let (dir, mut cmd) = sandbox();
+        let monitor = if event == "on_wait_timeout" {
+            serde_json::json!({"target":"2rpm-missing-fixture.exe","common":{"max_wait":0}})
+        } else {
+            serde_json::json!({"mode":"launch","target":std::env::var("SystemRoot").unwrap() + r"\System32\ping.exe",
+                "launch":{"args":"127.0.0.1 -n 2"},
+                "common":{"timeout_interval":0.3,"loop_interval":0.05,"timeout_threshold":1}})
+        };
+        let path = dir.path().join("action.yaml");
+        let config = serde_json::json!({"monitor":monitor,"external":{(event):"program:missing-secret.exe"}});
+        fs::write(&path, config.to_string()).unwrap();
+        let result = cmd.arg(path).output().unwrap();
+        assert_eq!(result.status.code(), Some(1), "{event}");
+        let file = fs::read_dir(dir.path().join("logs"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let log = fs::read_to_string(file).unwrap();
+        let output = String::from_utf8_lossy(&result.stdout);
+        for text in [log.as_str(), output.as_ref()] {
+            assert!(
+                text.contains(&format!("外部动作 {event} 启动失败")),
+                "{text}"
+            );
+            assert!(!text.contains("on_external") && !text.contains("missing-secret"));
+            if event == "on_timeout" {
+                assert!(text.contains("on_end"), "{text}");
+            }
+        }
+    }
+}
+
+/// 外部脚本使用自己的目录和空参数启动，不能继承监视目标的命令行。
+#[test]
+fn launches_external_python_script() {
+    let (dir, mut cmd) = sandbox();
+    let script = dir.path().join("外部 测试.py");
+    fs::write(
+        &script,
+        "import sys\nfrom pathlib import Path\nPath('args.txt').write_text(str(len(sys.argv)))\n",
+    )
+    .unwrap();
+    let config = serde_json::json!({"monitor":{"mode":"launch","target":std::env::var("SystemRoot").unwrap() + r"\System32\cmd.exe",
+        "launch":{"args":"/d /c exit 0"},"common":{"loop_interval":"0.02s"}},
+        "external":{"on_end":r".\外部 测试.py"}});
+    let path = dir.path().join("action.yaml");
+    fs::write(&path, config.to_string()).unwrap();
+    let result = cmd.arg(path).output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stdout).contains("on_external"));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("args.txt")).unwrap(),
+        "1"
+    );
+}
+
 /// launch 启动短命系统程序，等待退出并写出真实事件日志。
 #[test]
 fn launch_records_end_without_network() {

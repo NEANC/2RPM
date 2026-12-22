@@ -107,7 +107,13 @@ pub fn run(config: &Value, dir: &Path, root: &Path) -> Result<(), String> {
         }
     };
     record("开始监视");
+    let mut actions = Ok(());
     let result = rpm_monitor::run(config, dir, |event, variables| {
+        if event == "external_error" {
+            record(variables.as_str().unwrap());
+            actions = Err("外部动作启动失败，请检查日志".to_owned());
+            return;
+        }
         record(event);
         let template = &config["push"]["templates"][event];
         if template["enable"] != true
@@ -140,6 +146,7 @@ pub fn run(config: &Value, dir: &Path, root: &Path) -> Result<(), String> {
             record("通知发送成功");
         }
     });
+    let result = result.and(actions);
     record(if result.is_ok() {
         "监视结束"
     } else {

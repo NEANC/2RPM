@@ -52,7 +52,7 @@ pub fn run(
         0
     };
     let mut child = if settings.mode == "launch" && !task_target {
-        Some(launch(&target, &settings)?)
+        Some(launch(&target, &settings.args, settings.cwd.as_deref())?)
     } else {
         None
     };
@@ -75,7 +75,14 @@ pub fn run(
                         .unwrap_or(&target)
                         .to_owned();
                     emit("on_end", vars(&name, pid, elapsed(began)));
-                    perform(&settings.on_end, "on_end", &name, pid, &mut emit);
+                    perform(
+                        &settings.on_end,
+                        config_dir,
+                        "on_end",
+                        &name,
+                        pid,
+                        &mut emit,
+                    );
                     return Ok(());
                 }
                 None => {
@@ -119,6 +126,7 @@ pub fn run(
                     emit("on_wait_timeout", wait_vars(&target, began.elapsed()));
                     perform(
                         &settings.on_wait_timeout,
+                        config_dir,
                         "on_wait_timeout",
                         &target,
                         0,
@@ -136,7 +144,14 @@ pub fn run(
                     let (pid, name, identity, started, _, _) = &active[index];
                     if !alive.contains(&(*pid, *identity)) {
                         emit("on_end", vars(name, *pid, elapsed(*started)));
-                        perform(&settings.on_end, "on_end", name, *pid, &mut emit);
+                        perform(
+                            &settings.on_end,
+                            config_dir,
+                            "on_end",
+                            name,
+                            *pid,
+                            &mut emit,
+                        );
                         active.remove(index);
                     } else {
                         index += 1;
@@ -158,7 +173,14 @@ pub fn run(
                 emit("on_timeout", vars(name, *pid, started.elapsed()));
                 if !settings.on_timeout.is_empty()
                     && *timeout_count % settings.threshold == 0
-                    && perform(&settings.on_timeout, "on_timeout", name, *pid, &mut emit)
+                    && perform(
+                        &settings.on_timeout,
+                        config_dir,
+                        "on_timeout",
+                        name,
+                        *pid,
+                        &mut emit,
+                    )
                 {
                     active.remove(index);
                     if child.is_some() {
@@ -248,9 +270,9 @@ fn settings(config: &Value, config_dir: &Path) -> Result<Settings, String> {
             .unwrap_or("")
             .to_owned(),
         cwd,
-        on_end: ext(external, "on_end"),
-        on_timeout: ext(external, "on_timeout"),
-        on_wait_timeout: ext(external, "on_wait_timeout"),
+        on_end: ext(external, "on_end")?,
+        on_timeout: ext(external, "on_timeout")?,
+        on_wait_timeout: ext(external, "on_wait_timeout")?,
     })
 }
 
@@ -290,12 +312,12 @@ fn duration(value: Option<&Value>, default: f64) -> Result<Duration, String> {
 }
 
 /// 读取可选的外部动作配置。
-fn ext(external: Option<&serde_json::Map<String, Value>>, key: &str) -> String {
-    external
-        .and_then(|m| m.get(key))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned()
+fn ext(external: Option<&serde_json::Map<String, Value>>, key: &str) -> Result<String, String> {
+    match external.and_then(|m| m.get(key)) {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(value)) => Ok(value.trim().to_owned()),
+        _ => Err(format!("external.{key} 必须为文本或空值")),
+    }
 }
 
 /// 将显式相对文件路径解析为基于配置目录的路径。
@@ -429,16 +451,12 @@ fn normalize_rooted_path(path: &str) -> Result<String, String> {
 }
 
 /// 使用参数数组启动目标并关闭 shell 展开。
-fn launch(target: &str, settings: &Settings) -> Result<Child, String> {
-    let extension = Path::new(target)
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+fn launch(target: &str, args: &str, cwd: Option<&Path>) -> Result<Child, String> {
+    let extension = windows_extension(target);
     let mut command = match extension.as_str() {
         "exe" => {
             let mut command = Command::new(target);
-            append_raw_arg(&mut command, &settings.args);
+            append_raw_arg(&mut command, args);
             command
         }
         "bat" | "cmd" => {
@@ -448,10 +466,10 @@ fn launch(target: &str, settings: &Settings) -> Result<Child, String> {
             } else {
                 target
             };
-            let command_line = if settings.args.trim().is_empty() {
+            let command_line = if args.trim().is_empty() {
                 format!(" \"\"{batch_path}\"\"")
             } else {
-                format!(" \"\"{batch_path}\" {}\"", settings.args)
+                format!(" \"\"{batch_path}\" {args}\"")
             };
             command.args(["/d", "/v:off", "/c"]);
             append_raw_arg(&mut command, &command_line);
@@ -465,10 +483,10 @@ fn launch(target: &str, settings: &Settings) -> Result<Child, String> {
                 .unwrap_or(system_executable("WindowsPowerShell/v1.0/powershell.exe")?);
             let mut command = Command::new(executable);
             let quoted_target = target.replace('\'', "''");
-            let command_body = if settings.args.trim().is_empty() {
+            let command_body = if args.trim().is_empty() {
                 format!("& '{quoted_target}'")
             } else {
-                format!("& '{quoted_target}' {}", settings.args)
+                format!("& '{quoted_target}' {args}")
             };
             command.args(["-NoProfile", "-Command"]).arg(command_body);
             command
@@ -483,15 +501,13 @@ fn launch(target: &str, settings: &Settings) -> Result<Child, String> {
                 command
             };
             command.arg(target);
-            append_raw_arg(&mut command, &settings.args);
+            append_raw_arg(&mut command, args);
             command
         }
-        _ => return Err(format!("不支持的启动扩展名: .{extension}")),
+        _ => return Err("不支持的程序扩展名".into()),
     };
-    if let Some(cwd) = &settings.cwd {
-        command.current_dir(cwd);
-    } else if let Some(parent) = Path::new(target).parent() {
-        command.current_dir(parent);
+    if let Some(dir) = cwd.or_else(|| Path::new(target).parent()) {
+        command.current_dir(dir);
     }
     command.spawn().map_err(|e| format!("启动目标失败: {e}"))
 }
@@ -602,11 +618,11 @@ fn find_active_processes(
 
 /// 确认完整任务路径可由 Windows 任务计划程序查询。
 fn ensure_task(task: &str) -> Result<(), String> {
-    let status = Command::new(system_executable("schtasks.exe")?)
+    let output = Command::new(system_executable("schtasks.exe")?)
         .args(["/query", "/tn", task])
-        .status()
+        .output()
         .map_err(|e| format!("查询计划任务失败: {e}"))?;
-    if status.success() {
+    if output.status.success() {
         Ok(())
     } else {
         Err(format!("计划任务不存在或不可访问: {task}"))
@@ -907,9 +923,31 @@ fn trigger_task(task: &str) -> Result<(), String> {
     Err(format!("启动计划任务失败: {task} {detail}"))
 }
 
-/// 执行配置的外部程序或显式计划任务。
+/// 外部程序按配置目录解析，不继承监视目标的启动参数和工作目录。
+fn start_action(action: &str, config_dir: &Path) -> Result<String, String> {
+    let task = action.strip_prefix("task:");
+    let program = action.strip_prefix("program:");
+    let value = task.or(program).unwrap_or(action).trim();
+    let path = config_dir.join(value);
+    if task.is_none() && path.is_file() {
+        let target = path.to_string_lossy();
+        launch(&target, "", None)?;
+        return Ok(target.into_owned());
+    }
+    if program.is_some() || (task.is_none() && Path::new(value).is_absolute()) {
+        return Err("程序文件不存在或无法访问".into());
+    }
+    if task.is_none() && ensure_task(value).is_err() {
+        return Err("找不到程序文件或可访问的计划任务".into());
+    }
+    trigger_task(value).map_err(|_| "计划任务不存在或无法启动")?;
+    Ok(value.to_owned())
+}
+
+/// 只有成功启动时才发送外部事件并允许解除超时监视。
 fn perform(
     action: &str,
+    config_dir: &Path,
     event: &str,
     name: &str,
     pid: i32,
@@ -918,41 +956,19 @@ fn perform(
     if action.is_empty() {
         return false;
     }
-    let explicit = action
-        .strip_prefix("task:")
-        .map(|v| ("task", v.trim()))
-        .or_else(|| {
-            action
-                .strip_prefix("program:")
-                .map(|v| ("program", v.trim()))
-        });
-    let inferred = if explicit.is_none() {
-        let candidate = action.trim();
-        if Path::new(candidate).is_file() {
-            Some(("program", candidate))
-        } else if ensure_task(candidate).is_ok() {
-            Some(("task", candidate))
-        } else {
-            None
+    match start_action(action, config_dir) {
+        Ok(value) => {
+            emit("on_external", external_vars(&value, event, name, pid));
+            true
         }
-    } else {
-        None
-    };
-    let Some((kind, value)) = explicit.or(inferred) else {
-        return false;
-    };
-    let result = if kind == "task" {
-        trigger_task(value).is_ok()
-    } else {
-        if !Path::new(value).is_file() {
-            return false;
+        Err(reason) => {
+            emit(
+                "external_error",
+                json!(format!("外部动作 {event} 启动失败，{reason}")),
+            );
+            false
         }
-        Command::new(value).spawn().is_ok()
-    };
-    if result {
-        emit("on_external", external_vars(value, event, name, pid));
     }
-    result
 }
 
 /// 校验和界面预览复用实际事件的变量构造方式和字段类型。
@@ -1191,11 +1207,15 @@ mod tests {
             json!({"monitor":{"target":target, "mode":"launch","launch":{"args":"/d /c exit 42"}}});
         let parsed = settings(&cfg, Path::new(".")).unwrap();
         assert_eq!(
-            launch(target.to_str().unwrap(), &parsed)
-                .unwrap()
-                .wait()
-                .unwrap()
-                .code(),
+            launch(
+                target.to_str().unwrap(),
+                &parsed.args,
+                parsed.cwd.as_deref()
+            )
+            .unwrap()
+            .wait()
+            .unwrap()
+            .code(),
             Some(42)
         );
     }
@@ -1222,13 +1242,26 @@ mod tests {
         .unwrap();
         let config = json!({"monitor":{"mode":"launch","target":target.to_string_lossy()}});
         let parsed = settings(&config, &directory).unwrap();
-        let result = launch(target.to_str().unwrap(), &parsed)
-            .unwrap()
-            .wait()
-            .unwrap();
+        let result = launch(
+            target.to_str().unwrap(),
+            &parsed.args,
+            parsed.cwd.as_deref(),
+        )
+        .unwrap()
+        .wait()
+        .unwrap();
         assert!(result.success());
         assert!(marker.is_file());
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// 只有空值和空文本可省略外部动作，错误类型不能被当作未配置。
+    #[test]
+    fn validates_external_action_types() {
+        for (action, valid) in [(Value::Null, true), (json!(" "), true), (json!(42), false)] {
+            let config = json!({"monitor":{"target":"worker.exe"}, "external":{"on_end":action}});
+            assert_eq!(validate(&config, Path::new(".")).is_ok(), valid);
+        }
     }
 
     /// 验证外部程序通过绝对系统路径启动并发出成功事件。
@@ -1239,6 +1272,7 @@ mod tests {
         let mut events = Vec::new();
         assert!(perform(
             &format!("program:{}", program.display()),
+            Path::new("."),
             "on_timeout",
             "worker.exe",
             42,
