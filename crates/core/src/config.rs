@@ -17,10 +17,26 @@ pub const EVENTS: [&str; 4] = ["on_end", "on_timeout", "on_wait_timeout", "on_ex
 /// 路径相对于可执行文件解析，保留拖放时传入的绝对路径。
 pub fn config_path(root: &Path, name: &str) -> PathBuf {
     let mut path = root.join(name);
-    if !path.extension().is_some_and(|e| e == "yaml" || e == "yml") {
+    if !path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml"))
+    {
         path.as_mut_os_string().push(".yaml");
     }
     path
+}
+
+/// 显式指定的 YAML 扩展名应原样保留，只有省略时才补全。
+#[test]
+fn accepts_mixed_case_yaml_extensions() {
+    let root = std::env::temp_dir();
+    let absolute = root.join("配置.Yml");
+    assert_eq!(config_path(&root, "配置.YAML"), root.join("配置.YAML"));
+    assert_eq!(
+        config_path(&root.join("other"), absolute.to_str().unwrap()),
+        absolute
+    );
+    assert_eq!(config_path(&root, "配置"), root.join("配置.yaml"));
 }
 
 /// 初次启动只创建新文件，不覆盖并发写入或指向其他文档的链接。
