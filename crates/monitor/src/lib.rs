@@ -701,7 +701,7 @@ fn find_task_processes(
         .collect::<Result<String, _>>()
         .map_err(|_| "计划任务启动事件编码错误")?;
     let task_key = task.replace('/', "\\").to_lowercase();
-    let mut events = event_blocks(&xml)
+    let events = event_blocks(&xml)
         .into_iter()
         .filter_map(|event| {
             let record = parse_event_record_id(event)?;
@@ -721,50 +721,33 @@ fn find_task_processes(
             Some((event_time, pid, path))
         })
         .collect::<Vec<_>>();
-    events.sort_by(|a, b| b.0.total_cmp(&a.0));
     if events.is_empty() {
         return Ok(Vec::new());
     }
     let mut system = System::new();
     system.refresh_processes(ProcessesToUpdate::All, true);
     let first_match = first_valid_task_process(events, |event_time, pid, path| {
-        if let Some(process) = system
-            .processes()
-            .values()
-            .find(|p| p.pid().as_u32() == pid)
+        let process = system.process(sysinfo::Pid::from_u32(pid))?;
+        if normalize_windows_path(&process.exe()?.to_string_lossy()) != normalize_windows_path(path)
+            || (process_creation_unix(pid, process.start_time()) - event_time).abs() > 1.0
         {
-            let Some(executable) = process.exe() else {
-                return None;
-            };
-            if normalize_windows_path(&executable.to_string_lossy())
-                != normalize_windows_path(&path)
-            {
-                return None;
-            }
-            if (process_creation_unix(process.pid().as_u32(), process.start_time()) - event_time)
-                .abs()
-                > 1.0
-            {
-                return None;
-            }
-            let identity = process_identity(pid, process.start_time());
-            Some((
-                pid as i32,
-                process.name().to_string_lossy().into_owned(),
-                identity,
-            ))
-        } else {
-            None
+            return None;
         }
+        Some((
+            pid as i32,
+            process.name().to_string_lossy().into_owned(),
+            process_identity(pid, process.start_time()),
+        ))
     });
     Ok(first_match.into_iter().collect())
 }
 
-/// 按事件顺序返回首个仍有效的计划任务实例。
+/// 按启动时间从新到旧选择首个仍有效的实例，时间相同则沿用日志返回顺序。
 fn first_valid_task_process(
-    events: Vec<(f64, u32, String)>,
+    mut events: Vec<(f64, u32, String)>,
     mut validate: impl FnMut(f64, u32, &str) -> Option<(i32, String, u64)>,
 ) -> Option<(i32, String, u64)> {
+    events.sort_by(|a, b| b.0.total_cmp(&a.0));
     events
         .into_iter()
         .find_map(|(event_time, pid, path)| validate(event_time, pid, &path))
@@ -1146,8 +1129,8 @@ mod tests {
     #[test]
     fn selects_newest_valid_task_instance() {
         let events = vec![
-            (30.0, 30, "new.exe".to_owned()),
             (20.0, 20, "older.exe".to_owned()),
+            (30.0, 30, "new.exe".to_owned()),
         ];
         assert_eq!(
             first_valid_task_process(events.clone(), |_, pid, path| {
