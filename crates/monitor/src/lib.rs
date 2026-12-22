@@ -5,7 +5,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::thread;
 use std::time::{Duration, Instant};
-use sysinfo::{ProcessesToUpdate, System};
+#[cfg(windows)]
+mod process;
+#[cfg(windows)]
+use process::{ProcessPoll, find_processes, process_at_path};
+#[cfg(not(windows))]
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 #[derive(Clone, Debug)]
 struct Settings {
@@ -93,10 +98,28 @@ pub fn run(
                     }
                 }
             }
+        } else if !active.is_empty() {
+            // 首次匹配后只检查已绑定的实例，后启动的同名进程不加入本轮监视。
+            let mut poll = ProcessPoll::default();
+            let mut index = 0;
+            while index < active.len() {
+                let (pid, name, identity, started, _, _) = &active[index];
+                if poll.is_running(*pid as u32, name, *identity)? {
+                    index += 1;
+                } else {
+                    finish(
+                        &settings,
+                        config_dir,
+                        name,
+                        *pid,
+                        started.elapsed(),
+                        &mut emit,
+                    );
+                    active.remove(index);
+                }
+            }
         } else {
-            let found = if task_target && !active.is_empty() {
-                find_active_processes(&active)
-            } else if task_target {
+            let found = if task_target {
                 let lookback = config
                     .get("monitor")
                     .and_then(|m| m.get("watch"))
@@ -113,59 +136,30 @@ pub fn run(
                     None => Vec::new(),
                 }
             } else {
-                find_processes(&target)
+                find_processes(&target)?
             };
-            if active.is_empty() && !initial_batch_captured {
-                if !found.is_empty() {
-                    initial_batch_captured = true;
-                    let now = Instant::now();
-                    active.extend(found.into_iter().map(|(pid, name, identity)| {
-                        let started = if task_target {
-                            process_started(identity, now_unix(), now)
-                        } else {
-                            now
-                        };
-                        (pid, name, identity, started, now, 0)
-                    }));
-                } else if began.elapsed() >= settings.max_wait {
-                    emit("on_wait_timeout", wait_vars(&target, began.elapsed()));
-                    perform(
-                        &settings.on_wait_timeout,
-                        config_dir,
-                        "on_wait_timeout",
-                        &target,
-                        0,
-                        &mut emit,
-                    );
-                    return Err(format!("等待目标超时: {target}"));
-                }
-            } else if !active.is_empty() {
-                let alive = found
-                    .iter()
-                    .map(|(pid, _, identity)| (*pid, *identity))
-                    .collect::<std::collections::HashSet<_>>();
-                let mut index = 0;
-                while index < active.len() {
-                    let (pid, name, identity, started, _, _) = &active[index];
-                    if !alive.contains(&(*pid, *identity)) {
-                        finish(
-                            &settings,
-                            config_dir,
-                            name,
-                            *pid,
-                            started.elapsed(),
-                            &mut emit,
-                        );
-                        active.remove(index);
+            if !found.is_empty() {
+                initial_batch_captured = true;
+                let now = Instant::now();
+                active.extend(found.into_iter().map(|(pid, name, identity)| {
+                    let started = if task_target {
+                        process_started(identity, now_unix(), now)
                     } else {
-                        index += 1;
-                    }
-                }
-                if active.is_empty() {
-                    return Ok(());
-                }
-            } else if initial_batch_captured {
-                return Ok(());
+                        now
+                    };
+                    (pid, name, identity, started, now, 0)
+                }));
+            } else if began.elapsed() >= settings.max_wait {
+                emit("on_wait_timeout", wait_vars(&target, began.elapsed()));
+                perform(
+                    &settings.on_wait_timeout,
+                    config_dir,
+                    "on_wait_timeout",
+                    &target,
+                    0,
+                    &mut emit,
+                );
+                return Err(format!("等待目标超时: {target}"));
             }
         }
         let mut index = 0;
@@ -565,58 +559,71 @@ fn system_executable(name: &str) -> Result<PathBuf, String> {
     Ok(system_directory()?.join(name))
 }
 
-/// 按完整进程名或路径忽略大小写匹配，并读取创建时间身份。
-fn find_processes(target: &str) -> Vec<(i32, String, u64)> {
-    let path_target =
-        target.contains('\\') || target.contains('/') || target.as_bytes().get(1) == Some(&b':');
-    let normalized_target = normalize_windows_path(target);
+/// 非 Windows 平台只在查找完整路径时请求可执行文件信息。
+#[cfg(not(windows))]
+fn find_processes(target: &str) -> Result<Vec<(i32, String, u64)>, String> {
+    let target = normalize_windows_path(target);
+    let path_target = target.contains('\\');
+    let mut kind = ProcessRefreshKind::nothing();
+    if path_target {
+        kind = kind.with_exe(UpdateKind::OnlyIfNotSet);
+    }
     let mut system = System::new();
-    system.refresh_processes(ProcessesToUpdate::All, true);
-    system
+    system.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
+    Ok(system
         .processes()
         .values()
         .filter_map(|p| {
-            let name = p.name().to_string_lossy().into_owned();
+            let name = p.name().to_string_lossy();
             let matches = if path_target {
-                p.exe().is_some_and(|path| {
-                    normalize_windows_path(&path.to_string_lossy()) == normalized_target
-                })
+                normalize_windows_path(&p.exe()?.to_string_lossy()) == target
             } else {
-                name.to_lowercase() == normalized_target
+                name.to_lowercase() == target
             };
-            matches.then(|| {
-                let pid = p.pid().as_u32();
-                (pid as i32, name, process_identity(pid, p.start_time()))
-            })
+            matches.then(|| (p.pid().as_u32() as i32, name.into_owned(), p.start_time()))
         })
-        .collect()
+        .collect())
 }
 
-/// 按固定的 PID 和创建身份检查活动任务进程，不依赖进程名匹配。
-fn find_active_processes(
-    active: &[(i32, String, u64, Instant, Instant, u64)],
-) -> Vec<(i32, String, u64)> {
-    let identities = active
-        .iter()
-        .map(|(pid, _, identity, _, _, _)| (*pid, *identity))
-        .collect::<std::collections::HashSet<_>>();
+/// 非 Windows 平台按指定 PID 获取路径和创建时间。
+#[cfg(not(windows))]
+fn process_at_path(pid: u32, path: &str) -> Option<(String, u64)> {
+    let pid = Pid::from_u32(pid);
     let mut system = System::new();
-    system.refresh_processes(ProcessesToUpdate::All, true);
-    system
-        .processes()
-        .values()
-        .filter_map(|process| {
-            let pid = process.pid().as_u32();
-            let identity = process_identity(pid, process.start_time());
-            identities.contains(&(pid as i32, identity)).then(|| {
-                (
-                    pid as i32,
-                    process.name().to_string_lossy().into_owned(),
-                    identity,
-                )
-            })
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet),
+    );
+    let process = system.process(pid)?;
+    (normalize_windows_path(&process.exe()?.to_string_lossy()) == normalize_windows_path(path))
+        .then(|| {
+            (
+                process.name().to_string_lossy().into_owned(),
+                process.start_time(),
+            )
         })
-        .collect()
+}
+
+#[cfg(not(windows))]
+#[derive(Default)]
+struct ProcessPoll(System);
+
+#[cfg(not(windows))]
+impl ProcessPoll {
+    /// 非 Windows 平台只刷新已绑定的进程。
+    fn is_running(&mut self, pid: u32, _: &str, identity: u64) -> Result<bool, String> {
+        let pid = Pid::from_u32(pid);
+        self.0.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[pid]),
+            true,
+            ProcessRefreshKind::nothing(),
+        );
+        Ok(self
+            .0
+            .process(pid)
+            .is_some_and(|p| p.start_time() == identity))
+    }
 }
 
 /// 确认完整任务路径可由 Windows 任务计划程序查询。
@@ -717,28 +724,15 @@ fn find_task_process(
     let xml = char::decode_utf16(units)
         .collect::<Result<String, _>>()
         .map_err(|_| "计划任务启动事件编码错误")?;
-    let mut system = System::new();
     Ok(select_task_process(
         &xml,
         task,
         boundary,
         lookback_minutes,
         |event_time, pid, path| {
-            if system.processes().is_empty() {
-                system.refresh_processes(ProcessesToUpdate::All, true);
-            }
-            let process = system.process(sysinfo::Pid::from_u32(pid))?;
-            if normalize_windows_path(&process.exe()?.to_string_lossy())
-                != normalize_windows_path(path)
-                || (process_creation_unix(pid, process.start_time()) - event_time).abs() > 1.0
-            {
-                return None;
-            }
-            Some((
-                pid as i32,
-                process.name().to_string_lossy().into_owned(),
-                process_identity(pid, process.start_time()),
-            ))
+            let (name, identity) = process_at_path(pid, path)?;
+            ((process_creation_unix(identity) - event_time).abs() <= 1.0)
+                .then_some((pid as i32, name, identity))
         },
     ))
 }
@@ -810,13 +804,18 @@ fn select_task_process(
     None
 }
 
-/// 根据进程创建时间计算监视起点。
-fn process_started(identity: u64, now_unix: f64, now: Instant) -> Instant {
-    let created = if identity > 116_444_736_000_000_000 {
+/// 将 Windows FILETIME 或 Unix 秒统一为事件时间。
+fn process_creation_unix(identity: u64) -> f64 {
+    if identity > 116_444_736_000_000_000 {
         (identity - 116_444_736_000_000_000) as f64 / 10_000_000.0
     } else {
         identity as f64
-    };
+    }
+}
+
+/// 根据进程创建时间计算监视起点。
+fn process_started(identity: u64, now_unix: f64, now: Instant) -> Instant {
+    let created = process_creation_unix(identity);
     now.checked_sub(Duration::from_secs_f64((now_unix - created).max(0.0)))
         .unwrap_or(now)
 }
@@ -910,54 +909,6 @@ fn normalize_windows_path(path: &str) -> String {
     path.replace('/', "\\")
         .trim_end_matches('\\')
         .to_lowercase()
-}
-
-/// 读取进程的高精度创建身份，无法读取时返回 sysinfo 提供的时间值。
-#[cfg(windows)]
-fn process_identity(pid: u32, fallback: u64) -> u64 {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{
-        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle.is_null() {
-            return fallback;
-        }
-        let mut creation = std::mem::zeroed();
-        let mut exit = std::mem::zeroed();
-        let mut kernel = std::mem::zeroed();
-        let mut user = std::mem::zeroed();
-        let read = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user);
-        CloseHandle(handle);
-        if read == 0 {
-            fallback
-        } else {
-            ((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64
-        }
-    }
-}
-
-/// 读取进程创建时间并转换为 Unix 秒，供任务事件身份校验。
-#[cfg(windows)]
-fn process_creation_unix(pid: u32, fallback: u64) -> f64 {
-    let filetime = process_identity(pid, fallback);
-    if filetime <= fallback {
-        return fallback as f64;
-    }
-    (filetime as f64 - 116_444_736_000_000_000.0) / 10_000_000.0
-}
-
-/// 在非 Windows 平台使用 sysinfo 的进程创建时间作为身份值。
-#[cfg(not(windows))]
-fn process_identity(_: u32, fallback: u64) -> u64 {
-    fallback
-}
-
-/// 在非 Windows 平台以 sysinfo 创建时间核对任务事件时间。
-#[cfg(not(windows))]
-fn process_creation_unix(_: u32, fallback: u64) -> f64 {
-    fallback as f64
 }
 
 /// 执行任务计划程序，并保留标准错误作为失败原因。
@@ -1154,40 +1105,80 @@ mod tests {
         let pid = std::process::id() as i32;
         assert!(
             find_processes(&name.to_uppercase())
+                .unwrap()
                 .iter()
                 .any(|(id, actual, _)| *id == pid && actual == name)
         );
         assert!(
             !find_processes(&name[1..])
+                .unwrap()
                 .iter()
                 .any(|(id, _, _)| *id == pid)
+        );
+    }
+
+    /// 只对同名进程核对完整路径，保留真实名称并忽略路径大小写和斜杠方向。
+    #[cfg(windows)]
+    #[test]
+    fn matches_only_the_requested_executable_path() {
+        let exe = std::env::current_exe().unwrap();
+        let name = exe.file_name().unwrap().to_str().unwrap();
+        let path = exe.to_str().unwrap().to_uppercase().replace('\\', "/");
+        let pid = std::process::id();
+        let (actual, identity) = process_at_path(pid, &path).unwrap();
+        assert_eq!(actual, name);
+        assert!(identity > 116_444_736_000_000_000);
+        assert!(
+            find_processes(&path)
+                .unwrap()
+                .contains(&(pid as i32, actual, identity))
+        );
+        let wrong = format!(r"C:\other\{name}");
+        assert!(process_at_path(pid, &wrong).is_none());
+        assert!(
+            !find_processes(&wrong)
+                .unwrap()
+                .iter()
+                .any(|p| p.0 == pid as i32)
         );
     }
 
     /// 按 PID 和创建身份复查任务实例，不受进程名称差异影响。
     #[test]
     fn tracks_task_processes_by_pid_and_creation_identity() {
-        let mut system = System::new();
-        system.refresh_processes(ProcessesToUpdate::All, true);
         let pid = std::process::id();
-        let process = system
-            .processes()
-            .values()
-            .find(|process| process.pid().as_u32() == pid)
+        let exe = std::env::current_exe().unwrap();
+        let (_, identity) = process_at_path(pid, exe.to_str().unwrap()).unwrap();
+        let mut poll = ProcessPoll::default();
+        assert!(poll.is_running(pid, "other.exe", identity).unwrap());
+        assert!(!poll.is_running(pid, "other.exe", identity + 1).unwrap());
+    }
+
+    /// 退出码 259 也可能是正常退出，持有子进程句柄时仍须识别结束。
+    #[cfg(windows)]
+    #[test]
+    fn detects_exit_while_child_handle_is_open() {
+        use std::process::Stdio;
+        let exe = system_executable("cmd.exe").unwrap();
+        let mut child = Command::new(&exe)
+            .args(["/d", "/q", "/c", "set /p x= & exit 259"])
+            .stdin(Stdio::piped())
+            .spawn()
             .unwrap();
-        let identity = process_identity(pid, process.start_time());
-        let now = Instant::now();
-        let active = vec![(
-            pid as i32,
-            "other-process-name.exe".to_owned(),
-            identity,
-            now,
-            now,
-            0,
-        )];
-        let found = find_active_processes(&active);
-        assert_eq!(found.len(), 1);
-        assert_eq!((found[0].0, found[0].2), (pid as i32, identity));
+        let pid = child.id();
+        let (_, identity) = process_at_path(pid, exe.to_str().unwrap()).unwrap();
+        assert!(
+            ProcessPoll::default()
+                .is_running(pid, "cmd.exe", identity)
+                .unwrap()
+        );
+        assert_eq!(child.wait().unwrap().code(), Some(259));
+        assert!(
+            !ProcessPoll::default()
+                .is_running(pid, "cmd.exe", identity)
+                .unwrap()
+        );
+        assert!(process_at_path(pid, exe.to_str().unwrap()).is_none());
     }
 
     /// 按事件时间从新到旧选择首个有效实例。
