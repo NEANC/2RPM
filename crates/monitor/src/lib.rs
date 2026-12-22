@@ -693,8 +693,11 @@ fn find_task_processes(
     // wevtutil 默认使用本地代码页，显式读取 UTF-16LE 才能匹配中文任务和路径。
     let units = output
         .stdout
-        .chunks_exact(2)
-        .map(|b| u16::from_le_bytes([b[0], b[1]]));
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(u16::from_le_bytes);
     let xml = char::decode_utf16(units)
         .collect::<Result<String, _>>()
         .map_err(|_| "计划任务启动事件编码错误")?;
