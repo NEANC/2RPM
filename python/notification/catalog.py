@@ -1,5 +1,6 @@
 """统一 CLI、GUI 和发送端的通道字段与历史别名。"""
 import re
+from urllib.parse import urlsplit
 
 
 class NotificationError(Exception):
@@ -115,6 +116,31 @@ def normalize(channel):
     return params
 
 
+def custom_options(params):
+    """校验并归一化自定义请求选项，供离线检查和发送共用。"""
+    method = params.get("method", "post")
+    datatype = params.get("datatype", "json")
+    url = params.get("url")
+    if not isinstance(method, str) or method.lower() not in ("get", "post", "put", "delete"):
+        raise NotificationError("自定义请求方法无效")
+    if not isinstance(datatype, str) or not datatype.strip():
+        raise NotificationError("自定义请求数据类型无效")
+    if not isinstance(url, str) or not url or url != url.strip():
+        raise NotificationError("自定义请求地址无效")
+    if any(char in url for char in "\r\n\t"):
+        raise NotificationError("自定义请求地址无效")
+    try:
+        parsed = urlsplit(url)
+        valid_url = (parsed.scheme.lower() in ("http", "https") and bool(parsed.hostname)
+                     and not any(char.isspace() for char in parsed.netloc))
+        parsed.port
+    except ValueError:
+        valid_url = False
+    if not valid_url:
+        raise NotificationError("自定义请求地址无效")
+    return method.lower(), datatype.lower(), url
+
+
 def validate(channels):
     """只校验配置，不获取令牌或访问推送服务。"""
     if not isinstance(channels, list):
@@ -141,6 +167,8 @@ def validate(channels):
 
             resolve_url(params[ALIASES[provider][0]])
             options_for_send(params)
+        if provider == "custom":
+            custom_options(params)
         if provider == "smtp" and "port" in params:
             port = params["port"]
             if type(port) is not int or not 1 <= port <= 65535:

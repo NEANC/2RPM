@@ -5,7 +5,7 @@ from urllib.parse import quote_plus
 
 from onepush import get_notifier
 
-from .catalog import ALIASES, NotificationError
+from .catalog import ALIASES, NotificationError, custom_options
 from .rendering import build_smtp_message
 from .serverchan import sc_send
 from .transport import TIMEOUT, UnknownDelivery, check_receipt, request
@@ -40,16 +40,14 @@ def _smtp(title, content, params):
 
 def _custom(title, content, params):
     """保留自定义请求的四种方法、原始数据及旧版表单模式。"""
-    method = params.get("method", "post").lower()
-    if method not in ("get", "post", "put", "delete"):
-        raise NotificationError("不支持的自定义请求方法")
+    method, datatype, url = custom_options(params)
     data = params.get("data", {"title": title, "content": content})
-    key = "json" if params.get("datatype", "json").lower() == "json" else "data"
+    key = "json" if datatype == "json" else "data"
     if isinstance(data, str):
         key = "data"
     if method == "get":
         key = "params"
-    return request(method, params["url"], params.get("proxies"), **{key: data})
+    return request(method, url, params.get("proxies"), **{key: data})
 
 
 def _onepush(provider, title, content, params):

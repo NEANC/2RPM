@@ -202,6 +202,13 @@ def test_custom(method, calls):
     assert kw["params" if method == "GET" else "json"] == {"title": "T", "content": IMAGE}
 
 
+def test_custom_form_payload_keeps_legacy_data_mode(calls):
+    """自定义请求保留历史表单载荷模式。"""
+    send({"provider": "custom", "url": "http://localhost/hook", "datatype": "form",
+          "data": {"legacy": "value"}})
+    assert calls[0][0][2]["data"] == {"legacy": "value"}
+
+
 def test_bark_ciphertext(calls):
     """Bark 预制密文和库内加密都不能附加明文。"""
     for extra in ({"ciphertext": "sealed"}, {"cipherkey": "x" * 16, "ciphermethod": "cbc"}):
