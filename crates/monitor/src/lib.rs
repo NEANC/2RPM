@@ -670,13 +670,21 @@ fn find_task_processes(
             "/c:1000",
             "/rd:true",
             "/f:xml",
+            "/uni:true",
         ])
         .output()
         .map_err(|e| format!("查询计划任务启动事件失败: {e}"))?;
     if !output.status.success() {
         return Err("无法查询计划任务启动事件".into());
     }
-    let xml = String::from_utf8_lossy(&output.stdout);
+    // wevtutil 默认使用本地代码页，显式读取 UTF-16LE 才能匹配中文任务和路径。
+    let units = output
+        .stdout
+        .chunks_exact(2)
+        .map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let xml = char::decode_utf16(units)
+        .collect::<Result<String, _>>()
+        .map_err(|_| "计划任务启动事件编码错误")?;
     let task_key = task.replace('/', "\\").to_lowercase();
     let mut events = event_blocks(&xml)
         .into_iter()
@@ -768,9 +776,19 @@ fn parse_event_record_id(xml: &str) -> Option<u64> {
     value.trim().parse().ok()
 }
 
+/// wevtutil 输出的 XML 属性可能使用单引号或双引号。
+fn event_attribute<'a>(tag: &'a str, key: &str) -> Option<&'a str> {
+    let value = tag.split_once(key)?.1;
+    let quote = value.chars().next()?;
+    value
+        .strip_prefix(['\'', '"'])?
+        .split_once(quote)
+        .map(|(text, _)| text)
+}
+
 /// 从事件 SystemTime 解析 Unix 秒时间戳。
 fn parse_event_time_unix(xml: &str) -> Option<f64> {
-    let value = xml.split_once("SystemTime=\"")?.1.split_once('"')?.0;
+    let value = event_attribute(xml, "SystemTime=")?;
     let date_time = value.strip_suffix('Z')?;
     let (date, time) = date_time.split_once('T')?;
     let mut date = date.split('-').map(|part| part.parse::<i64>().ok());
@@ -805,20 +823,23 @@ fn now_unix() -> f64 {
 
 /// 从 XML 事件中读取指定名称的数据字段。
 fn event_data(xml: &str, name: &str) -> Option<String> {
-    let marker = format!("Name=\"{name}\"");
-    let after = xml.split_once(&marker)?.1;
-    let content = after.split_once('>')?.1.split_once("</Data>")?.0;
+    let (_, after) = xml
+        .split("<Data ")
+        .skip(1)
+        .filter_map(|data| data.split_once('>'))
+        .find(|(tag, _)| event_attribute(tag, "Name=") == Some(name))?;
+    let content = after.split_once("</Data>")?.0;
     Some(xml_unescape(content.trim()))
 }
 
 /// 将 Windows XML 常见实体还原为字段文本。
 fn xml_unescape(value: &str) -> String {
     value
-        .replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
+        .replace("&amp;", "&")
 }
 
 /// 规范化 Windows 路径以进行不区分大小写的身份比较。
@@ -1110,6 +1131,25 @@ mod tests {
         );
         assert_eq!(event_data(block, "ProcessID").as_deref(), Some("10"));
         assert_eq!(parse_event_time_unix(block), Some(0.0));
+    }
+
+    /// wevtutil 返回单引号属性，中文路径和 XML 实体不能干扰相邻事件。
+    #[test]
+    fn parses_windows_task_events_with_single_quotes() {
+        let xml = r"<Event xmlns='urn:test'><System><TimeCreated SystemTime='1970-01-01T00:00:01.1250000Z'/><EventRecordID>43</EventRecordID></System><EventData><Data Name='TaskName'>\中文\甲&amp;乙</Data><Data Name='Path'>C:\程序\A&amp;lt;.exe</Data><Data Name='ProcessID'>11</Data></EventData></Event><Event xmlns='urn:test'><EventRecordID>44</EventRecordID></Event>";
+        let blocks = event_blocks(xml);
+        assert_eq!(parse_event_time_unix(blocks[0]), Some(1.125));
+        assert_eq!(
+            event_data(blocks[0], "TaskName").as_deref(),
+            Some(r"\中文\甲&乙")
+        );
+        assert_eq!(
+            event_data(blocks[0], "Path").as_deref(),
+            Some(r"C:\程序\A&lt;.exe")
+        );
+        assert_eq!(event_data(blocks[0], "ProcessID").as_deref(), Some("11"));
+        assert_eq!(parse_event_record_id(blocks[1]), Some(44));
+        assert_eq!(event_data(blocks[1], "ProcessID"), None);
     }
 
     /// 验证原始参数被传给程序，不在 Rust 中重做引号拆分。
