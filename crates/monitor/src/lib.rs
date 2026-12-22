@@ -41,13 +41,11 @@ pub fn run(
     let task_boundary = if task_target {
         ensure_task(&target)?;
         ensure_task_channel_enabled()?;
+        let boundary = task_event_boundary()?;
         if settings.mode == "launch" {
-            let boundary = task_event_boundary()?;
             trigger_task(&target)?;
-            boundary
-        } else {
-            0
         }
+        boundary
     } else {
         0
     };
@@ -74,13 +72,12 @@ pub fn run(
                         .and_then(|v| v.to_str())
                         .unwrap_or(&target)
                         .to_owned();
-                    emit("on_end", vars(&name, pid, elapsed(began)));
-                    perform(
-                        &settings.on_end,
+                    finish(
+                        &settings,
                         config_dir,
-                        "on_end",
                         &name,
                         pid,
+                        began.elapsed(),
                         &mut emit,
                     );
                     return Ok(());
@@ -106,7 +103,15 @@ pub fn run(
                     .and_then(|w| w.get("lookback_minutes"))
                     .and_then(Value::as_u64)
                     .unwrap_or(10);
-                find_task_processes(&target, task_boundary, lookback)?
+                let history = (settings.mode == "watch").then_some(lookback);
+                match find_task_process(&target, task_boundary, history)? {
+                    Some(TaskProcess::Running(process)) => vec![process],
+                    Some(TaskProcess::Ended(pid, name, duration)) => {
+                        finish(&settings, config_dir, &name, pid, duration, &mut emit);
+                        return Ok(());
+                    }
+                    None => Vec::new(),
+                }
             } else {
                 find_processes(&target)
             };
@@ -143,13 +148,12 @@ pub fn run(
                 while index < active.len() {
                     let (pid, name, identity, started, _, _) = &active[index];
                     if !alive.contains(&(*pid, *identity)) {
-                        emit("on_end", vars(name, *pid, elapsed(*started)));
-                        perform(
-                            &settings.on_end,
+                        finish(
+                            &settings,
                             config_dir,
-                            "on_end",
                             name,
                             *pid,
+                            started.elapsed(),
                             &mut emit,
                         );
                         active.remove(index);
@@ -645,6 +649,9 @@ fn task_event_boundary() -> Result<u64, String> {
         return Err("无法读取计划任务操作日志".into());
     }
     let xml = String::from_utf8_lossy(&output.stdout);
+    if xml.trim().is_empty() {
+        return Ok(0);
+    }
     parse_event_record_id(&xml).ok_or_else(|| "计划任务日志未返回有效事件边界".into())
 }
 
@@ -668,17 +675,27 @@ fn ensure_task_channel_enabled() -> Result<(), String> {
     }
 }
 
-/// 在记录号边界之后查找目标任务启动的程序及其当前进程身份。
-fn find_task_processes(
+enum TaskProcess {
+    Running((i32, String, u64)),
+    Ended(i32, String, Duration),
+}
+
+/// 主动启动只查询本轮记录，等待模式另保留历史启动事件以匹配仍存活的进程。
+fn find_task_process(
     task: &str,
     boundary: u64,
-    lookback_minutes: u64,
-) -> Result<Vec<(i32, String, u64)>, String> {
+    lookback_minutes: Option<u64>,
+) -> Result<Option<TaskProcess>, String> {
+    let filter = if lookback_minutes.is_some() {
+        format!("/q:*[System[EventID=129 or (EventID=201 and EventRecordID>{boundary})]]")
+    } else {
+        format!("/q:*[System[(EventID=129 or EventID=201) and EventRecordID>{boundary}]]")
+    };
     let output = Command::new(system_executable("wevtutil.exe")?)
         .args([
             "qe",
             "Microsoft-Windows-TaskScheduler/Operational",
-            "/q:*[System[EventID=129]]",
+            &filter,
             "/c:1000",
             "/rd:true",
             "/f:xml",
@@ -700,57 +717,97 @@ fn find_task_processes(
     let xml = char::decode_utf16(units)
         .collect::<Result<String, _>>()
         .map_err(|_| "计划任务启动事件编码错误")?;
-    let task_key = task.replace('/', "\\").to_lowercase();
-    let events = event_blocks(&xml)
-        .into_iter()
-        .filter_map(|event| {
-            let record = parse_event_record_id(event)?;
-            if record <= boundary {
-                return None;
-            }
-            let event_time = parse_event_time_unix(event)?;
-            if boundary == 0 && now_unix() - event_time > lookback_minutes as f64 * 60.0 {
-                return None;
-            }
-            let task_name = event_data(event, "TaskName")?;
-            if task_name.replace('/', "\\").to_lowercase() != task_key {
-                return None;
-            }
-            let pid = event_data(event, "ProcessID")?.parse::<u32>().ok()?;
-            let path = event_data(event, "Path")?;
-            Some((event_time, pid, path))
-        })
-        .collect::<Vec<_>>();
-    if events.is_empty() {
-        return Ok(Vec::new());
-    }
     let mut system = System::new();
-    system.refresh_processes(ProcessesToUpdate::All, true);
-    let first_match = first_valid_task_process(events, |event_time, pid, path| {
-        let process = system.process(sysinfo::Pid::from_u32(pid))?;
-        if normalize_windows_path(&process.exe()?.to_string_lossy()) != normalize_windows_path(path)
-            || (process_creation_unix(pid, process.start_time()) - event_time).abs() > 1.0
-        {
-            return None;
-        }
-        Some((
-            pid as i32,
-            process.name().to_string_lossy().into_owned(),
-            process_identity(pid, process.start_time()),
-        ))
-    });
-    Ok(first_match.into_iter().collect())
+    Ok(select_task_process(
+        &xml,
+        task,
+        boundary,
+        lookback_minutes,
+        |event_time, pid, path| {
+            if system.processes().is_empty() {
+                system.refresh_processes(ProcessesToUpdate::All, true);
+            }
+            let process = system.process(sysinfo::Pid::from_u32(pid))?;
+            if normalize_windows_path(&process.exe()?.to_string_lossy())
+                != normalize_windows_path(path)
+                || (process_creation_unix(pid, process.start_time()) - event_time).abs() > 1.0
+            {
+                return None;
+            }
+            Some((
+                pid as i32,
+                process.name().to_string_lossy().into_owned(),
+                process_identity(pid, process.start_time()),
+            ))
+        },
+    ))
 }
 
-/// 按启动时间从新到旧选择首个仍有效的实例，时间相同则沿用日志返回顺序。
-fn first_valid_task_process(
-    mut events: Vec<(f64, u32, String)>,
+/// 只配对本轮同任务、同 PID、同路径的启动和完成记录，避免重放历史结束通知。
+fn select_task_process(
+    xml: &str,
+    task: &str,
+    boundary: u64,
+    lookback_minutes: Option<u64>,
     mut validate: impl FnMut(f64, u32, &str) -> Option<(i32, String, u64)>,
-) -> Option<(i32, String, u64)> {
-    events.sort_by(|a, b| b.0.total_cmp(&a.0));
-    events
-        .into_iter()
-        .find_map(|(event_time, pid, path)| validate(event_time, pid, &path))
+) -> Option<TaskProcess> {
+    let task_key = normalize_windows_path(task);
+    let mut starts = Vec::new();
+    let mut ends = Vec::new();
+    for event in event_blocks(xml) {
+        let Some(name) = event_data(event, "TaskName") else {
+            continue;
+        };
+        if normalize_windows_path(&name) != task_key {
+            continue;
+        }
+        let (Some(record), Some(time)) =
+            (parse_event_record_id(event), parse_event_time_unix(event))
+        else {
+            continue;
+        };
+        if event.contains("<EventID>201</EventID>") && record > boundary {
+            if let (Some(pid), Some(path)) = (
+                event_data(event, "EnginePID").and_then(|p| p.parse::<u32>().ok()),
+                event_data(event, "ActionName"),
+            ) {
+                ends.push((record, time, pid, normalize_windows_path(&path)));
+            }
+        } else if event.contains("<EventID>129</EventID>") {
+            if record <= boundary
+                && !lookback_minutes
+                    .is_some_and(|minutes| now_unix() - time <= minutes as f64 * 60.0)
+            {
+                continue;
+            }
+            if let (Some(pid), Some(path)) = (
+                event_data(event, "ProcessID").and_then(|p| p.parse::<u32>().ok()),
+                event_data(event, "Path"),
+            ) {
+                starts.push((record, time, pid, path));
+            }
+        }
+    }
+    starts.sort_by(|a, b| b.1.total_cmp(&a.1));
+    for (record, time, pid, path) in starts {
+        if let Some((_, end, _, _)) = ends.iter().rev().find(|(id, end, engine, action)| {
+            *id > record
+                && *end >= time
+                && *engine == pid
+                && *action == normalize_windows_path(&path)
+        }) {
+            let name = Path::new(&path).file_name()?.to_string_lossy().into_owned();
+            return Some(TaskProcess::Ended(
+                pid as i32,
+                name,
+                Duration::from_secs_f64(end - time),
+            ));
+        }
+        if let Some(process) = validate(time, pid, &path) {
+            return Some(TaskProcess::Running(process));
+        }
+    }
+    None
 }
 
 /// 根据进程创建时间计算监视起点。
@@ -1003,9 +1060,17 @@ fn format_duration(duration: Duration) -> String {
     )
 }
 
-/// 计算从指定时刻开始的已用时长。
-fn elapsed(start: Instant) -> Duration {
-    start.elapsed()
+/// 已退出的短任务和持续跟踪的进程共用结束通知及外部动作。
+fn finish(
+    settings: &Settings,
+    config_dir: &Path,
+    name: &str,
+    pid: i32,
+    duration: Duration,
+    emit: &mut impl FnMut(&str, Value),
+) {
+    emit("on_end", vars(name, pid, duration));
+    perform(&settings.on_end, config_dir, "on_end", name, pid, emit);
 }
 
 #[cfg(test)]
@@ -1128,23 +1193,55 @@ mod tests {
     /// 按事件时间从新到旧选择首个有效实例。
     #[test]
     fn selects_newest_valid_task_instance() {
-        let events = vec![
-            (20.0, 20, "older.exe".to_owned()),
-            (30.0, 30, "new.exe".to_owned()),
-        ];
-        assert_eq!(
-            first_valid_task_process(events.clone(), |_, pid, path| {
+        let xml = r"<Event xmlns='urn:test'><EventID>129</EventID><TimeCreated SystemTime='1970-01-01T00:00:20Z'/><EventRecordID>20</EventRecordID><Data Name='TaskName'>\job</Data><Data Name='Path'>older.exe</Data><Data Name='ProcessID'>20</Data></Event>
+        <Event xmlns='urn:test'><EventID>129</EventID><TimeCreated SystemTime='1970-01-01T00:00:30Z'/><EventRecordID>30</EventRecordID><Data Name='TaskName'>\job</Data><Data Name='Path'>new.exe</Data><Data Name='ProcessID'>30</Data></Event>";
+        assert!(matches!(
+            select_task_process(xml, r"\Job", 0, None, |_, pid, path| {
                 (pid == 20 && path == "older.exe")
                     .then(|| (pid as i32, path.to_owned(), pid as u64))
             }),
-            Some((20, "older.exe".to_owned(), 20))
-        );
-        assert_eq!(
-            first_valid_task_process(events, |_, pid, path| {
+            Some(TaskProcess::Running((20, name, 20))) if name == "older.exe"
+        ));
+        assert!(matches!(
+            select_task_process(xml, r"\job", 0, None, |_, pid, path| {
                 Some((pid as i32, path.to_owned(), pid as u64))
             }),
-            Some((30, "new.exe".to_owned(), 30))
-        );
+            Some(TaskProcess::Running((30, name, 30))) if name == "new.exe"
+        ));
+    }
+
+    /// 真实任务日志按记录号倒序返回，动作结束时的 EnginePID 对应启动时的 ProcessID。
+    #[test]
+    fn recognizes_task_ending_before_first_poll() {
+        let xml = r"<Event xmlns='urn:test'><System><EventID>201</EventID><TimeCreated SystemTime='1970-01-01T00:00:02.125Z'/><EventRecordID>46</EventRecordID></System><EventData><Data Name='TaskName'>\甲&amp;乙</Data><Data Name='ActionName'>C:\程序\Worker.exe</Data><Data Name='EnginePID'>77</Data></EventData></Event>
+        <Event xmlns='urn:test'><System><EventID>129</EventID><TimeCreated SystemTime='1970-01-01T00:00:02Z'/><EventRecordID>42</EventRecordID></System><EventData><Data Name='TaskName'>\甲&amp;乙</Data><Data Name='Path'>C:\程序\worker.exe</Data><Data Name='ProcessID'>77</Data></EventData></Event>";
+        let find = |text: &str, boundary, watch| {
+            select_task_process(text, r"\甲&乙", boundary, watch, |_, _, _| None)
+        };
+        for watch in [None, Some(10)] {
+            assert!(matches!(
+                find(xml, 41, watch),
+                Some(TaskProcess::Ended(77, name, duration))
+                    if name == "worker.exe" && duration == Duration::from_millis(125)
+            ));
+            assert!(find(xml, 42, watch).is_none());
+            assert!(find(xml, 46, watch).is_none());
+        }
+        // 等待开始时仍在运行的实例，可在首次轮询前结束。历史完成事件不能重放。
+        assert!(matches!(
+            find(xml, 43, Some(u64::MAX)),
+            Some(TaskProcess::Ended(77, _, _))
+        ));
+        assert!(find(xml, 46, Some(u64::MAX)).is_none());
+        for different in [
+            xml.replacen("77", "78", 1),
+            xml.replace("Worker.exe", "other.exe"),
+            xml.replacen("甲", "丙", 1),
+            xml.replace(">46<", ">40<"),
+            xml.replace("02.125Z", "01.125Z"),
+        ] {
+            assert!(find(&different, 39, None).is_none());
+        }
     }
 
     /// 验证轮询间隔和阈值配置拒绝无效值。
