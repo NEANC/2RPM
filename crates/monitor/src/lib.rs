@@ -728,39 +728,47 @@ fn find_task_processes(
     }
     let mut system = System::new();
     system.refresh_processes(ProcessesToUpdate::All, true);
-    let mut matches = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for (event_time, pid, path) in events {
+    let first_match = first_valid_task_process(events, |event_time, pid, path| {
         if let Some(process) = system
             .processes()
             .values()
             .find(|p| p.pid().as_u32() == pid)
         {
             let Some(executable) = process.exe() else {
-                continue;
+                return None;
             };
             if normalize_windows_path(&executable.to_string_lossy())
                 != normalize_windows_path(&path)
             {
-                continue;
+                return None;
             }
             if (process_creation_unix(process.pid().as_u32(), process.start_time()) - event_time)
                 .abs()
                 > 1.0
             {
-                continue;
+                return None;
             }
             let identity = process_identity(pid, process.start_time());
-            if seen.insert((pid, identity)) {
-                matches.push((
-                    pid as i32,
-                    process.name().to_string_lossy().into_owned(),
-                    identity,
-                ));
-            }
+            Some((
+                pid as i32,
+                process.name().to_string_lossy().into_owned(),
+                identity,
+            ))
+        } else {
+            None
         }
-    }
-    Ok(matches)
+    });
+    Ok(first_match.into_iter().collect())
+}
+
+/// 按事件顺序返回首个仍有效的计划任务实例。
+fn first_valid_task_process(
+    events: Vec<(f64, u32, String)>,
+    mut validate: impl FnMut(f64, u32, &str) -> Option<(i32, String, u64)>,
+) -> Option<(i32, String, u64)> {
+    events
+        .into_iter()
+        .find_map(|(event_time, pid, path)| validate(event_time, pid, &path))
 }
 
 /// 根据进程创建时间计算监视起点。
@@ -1135,7 +1143,29 @@ mod tests {
         assert_eq!((found[0].0, found[0].2), (pid as i32, identity));
     }
 
-    /// 等待轮询间隔和监视频率独立校验，拒绝无效整数。
+    /// 按事件时间从新到旧选择首个有效实例。
+    #[test]
+    fn selects_newest_valid_task_instance() {
+        let events = vec![
+            (30.0, 30, "new.exe".to_owned()),
+            (20.0, 20, "older.exe".to_owned()),
+        ];
+        assert_eq!(
+            first_valid_task_process(events.clone(), |_, pid, path| {
+                (pid == 20 && path == "older.exe")
+                    .then(|| (pid as i32, path.to_owned(), pid as u64))
+            }),
+            Some((20, "older.exe".to_owned(), 20))
+        );
+        assert_eq!(
+            first_valid_task_process(events, |_, pid, path| {
+                Some((pid as i32, path.to_owned(), pid as u64))
+            }),
+            Some((30, "new.exe".to_owned(), 30))
+        );
+    }
+
+    /// 验证轮询间隔和阈值配置拒绝无效值。
     #[test]
     fn rejects_invalid_poll_settings() {
         for common in [
