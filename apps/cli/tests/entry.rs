@@ -95,11 +95,15 @@ fn check_is_read_only_and_uses_positional_path() {
     assert!(!dir.path().join("logs").exists());
 }
 
-/// 识别 V4 拒绝的旧布局，错误不可输出敏感原文。
+/// 拒绝旧布局和无效模式，错误不可输出敏感原文。
 #[test]
 fn rejected_configuration_is_unchanged() {
     for source in [
         "monitor: {target: a.exe, psutil: secret}\n",
+        "monitor: {mode: true, target: worker.exe}\n",
+        "monitor: {mode: 123, target: worker.exe}\n",
+        "monitor: {mode: null, target: worker.exe}\n",
+        "monitor: {mode: secret, target: worker.exe}\n",
         "monitor: {mode: launch, target: worker.exe}\n",
         "monitor: {target: a.exe}\nexternal: {timeout_threshold: 4}\n",
         "monitor: {target: abc.exe}\nsecret: [secret\n",

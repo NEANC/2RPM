@@ -214,14 +214,13 @@ fn settings(config: &Value, config_dir: &Path) -> Result<Settings, String> {
     let common = monitor.get("common").and_then(Value::as_object);
     let launch = monitor.get("launch").and_then(Value::as_object);
     let external = config.get("external").and_then(Value::as_object);
-    let mode = monitor
-        .get("mode")
-        .and_then(Value::as_str)
-        .unwrap_or("watch")
-        .to_owned();
-    if !["watch", "launch"].contains(&mode.as_str()) {
-        return Err(format!("不支持的监视模式: {mode}"));
-    }
+    let mode = match monitor.get("mode") {
+        None => "watch",
+        Some(value) => value
+            .as_str()
+            .filter(|mode| matches!(*mode, "watch" | "launch"))
+            .ok_or("monitor.mode 只能为 watch 或 launch")?,
+    };
     let target = monitor
         .get("target")
         .and_then(Value::as_str)
@@ -257,7 +256,7 @@ fn settings(config: &Value, config_dir: &Path) -> Result<Settings, String> {
             }
         });
     Ok(Settings {
-        mode,
+        mode: mode.to_owned(),
         target,
         timeout,
         poll,
