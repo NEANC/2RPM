@@ -130,8 +130,14 @@ impl Editor {
                     if secret {
                         sensitive.push(field.clone());
                     }
-                    entry[&name] = raw(value);
-                    values[field] = raw(value);
+                    // 仅在表单中显示按端口推断的 SSL 开关，保留配置中的空值。
+                    let input = if name == "ssl" && item["provider"] == "smtp" && value.is_null() {
+                        Value::Bool(item["port"] == 465)
+                    } else {
+                        raw(value)
+                    };
+                    entry[&name] = input.clone();
+                    values[field] = input;
                 }
                 items[&k][id] = entry;
             }
@@ -302,6 +308,31 @@ impl Editor {
         }
         Ok("changed")
     }
+}
+
+/// SSL 开关随端口更新，推断值不写回文档，用户明确关闭后不再推断。
+#[test]
+fn smtp_switch_follows_implicit_tls() {
+    let mut data = json!({"push":{"push_channel_settings":{"channels":[
+        {"provider":"smtp","port":465},
+        {"provider":"smtp","port":587,"ssl":null},
+        {"provider":"smtp","port":465,"ssl":false}
+    ]}}});
+    let editor = Editor::new(&data);
+    let path = key(CHANNELS);
+    let view = editor.view(&data);
+    for (id, expected) in editor.ids[&path].iter().zip([true, false, false]) {
+        assert_eq!(view["raw"][format!("{path}[{id}].ssl")], expected);
+        assert_eq!(view["items"][&path][id]["ssl"], expected);
+    }
+    let id = &editor.ids[&path][1];
+    let field = json!({"path":["push","push_channel_settings","channels","port"],"item_id":id});
+    editor.edit(&mut data, &field, &json!("465")).unwrap();
+    assert_eq!(editor.view(&data)["items"][&path][id]["ssl"], true);
+    assert_eq!(
+        data.pointer(CHANNELS).unwrap()[1].get("ssl"),
+        Some(&Value::Null)
+    );
 }
 
 /// 历史别名和可选的 Server酱字段都通过同一份通道目录投影。

@@ -248,6 +248,31 @@ def test_transport_does_not_resend_or_leak(monkeypatch, failure, expected, caplo
     assert "sensitive-marker" not in str(caught.value) + caplog.text
 
 
+@pytest.mark.parametrize("options,secure", [
+    ({"port": 465}, True),
+    ({"port": 465, "ssl": None}, True),
+    ({"port": 465, "ssl": False}, False),
+    ({"port": 587, "ssl": None}, False),
+    ({"port": 587, "ssl": True}, True),
+])
+def test_smtp_ssl_uses_port_only_when_unset(options, secure, calls, monkeypatch):
+    """省略或留空时按端口推断，显式布尔值优先。"""
+    _, server = calls
+    tls = MagicMock(return_value=server)
+    monkeypatch.setattr(smtplib, "SMTP_SSL", tls)
+    send({**SMTP_CHANNEL, **options})
+    assert tls.called is secure
+    server.send_message.assert_called_once()
+
+
+@pytest.mark.parametrize("value", ["false", "true", "", 0, 1, [], {}])
+def test_smtp_rejects_non_boolean_ssl(value):
+    """非布尔配置在投递之前拒绝，不回显账号信息。"""
+    with pytest.raises(NotificationError, match="ssl") as error:
+        validate([{**SMTP_CHANNEL, "ssl": value}])
+    assert MAIL_LOGIN_VALUE not in str(error.value)
+
+
 def test_smtp_starttls_and_refused_recipient(calls):
     """必须验证证书，部分收件人拒收时不能汇报全部送达。"""
     _, smtp = calls

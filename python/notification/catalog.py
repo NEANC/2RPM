@@ -111,8 +111,11 @@ def normalize(channel):
         params[target] = value
     if provider == "ntfy":
         params.setdefault("url", "https://ntfy.sh")
-    if provider == "smtp" and params.get("port") in (None, ""):
-        params.pop("port", None)
+    if provider == "smtp":
+        if params.get("port") in (None, ""):
+            params.pop("port", None)
+        if params.get("ssl") is None:
+            params.pop("ssl", None)
     return params
 
 
@@ -169,6 +172,8 @@ def validate(channels):
             options_for_send(params)
         if provider == "custom":
             custom_options(params)
+        if provider == "smtp" and "ssl" in params and not isinstance(params["ssl"], bool):
+            raise NotificationError(f"第 {index} 个推送通道 SMTP 的 ssl 必须为布尔值或空值")
         if provider == "smtp" and "port" in params:
             port = params["port"]
             if type(port) is not int or not 1 <= port <= 65535:

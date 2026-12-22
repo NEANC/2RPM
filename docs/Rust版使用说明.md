@@ -73,6 +73,8 @@ monitor:
 
 **自定义请求**（`custom`）需要完整的 HTTP 或 HTTPS 地址。`method` 支持 GET、POST、PUT 和 DELETE，默认使用 POST。GET 使用查询参数，其他方法默认把标题和内容作为 JSON 发送。旧版表单配置可以继续使用。启动前可用 `--check` 检查格式。
 
+**SMTP 邮件**（`smtp`）省略 `ssl` 或将它留空时，端口 465 默认启用隐式 TLS，其他端口默认关闭。需要覆盖默认值时，请写 `ssl: true` 或 `ssl: false`。带引号的字符串和数字无法通过校验。
+
 **钉钉**通过 OnePush 直连机器人。可以填完整 Webhook 地址或 `access_token` 的值。旧字段 `token` 和界面字段 `webhook` 均可用。开启加签的机器人还需填写 `secret`。这条通道可以单独使用，与 Server酱转发到钉钉的设置互不影响。同时配置并指向同一个群，群里可能收到两条消息。
 
 **Server酱**的 `serverchan` 和 `serverchanturbo` 共用一个 Python 实现。分别使用 `sckey` 和 `sctkey`，两者也接受旧字段 `key`。请原样粘贴完整 SendKey，保留大小写。实际接口由密钥前缀决定。
