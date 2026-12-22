@@ -179,10 +179,9 @@ impl Updates {
         }
         let info = self.candidate.clone().ok_or("no_candidate")?;
         let manager = self.manager.clone().ok_or("install_disabled")?;
-        let folder =
+        let locator =
             locator::VelopackLocator::new(&locator::create_config_from_root_dir(&self.root))
-                .map_err(|_| "install_disabled")?
-                .get_packages_dir();
+                .map_err(|_| "install_disabled")?;
         let asset = &info.TargetFullRelease;
         self.view["plan_id"] = json!(format!("bundle-{}", self.view["generation"]));
         self.view["phase"] = json!("downloading");
@@ -207,7 +206,7 @@ impl Updates {
             let result = manager
                 .download_updates(&info, Some(progress))
                 .map_err(|_| "下载或校验失败，请重新检查更新。")
-                .and_then(|_| verify_cache(&folder, &info));
+                .and_then(|_| verify_cache(&locator, &info));
             let _ = tx.send(result.map(Completed::Downloaded));
         });
         Ok("downloading")
@@ -319,17 +318,39 @@ impl Updates {
 }
 
 /// SDK 会复用同名缓存，因此交给更新程序前仍须核对大小和摘要，并保持只读句柄。
-fn verify_cache(folder: &Path, info: &UpdateInfo) -> Result<File, &'static str> {
+fn verify_cache(
+    locator: &locator::VelopackLocator,
+    info: &UpdateInfo,
+) -> Result<File, &'static str> {
+    let _lock = locator
+        .try_get_exclusive_lock()
+        .map_err(|_| "更新目录正在使用，请稍后重试。")?;
     let asset = &info.TargetFullRelease;
+    let path = locator.get_packages_dir().join(&asset.FileName);
     let mut file = File::options()
         .read(true)
         .share_mode(1)
-        .open(folder.join(&asset.FileName))
+        .open(&path)
         .map_err(|_| "无法读取已下载的更新包。")?;
     let mut digest = Sha256::new();
     let size = std::io::copy(&mut file, &mut digest).map_err(|_| "无法校验更新包。")?;
     if size != asset.Size || !format!("{:x}", digest.finalize()).eq_ignore_ascii_case(&asset.SHA256)
     {
+        // SDK 看到同名文件就跳过下载。仅移开本次校验失败的缓存，保留已有备份。
+        drop(file);
+        let mut backup = path.with_extension("nupkg.invalid");
+        let mut index = 0;
+        while backup.symlink_metadata().is_ok() {
+            index += 1;
+            backup = path.with_extension(format!("nupkg.{index}.invalid"));
+        }
+        if backup
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            && std::fs::rename(&path, backup).is_ok()
+        {
+            return Err("损坏的更新包已添加 .invalid 后缀，请重新检查并下载。");
+        }
         return Err("更新缓存已损坏，请移除损坏的更新包并重新检查。");
     }
     Ok(file)
@@ -566,6 +587,31 @@ mod tests {
             settle(&mut updates);
             assert_eq!(updates.view["phase"], "failed");
             assert!(updates.verified.is_none());
+
+            // 同名坏缓存不能让下次下载继续命中原文件。
+            updates.check(false).unwrap();
+            settle(&mut updates);
+            retry["generation"] = updates.view["generation"].clone();
+            updates.prepare(&retry).unwrap();
+            settle(&mut updates);
+            assert_eq!(updates.view["phase"], "ready", "{}", updates.view);
+            assert_eq!(fs::read(&file).unwrap(), b"package");
+            let backup = file.with_extension("nupkg.invalid");
+            assert_eq!(fs::read(&backup).unwrap(), b"damaged");
+            updates.reset();
+            fs::write(&file, b"damaged-again").unwrap();
+            updates.check(false).unwrap();
+            settle(&mut updates);
+            retry["generation"] = updates.view["generation"].clone();
+            updates.prepare(&retry).unwrap();
+            settle(&mut updates);
+            assert_eq!(updates.view["phase"], "failed");
+            assert_eq!(fs::read(&backup).unwrap(), b"damaged");
+            assert!(!file.exists());
+            assert_eq!(
+                fs::read(file.with_extension("nupkg.1.invalid")).unwrap(),
+                b"damaged-again"
+            );
         }
     }
 
