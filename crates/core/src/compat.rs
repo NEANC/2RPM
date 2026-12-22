@@ -29,17 +29,33 @@ fn parse_channels(raw: &Value) -> Option<Vec<Value>> {
                 continue;
             }
             let value = oneyaml::from_str::<Value>(fragment).unwrap_or_else(|_| json!(fragment));
-            channels.push(channel_from_value(&value)?);
+            if value.is_array() {
+                channels.extend(parse_channels(&value)?);
+            } else {
+                channels.push(channel_from_value(&value)?);
+            }
         }
         return Some(channels);
     }
-    if let Some(list) = raw.as_array()
-        && !list.is_empty()
-        && list.iter().all(Value::is_object)
-    {
-        return list.iter().map(channel_from_value).collect();
+    if let Some(list) = raw.as_array() {
+        if list.iter().all(Value::is_object) {
+            return list.iter().map(channel_from_value).collect();
+        }
+        // 旧版单通道可混用位置参数和具名参数，但不能吞掉独立的通道行。
+        if list.iter().any(|item| match item {
+            Value::Object(map) => {
+                map.is_empty()
+                    || map
+                        .keys()
+                        .any(|k| k.eq_ignore_ascii_case("provider") || known_provider(k))
+            }
+            Value::Null | Value::Array(_) => true,
+            _ => false,
+        }) {
+            return None;
+        }
     }
-    Some(channel_from_value(raw).into_iter().collect())
+    channel_from_value(raw).map(|channel| vec![channel])
 }
 
 /// 在映射键排序前按原始顺序解析流式映射条目。
@@ -421,6 +437,48 @@ mod tests {
         assert_eq!(
             parse_channels(&json!("{provider: dingtalk, example, secret: null}")).unwrap(),
             vec![json!({"provider":"dingtalk","token":"example","secret":null})]
+        );
+    }
+
+    /// 混入坏行时保留原列表并指出具体位置，不能合并或丢弃有效通道。
+    #[test]
+    fn rejects_malformed_channels_without_merging_rows() {
+        let first = json!({"provider":"custom","url":"http://localhost/first"});
+        let second = json!({"provider":"custom","url":"http://localhost/second"});
+        for bad in [Value::Null, json!("bad"), json!(42), json!({}), json!([])] {
+            let rows = json!([first, second, bad]);
+            let data = crate::config::effective(
+                &json!({"push":{"push_channel_settings":{"channels":rows}}}),
+            );
+            assert_eq!(data.pointer(crate::config::CHANNELS), Some(&rows));
+            let error = crate::config::validate(&data, std::path::Path::new(".")).unwrap_err();
+            assert!(error.contains('3'), "{error}");
+        }
+        for bad in [json!(42), json!({}), json!(false)] {
+            let data = crate::config::effective(
+                &json!({"push":{"push_channel_settings":{"channels":bad}}}),
+            );
+            assert!(crate::config::validate(&data, std::path::Path::new(".")).is_err());
+        }
+        assert_eq!(
+            parse_channels(&json!([first, second])),
+            Some(vec![first, second])
+        );
+        assert_eq!(parse_channels(&json!([])), Some(vec![]));
+        assert_eq!(parse_channels(&Value::Null), Some(vec![]));
+        assert!(
+            parse_channels(&json!(
+                "[{provider: custom, url: first}, {provider: custom, url: second}, null]"
+            ))
+            .is_none()
+        );
+        assert_eq!(
+            parse_channels(&json!(["dingtalk", {"token":"demo"}])),
+            Some(vec![json!({"provider":"dingtalk","token":"demo"})])
+        );
+        assert_eq!(
+            parse_channels(&json!(["serverchan", "SCT-demo"])),
+            Some(vec![json!({"provider":"serverchan","sckey":"SCT-demo"})])
         );
     }
 

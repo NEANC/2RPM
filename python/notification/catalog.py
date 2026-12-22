@@ -119,12 +119,12 @@ def validate(channels):
     """只校验配置，不获取令牌或访问推送服务。"""
     if not isinstance(channels, list):
         raise NotificationError("推送通道必须是数组")
-    for channel in channels:
+    for index, channel in enumerate(channels, 1):
         if not isinstance(channel, dict) or not isinstance(channel.get("provider"), str):
-            raise NotificationError("推送通道缺少 provider")
+            raise NotificationError(f"第 {index} 个推送通道缺少 provider")
         provider = channel["provider"]
         if provider not in PROVIDERS:
-            raise NotificationError("暂不支持该推送通道")
+            raise NotificationError(f"第 {index} 个推送通道暂不支持")
         params = normalize(channel)
         for item in PROVIDERS[provider][1]:
             if not item["required"]:
@@ -135,7 +135,7 @@ def validate(channels):
             if name in ("chat_id", "agentid") and type(value) is int:
                 continue
             if not isinstance(value, str) or not value.strip():
-                raise NotificationError(f"{provider} 缺少必填参数 {name}")
+                raise NotificationError(f"第 {index} 个推送通道 {provider} 缺少必填参数 {name}")
         if provider in ("serverchan", "serverchanturbo"):
             from .serverchan import options_for_send, resolve_url
 
