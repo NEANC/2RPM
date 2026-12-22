@@ -346,11 +346,22 @@ fn normalize_number(value: &Value, kind: &str) -> Option<Value> {
     let text = match value {
         Value::String(text) => text.trim().trim_start_matches('-').trim().to_owned(),
         Value::Number(number) => {
+            if kind == "integer" || kind == "lookback" {
+                if let Some(number) = number.as_i64() {
+                    return Some(Value::from(number.unsigned_abs()));
+                }
+                if let Some(number) = number.as_u64() {
+                    return Some(Value::from(number));
+                }
+            }
             let number = number.as_f64()?;
             if !number.is_finite() {
                 return None;
             }
             if kind == "integer" || kind == "lookback" {
+                if number.fract() != 0.0 || number.abs() >= u64::MAX as f64 {
+                    return None;
+                }
                 return Some(Value::from(number.abs() as u64));
             }
             number.abs().to_string()
@@ -545,6 +556,51 @@ mod tests {
             validate_numeric_values(&json!({"monitor":{"watch":{"lookback_minutes":true}}}))
                 .is_err()
         );
+    }
+
+    /// 整数字段拒绝数值小数，同时保留有效整数和小数时间。
+    #[test]
+    fn integer_fields_reject_fractional_numbers() {
+        assert!(normalize_number(&json!(1.5), "integer").is_none());
+        assert!(normalize_number(&json!("1.5"), "integer").is_none());
+        assert_eq!(normalize_number(&json!(3), "integer"), Some(json!(3)));
+        assert_eq!(normalize_number(&json!(" 3 "), "integer"), Some(json!(3)));
+        assert_eq!(
+            normalize_number(&json!(u64::MAX), "integer"),
+            Some(json!(u64::MAX))
+        );
+        assert_eq!(normalize_number(&json!(0.5), "time"), Some(json!("0.5")));
+
+        let mut raw = json!({
+            "monitor":{"target":"worker.exe", "common":{"timeout_threshold":3}, "watch":{"lookback_minutes":3}},
+            "push":{"retry":{"max_count":3}},
+            "log":{"max_log_files":3, "retention_days":3}
+        });
+        crate::config::validate(&crate::config::effective(&raw), std::path::Path::new("."))
+            .unwrap();
+        for path in [
+            "/monitor/common/timeout_threshold",
+            "/monitor/watch/lookback_minutes",
+            "/push/retry/max_count",
+            "/log/max_log_files",
+            "/log/retention_days",
+        ] {
+            for invalid in [json!(1.5), json!("1.5")] {
+                *raw.pointer_mut(path).unwrap() = invalid;
+                let effective = crate::config::effective(&raw);
+                assert_eq!(
+                    effective.pointer(path),
+                    Some(raw.pointer(path).unwrap()),
+                    "{path}"
+                );
+                assert!(
+                    crate::config::validate(&effective, std::path::Path::new("."))
+                        .unwrap_err()
+                        .contains(path)
+                );
+            }
+            *raw.pointer_mut(path).unwrap() = json!(3);
+        }
     }
 
     /// 验证只归一化运行时视图，并保留未知字段和空白草稿。
