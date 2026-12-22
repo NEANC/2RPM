@@ -147,6 +147,38 @@ pub fn effective(raw: &Value) -> Value {
     config
 }
 
+/// 只使用所选事件的示例变量和截图占位符，预览不会触发采集或发送。
+pub fn preview_template(config: &Value, event: &str) -> Result<(String, String), String> {
+    let name = config["monitor"]["target"].as_str().unwrap_or_default();
+    let mut vars = rpm_monitor::sample_variables(event, name);
+    vars["screenshot"] = Value::from("[截图预览]");
+    for (i, name) in rpm_notification::bridge::target_names(config)
+        .into_iter()
+        .enumerate()
+    {
+        vars[name] = Value::from(format!("[截图 {}]", i + 1));
+    }
+    rpm_notification::bridge::preview(config, event, &vars)
+}
+
+/// 启用时检查实际渲染类型，关闭时允许保留不适用的模板草稿。
+#[test]
+fn validates_enabled_template_rendering() {
+    let mut data = effective(&serde_json::json!({}));
+    for content in [
+        "{process_wait_time}",
+        "{process_name:d}",
+        "{process_pid:{process_wait_time}}",
+    ] {
+        data["push"]["templates"]["on_end"]["content"] = Value::from(content);
+        data["push"]["templates"]["on_end"]["enable"] = Value::Bool(true);
+        let error = validate(&data, Path::new(".")).unwrap_err();
+        assert!(error.contains("on_end"), "{error}");
+        data["push"]["templates"]["on_end"]["enable"] = Value::Bool(false);
+        validate(&data, Path::new(".")).unwrap();
+    }
+}
+
 /// 两个宿主在执行前走同一套校验，避免 UI 显示成功而 CLI 拒绝。
 pub fn validate(config: &Value, dir: &Path) -> Result<(), String> {
     compat::validate_numeric_values(config)?;
@@ -173,7 +205,6 @@ pub fn validate(config: &Value, dir: &Path) -> Result<(), String> {
     }
     for event in EVENTS {
         let template = &config["push"]["templates"][event];
-        rpm_notification::bridge::references(template)?;
         if !template["enable"].is_boolean()
             || !template["capture_screenshot"].is_boolean()
             || !template["title"].is_string()
@@ -181,6 +212,12 @@ pub fn validate(config: &Value, dir: &Path) -> Result<(), String> {
         {
             return Err(format!("推送模板 {event} 的开关或文本类型无效"));
         }
+        if template["enable"] == true {
+            preview_template(config, event).map(|_| ())
+        } else {
+            rpm_notification::bridge::references(template).map(|_| ())
+        }
+        .map_err(|error| format!("推送模板 {event} 校验失败，{error}"))?;
     }
     Ok(())
 }

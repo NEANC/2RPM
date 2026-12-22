@@ -41,14 +41,8 @@ fn conditions(data: &Value, event: &str) -> Value {
 
 /// 仅使用示例文本渲染占位符，预览不连接目标设备或图床。
 pub fn preview(data: &Value, event: &str) -> Value {
-    let mut vars = json!({"process_name":data["monitor"]["target"],"process_pid":1234,
-        "process_wait_time":"00:00:30","process_run_time":"00:15:00","external_program_name":"example.exe",
-        "external_program_path":r"C:\Apps\example.exe","trigger_event":"on_end","screenshot":"[截图预览]"});
-    for (i, name) in target_names(data).into_iter().enumerate() {
-        vars[name] = json!(format!("[截图 {}]", i + 1));
-    }
     let mut result = json!({"template_key":event,"conditions":conditions(data,event)});
-    match rpm_notification::bridge::preview(data, event, &vars) {
+    match rpm_core::config::preview_template(data, event) {
         Ok((title, content)) => {
             result["title"] = json!(title);
             result["content"] = json!(content);
@@ -149,6 +143,39 @@ pub fn view(doc: &Document, prefs: &Value, preview: &Value, windows: &[String]) 
         "preferences":prefs,"channel_catalog":rpm_notification::bridge::providers(),"image_host_providers":rpm_capture::providers(),
         "event_variables":event_variables,"screenshot_variables":screenshots,"windows":windows,"preview":preview
     })
+}
+
+/// 预览和配置校验都应拒绝当前事件不会提供的变量。
+#[test]
+fn template_checks_use_only_the_selected_events_variables() {
+    for (event, missing) in [
+        ("on_end", "process_wait_time"),
+        ("on_timeout", "trigger_event"),
+        ("on_wait_timeout", "process_pid"),
+        ("on_external", "process_run_time"),
+    ] {
+        let mut data = rpm_core::config::effective(&json!({}));
+        data["push"]["templates"][event]["enable"] = json!(true);
+        data["push"]["templates"][event]["title"] = json!(format!("{{{missing}}}"));
+        let rendered = preview(&data, event);
+        assert!(
+            rendered["error"]
+                .as_str()
+                .is_some_and(|e| e.contains(missing)),
+            "{rendered}"
+        );
+        let error = rpm_core::config::validate(&data, std::path::Path::new(".")).unwrap_err();
+        assert!(error.contains(event) && error.contains(missing), "{error}");
+
+        let fields = variables(event)
+            .iter()
+            .map(|v| format!("{{{}}}", v["name"].as_str().unwrap()))
+            .collect::<String>();
+        data["push"]["templates"][event]["title"] =
+            json!(format!("{fields} {{screenshot}} {{{{{missing}}}}}"));
+        rpm_core::config::validate(&data, std::path::Path::new(".")).unwrap();
+        assert!(preview(&data, event)["title"].is_string());
+    }
 }
 
 /// 预览与运行时使用相同的截图名称，避免掩盖同名的事件变量。

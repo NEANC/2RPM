@@ -74,7 +74,7 @@ pub fn run(
                         .and_then(|v| v.to_str())
                         .unwrap_or(&target)
                         .to_owned();
-                    emit("on_end", vars(&name, pid, elapsed(began), None));
+                    emit("on_end", vars(&name, pid, elapsed(began)));
                     perform(&settings.on_end, "on_end", &name, pid, &mut emit);
                     return Ok(());
                 }
@@ -116,10 +116,7 @@ pub fn run(
                         (pid, name, identity, started, now, 0)
                     }));
                 } else if began.elapsed() >= settings.max_wait {
-                    emit(
-                        "on_wait_timeout",
-                        json!({"process_name": target, "process_wait_time": format_duration(began.elapsed())}),
-                    );
+                    emit("on_wait_timeout", wait_vars(&target, began.elapsed()));
                     perform(
                         &settings.on_wait_timeout,
                         "on_wait_timeout",
@@ -138,7 +135,7 @@ pub fn run(
                 while index < active.len() {
                     let (pid, name, identity, started, _, _) = &active[index];
                     if !alive.contains(&(*pid, *identity)) {
-                        emit("on_end", vars(name, *pid, elapsed(*started), None));
+                        emit("on_end", vars(name, *pid, elapsed(*started)));
                         perform(&settings.on_end, "on_end", name, *pid, &mut emit);
                         active.remove(index);
                     } else {
@@ -158,7 +155,7 @@ pub fn run(
             if started.elapsed() >= settings.timeout && last_warn.elapsed() >= settings.timeout {
                 *timeout_count += 1;
                 *last_warn = Instant::now();
-                emit("on_timeout", vars(name, *pid, started.elapsed(), None));
+                emit("on_timeout", vars(name, *pid, started.elapsed()));
                 if !settings.on_timeout.is_empty()
                     && *timeout_count % settings.threshold == 0
                     && perform(&settings.on_timeout, "on_timeout", name, *pid, &mut emit)
@@ -953,21 +950,36 @@ fn perform(
         Command::new(value).spawn().is_ok()
     };
     if result {
-        let display = Path::new(value)
-            .file_name()
-            .and_then(|v| v.to_str())
-            .unwrap_or(value)
-            .to_owned();
-        emit(
-            "on_external",
-            json!({"external_program_name": display, "external_program_path": value, "process_name": name, "process_pid": pid, "trigger_event": event}),
-        );
+        emit("on_external", external_vars(value, event, name, pid));
     }
     result
 }
 
-/// 构造通知模板共用的过程变量。
-fn vars(name: &str, pid: i32, duration: Duration, _: Option<()>) -> Value {
+/// 校验和界面预览复用实际事件的变量构造方式和字段类型。
+pub fn sample_variables(event: &str, name: &str) -> Value {
+    match event {
+        "on_wait_timeout" => wait_vars(name, Duration::from_secs(30)),
+        "on_external" => external_vars(r"C:\Apps\example.exe", "on_end", name, 1234),
+        _ => vars(name, 1234, Duration::from_secs(900)),
+    }
+}
+
+/// 外部程序启动事件包含触发原因和实际程序路径。
+fn external_vars(value: &str, event: &str, name: &str, pid: i32) -> Value {
+    let display = Path::new(value)
+        .file_name()
+        .and_then(|v| v.to_str())
+        .unwrap_or(value);
+    json!({"external_program_name": display, "external_program_path": value, "process_name": name, "process_pid": pid, "trigger_event": event})
+}
+
+/// 等待超时时还没有进程 PID 或运行时长。
+fn wait_vars(name: &str, duration: Duration) -> Value {
+    json!({"process_name": name, "process_wait_time": format_duration(duration)})
+}
+
+/// 构造进程结束和运行超时事件的变量。
+fn vars(name: &str, pid: i32, duration: Duration) -> Value {
     json!({"process_name": name, "process_pid": pid, "process_run_time": format_duration(duration)})
 }
 
