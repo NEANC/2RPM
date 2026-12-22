@@ -337,7 +337,7 @@ fn normalize_number(value: &Value, kind: &str) -> Option<Value> {
             if kind == "integer" || kind == "lookback" {
                 return Some(Value::from(number.abs() as u64));
             }
-            (number.abs() as u64).to_string()
+            number.abs().to_string()
         }
         _ => return None,
     };
@@ -349,13 +349,12 @@ fn normalize_number(value: &Value, kind: &str) -> Option<Value> {
         return Some(Value::from(number));
     }
     let parsed = text.to_ascii_lowercase();
-    if matches!(parsed.chars().last(), Some('h' | 'm' | 's')) {
-        parsed[..parsed.len() - 1].parse::<f64>().ok()?;
-        Some(Value::String(parsed))
-    } else {
-        parsed.parse::<i64>().ok()?;
-        Some(Value::String(parsed))
-    }
+    parsed
+        .strip_suffix(['h', 'm', 's'])
+        .unwrap_or(&parsed)
+        .parse::<f64>()
+        .ok()?;
+    Some(Value::String(parsed))
 }
 
 /// 诊断运行时解析器可能回退为默认值的无效数值。
@@ -458,6 +457,20 @@ mod tests {
             json!([{"provider":"serverchan", "key":"SCT-key"}])
         );
         assert!(parse_channels(&json!("{smtp, a, b, c, d, e, f, g, h, i, j, overflow}")).is_none());
+    }
+
+    /// 四项监视时间均保留小数秒，带单位的文本仍交由监视器解析。
+    #[test]
+    fn preserves_fractional_monitor_intervals() {
+        let data = crate::config::effective(&json!({"monitor":{"common":{
+            "timeout_interval":0.45, "max_wait":-0.65, "loop_interval":"0.1", "check_interval":"-0.25s"
+        }}}));
+        let common = &data["monitor"]["common"];
+        assert_eq!(common["timeout_interval"], "0.45");
+        assert_eq!(common["max_wait"], "0.65");
+        assert_eq!(common["loop_interval"], "0.1");
+        assert_eq!(common["check_interval"], "0.25s");
+        crate::config::validate(&data, std::path::Path::new(".")).unwrap();
     }
 
     /// 验证数值文本标准化并保留显式无效值以供诊断。
