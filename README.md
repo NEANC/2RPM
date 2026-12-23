@@ -2,7 +2,7 @@
 
 2RPM 可以等待进程出现，也可以启动程序或计划任务并跟踪运行状态。当目标迟迟没有启动、运行超时或退出时，可以发送通知、保存截图或执行外部程序。
 
-**5.0.0-alpha.3** 是 Windows x64 预览版。Rust 负责命令行、监视、截图和图床上传，Vue 3 与 Tauri 3 Alpha 提供桌面界面。CLI 和 GUI 都通过 PyO3 在进程内调用随包附带的 Python 通知模块。钉钉由 OnePush 直连机器人，Server酱使用独立的 Python 适配器。
+**5.0.0** 是 Windows x64 正式版。Rust 负责命令行、监视、截图和图床上传，Vue 3 与 Tauri 3 Alpha 提供桌面界面。CLI 和 GUI 都通过 PyO3 在进程内调用随包附带的 Python 通知模块。钉钉由 OnePush 直连机器人，Server酱使用独立的 Python 适配器。
 
 运行发行包无需另装 Python、uv、Rust 或 Node.js。GUI 需要 Microsoft Edge WebView2 Runtime。安装版和便携版均由 Velopack 更新。
 
@@ -14,7 +14,7 @@
 | `NEANC.2RPM-win-Portable.zip` | 解压到有写入权限的文件夹 | 在根目录运行 `2RPM.exe` 或 `2RPM-GUI.exe` |
 | `SHA256SUMS.txt` | 核对下载文件 | 在 PowerShell 中使用 `Get-FileHash` |
 
-发行包由 [项目发布页](https://github.com/NEANC/2RPM/releases) 分发。预览版可能尚未公开发布。完整保留便携包中的 `.portable`、`Update.exe` 和 `current` 目录。
+从 [项目发布页](https://github.com/NEANC/2RPM/releases) 下载安装器或便携包，并用同一版本的 `SHA256SUMS.txt` 核对文件。使用便携版时请完整保留 `.portable`、`Update.exe` 和 `current` 目录。
 
 1. 在“监视设置”中选择运行方式，填写监视目标。新建配置从空白草稿开始，通知模板和外部动作均未启用。
 2. 回到主页校验并保存。建议将默认配置保存为应用根目录的 `config.yaml`。
