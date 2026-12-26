@@ -1,0 +1,90 @@
+[changelog]
+header = ""
+body = '''
+{% set repo = "https://github.com/NEANC/2RPM" -%}
+{% set groups = commits | group_by(attribute="group") -%}
+{% set limit = 3 -%}
+{% if commits | length <= 12 %}{% set limit = 12 %}{% endif -%}
+{# 仅从 GitHub 的匿名邮箱提取用户名，其他作者沿用提交署名。 #}
+{% macro entry(commit) -%}
+{% set author = commit.author.name -%}
+{% if commit.author.email is ending_with("@users.noreply.github.com") -%}
+    {% set login = commit.author.email | split(pat="@") | first | split(pat="+") | last -%}
+    {% set author = "@" ~ login -%}
+{% endif -%}
+- {% if commit.scope %}*({{ commit.scope }})* {% endif %}{% if commit.breaking %}**不兼容变更** {% endif %}{{ commit.message | split(pat="\n") | first }} {{ author }}
+{% endmacro -%}
+{% if version -%}
+## {{ version | trim_start_matches(pat="v") }} ({{ timestamp | date(format="%Y-%m-%d") }})
+{% else -%}
+## 未发布 | Unreleased
+{% endif -%}
+{% set_global shown = 0 -%}
+{% for group, items in groups -%}
+{% if loop.index <= limit %}
+### {{ group | striptags | trim }}
+
+{% for commit in items | slice(end=limit) -%}
+{{ self::entry(commit=commit) }}
+{%- set_global shown = shown + 1 -%}
+{% endfor -%}
+{% endif -%}
+{% endfor -%}
+{% if commits | length > shown %}
+<details>
+<summary>展开其余 {{ commits | length - shown }} 项变更</summary>
+{% for group, items in groups -%}
+{% set offset = 0 -%}
+{% if loop.index <= limit %}{% set offset = limit %}{% endif -%}
+{% if items | length > offset %}
+#### {{ group | striptags | trim }}
+
+{% for commit in items | slice(start=offset) -%}
+{{ self::entry(commit=commit) }}
+{%- endfor -%}
+{% endif -%}
+{% endfor %}
+</details>
+{% endif -%}
+{% if version and previous.version %}
+[完整变更 · {{ previous.version }} → {{ version }}]({{ repo }}/compare/{{ previous.version }}...{{ version }})
+{% endif -%}
+{% if version %}
+---
+
+### 下载哪个包
+
+{% set download = repo ~ "/releases/download/" ~ version -%}
+| 包 | 适用 |
+| --- | --- |
+| [安装版]({{ download }}/NEANC.2RPM-win-Setup.exe) | 推荐日常使用，安装后从开始菜单启动 |
+| [便携版]({{ download }}/NEANC.2RPM-win-Portable.zip) | 免安装，完整解压到可写目录后运行 |
+
+两个版本均适用于 **Windows x64**。图形界面需要 [Microsoft Edge WebView2 运行时](https://developer.microsoft.com/zh-cn/microsoft-edge/webview2/#download)。
+
+`.nupkg` 和 `releases.win.json` 供应用自动更新，无需手动下载。
+
+[SHA-256 校验清单]({{ download }}/SHA256SUMS.txt) · [使用说明]({{ repo }}/blob/{{ version }}/README.md)
+{% endif %}
+'''
+trim = true
+
+[git]
+conventional_commits = true
+filter_unconventional = false
+sort_commits = "newest"
+tag_pattern = '^v[0-9]'
+commit_parsers = [
+    { message = '^(Merge |(chore|revert)\(release\):)', skip = true },
+    { message = '^\w+\((webgui|config-document)\)', group = "<!-- A -->旧版组件 | Legacy" },
+    { message = '^build|^\w+\((packaging|signing)\)|^feat\(windows\): .*签名', group = "<!-- 6 -->构建与发布 | Build" },
+    { message = '^\w+\(deps\)', group = "<!-- 7 -->依赖更新 | Dependencies" },
+    { message = '^feat', group = "<!-- 0 -->新功能 | Features" },
+    { message = '^fix', group = "<!-- 1 -->问题修复 | Bug Fixes" },
+    { message = '^perf', group = "<!-- 2 -->性能优化 | Performance" },
+    { message = '^refactor', group = "<!-- 3 -->代码重构 | Refactoring" },
+    { message = '^test', group = "<!-- 4 -->测试 | Tests" },
+    { message = '^ci', group = "<!-- 5 -->持续集成 | Continuous Integration" },
+    { message = '^docs', group = "<!-- 8 -->文档 | Documentation" },
+    { message = '.*', group = "<!-- 9 -->日常维护 | Maintenance" },
+]
