@@ -1,0 +1,22 @@
+[package]
+name = "rpm-config-migrator"
+version = "5.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# 仅在本地单独构建，不改变主程序的工作区和正式版打包流程。
+[workspace]
+
+[dependencies]
+oneyaml = { version = "1.3", features = ["serde_json"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+regex = "1"
+
+[profile.release]
+strip = true
+opt-level = "s"
+lto = "thin"
+
+[profile.dev]
+debug = 0
