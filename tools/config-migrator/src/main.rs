@@ -4,58 +4,9 @@
 mod files;
 mod ui;
 mod validator;
-use std::{
-    env, fs,
-    io::{ErrorKind, Write},
-    path::{Path, PathBuf},
-};
+use rpm_config_migrator::queue::migrate;
+use std::{env, path::PathBuf};
 use validator::Validator;
-
-const EXISTS: &str = "同名 .v5.yaml 已存在，未覆盖。请先移走已有副本。";
-const IO_ERROR: &str = "读写失败，请检查文件、目录写入权限和磁盘空间。";
-
-/// 先在原目录校验副本，再以禁止替换的方式保存，防止并发覆盖。
-fn migrate(
-    source: &Path,
-    check: impl FnOnce(&Path) -> Result<(), String>,
-) -> Result<(PathBuf, Vec<String>), String> {
-    if !source
-        .extension()
-        .is_some_and(|s| s.eq_ignore_ascii_case("yaml") || s.eq_ignore_ascii_case("yml"))
-    {
-        return Err("请选取 .yaml 或 .yml 配置文件。".into());
-    }
-    let src = std::path::absolute(source).map_err(|_| IO_ERROR)?;
-    let dest = src.with_extension("v5.yaml");
-    if dest.try_exists().map_err(|_| IO_ERROR)? {
-        return Err(EXISTS.into());
-    }
-    let input = fs::read_to_string(&src).map_err(|err| {
-        if err.kind() == ErrorKind::InvalidData {
-            "配置文件需使用 UTF-8 编码。"
-        } else {
-            IO_ERROR
-        }
-    })?;
-    let (output, notes) = rpm_config_migrator::transform(&input)?;
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".2rpm-")
-        .suffix(".yaml")
-        .tempfile_in(src.parent().ok_or(IO_ERROR)?)
-        .map_err(|_| IO_ERROR)?;
-    tmp.write_all(output.as_bytes())
-        .and_then(|_| tmp.as_file().sync_all())
-        .map_err(|_| IO_ERROR)?;
-    check(tmp.path())?;
-    tmp.persist_noclobber(&dest).map_err(|err| {
-        if err.error.kind() == ErrorKind::AlreadyExists {
-            EXISTS
-        } else {
-            IO_ERROR
-        }
-    })?;
-    Ok((dest, notes))
-}
 
 /// 逐份报告成功或失败，任何一份失败都不影响另一份。
 fn batch(paths: &[PathBuf]) -> (usize, String) {

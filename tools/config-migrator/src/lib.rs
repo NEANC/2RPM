@@ -1,5 +1,6 @@
 //! 将旧配置转换成 v5 结构。写入前仍须交给正式版检查。
 mod legacy;
+pub mod queue;
 mod scalars;
 #[cfg(test)]
 mod tests;
@@ -58,6 +59,20 @@ fn patch(text: &str, edits: Vec<Value>) -> Result<String, String> {
 
 /// 转换当前使用的监视目标，保留推送、日志和用户自定义动作。
 pub fn transform(source: &str) -> Result<(String, Vec<String>), String> {
+    let result = convert(source)?;
+    Ok((result.yaml, result.notes))
+}
+
+/// 解析结果只在 Rust 内使用，窗口单独挑选安全字段。
+struct Conversion {
+    yaml: String,
+    notes: Vec<String>,
+    version: &'static str,
+    data: Value,
+}
+
+/// 预览和正式迁移共用同一个转换入口。
+fn convert(source: &str) -> Result<Conversion, String> {
     let text = scalars::normalize(source.trim_start_matches('\u{feff}'));
     let mut data = parse(&text)?;
     let mut notes = vec![];
@@ -82,7 +97,8 @@ pub fn transform(source: &str) -> Result<(String, Vec<String>), String> {
     {
         return Err("混用了 v3 与 v4 的配置块，请先确认要保留的设置。".into());
     }
-    if data.get("monitor_settings").is_some() {
+    let v3 = data.get("monitor_settings").is_some();
+    if v3 {
         if data
             .as_object()
             .unwrap()
@@ -154,5 +170,17 @@ pub fn transform(source: &str) -> Result<(String, Vec<String>), String> {
     if parse(&out)? != data {
         return Err("YAML 写回后数值发生变化，已取消另存。".into());
     }
-    Ok((out, notes))
+    let version = if v3 {
+        "v3"
+    } else if modern {
+        "v4 / v5"
+    } else {
+        "v4"
+    };
+    Ok(Conversion {
+        yaml: out,
+        notes,
+        version,
+        data,
+    })
 }
