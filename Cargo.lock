@@ -2930,7 +2930,7 @@ dependencies = [
 
 [[package]]
 name = "rpm-capture"
-version = "5.0.0"
+version = "5.0.0-test.1"
 dependencies = [
  "chrono",
  "image",
@@ -2943,7 +2943,7 @@ dependencies = [
 
 [[package]]
 name = "rpm-cli"
-version = "5.0.0"
+version = "5.0.0-test.1"
 dependencies = [
  "rpm-capture",
  "rpm-core",
@@ -2955,7 +2955,7 @@ dependencies = [
 
 [[package]]
 name = "rpm-core"
-version = "5.0.0"
+version = "5.0.0-test.1"
 dependencies = [
  "chrono",
  "oneyaml",
@@ -2971,7 +2971,7 @@ dependencies = [
 
 [[package]]
 name = "rpm-gui"
-version = "5.0.0"
+version = "5.0.0-test.1"
 dependencies = [
  "base64 0.22.1",
  "rfd",
@@ -2990,7 +2990,7 @@ dependencies = [
 
 [[package]]
 name = "rpm-launcher"
-version = "5.0.0"
+version = "5.0.0-test.1"
 dependencies = [
  "tauri-winres",
  "tempfile",
@@ -2999,7 +2999,7 @@ dependencies = [
 
 [[package]]
 name = "rpm-monitor"
-version = "5.0.0"
+version = "5.0.0-test.1"
 dependencies = [
  "serde_json",
  "sysinfo",
@@ -3008,7 +3008,7 @@ dependencies = [
 
 [[package]]
 name = "rpm-notification"
-version = "5.0.0"
+version = "5.0.0-test.1"
 dependencies = [
  "base64 0.22.1",
  "pyo3",

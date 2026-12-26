@@ -2,7 +2,7 @@
 
 2RPM 可以等待进程出现，也可以启动程序或计划任务并跟踪运行状态。当目标迟迟没有启动、运行超时或退出时，可以发送通知、保存截图或执行外部程序。
 
-**5.0.0** 是 Windows x64 正式版。Rust 负责命令行、监视、截图和图床上传，Vue 3 与 Tauri 3 Alpha 提供桌面界面。CLI 和 GUI 都通过 PyO3 在进程内调用随包附带的 Python 通知模块。钉钉由 OnePush 直连机器人，Server酱使用独立的 Python 适配器。
+**5.0.0-test.1** 仅用于验证发布流程，日常使用请安装 [5.0.0 正式版](https://github.com/NEANC/2RPM/releases/tag/v5.0.0)。Rust 负责命令行、监视、截图和图床上传，Vue 3 与 Tauri 3 Alpha 提供桌面界面。CLI 和 GUI 都通过 PyO3 在进程内调用随包附带的 Python 通知模块。钉钉由 OnePush 直连机器人，Server酱使用独立的 Python 适配器。
 
 运行发行包无需另装 Python、uv、Rust 或 Node.js。GUI 需要 Microsoft Edge WebView2 Runtime。安装版和便携版均由 Velopack 更新。
 
