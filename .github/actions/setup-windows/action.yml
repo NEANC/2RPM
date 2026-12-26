@@ -1,0 +1,37 @@
+name: 准备 Windows 开发环境
+description: 安装 Rust、Python 和 Node.js，准备内嵌运行库与前端依赖。
+inputs:
+  components:
+    description: 额外的 Rust 工具链组件
+    required: false
+
+runs:
+  using: composite
+  steps:
+    - uses: actions-rust-lang/setup-rust-toolchain@v2
+      with:
+        toolchain: stable
+        components: ${{ inputs.components }}
+        build-warnings: ''
+        cache-targets: false
+    - uses: actions/setup-python@v7
+      with:
+        python-version: '3.12.10'
+        architecture: x64
+    - uses: astral-sh/setup-uv@v10.4.2
+      with:
+        version: '0.13.13'
+    - name: 制备内嵌 Python 运行库
+      shell: pwsh
+      run: |
+        "PYO3_PYTHON=$((Get-Command python.exe).Source)" | Add-Content -LiteralPath $env:GITHUB_ENV
+        powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\tools\prepare-python.ps1
+    - uses: actions/setup-node@v7
+      with:
+        node-version: '22'
+        cache: npm
+        cache-dependency-path: frontend/package-lock.json
+    - name: 安装前端依赖
+      shell: pwsh
+      working-directory: frontend
+      run: npm ci

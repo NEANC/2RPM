@@ -1,0 +1,56 @@
+name: 单元测试
+
+on:
+  push:
+    branches: [v5]
+  pull_request:
+    branches: [v5]
+  workflow_dispatch:
+  workflow_call:
+
+concurrency:
+  group: unit-tests-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-windows
+        with:
+          components: rustfmt, clippy
+
+      - name: 检查 Rust 格式
+        uses: actions-rust-lang/rustfmt@v1
+
+      - name: 检查依赖锁并测试 Python 通知模块
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          uv lock --check
+          uv sync --locked --python $env:PYO3_PYTHON
+          uv run --locked --offline python -m pytest -q
+
+      - name: 运行前端类型检查、单元测试和浏览器测试
+        working-directory: frontend
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          npm run typecheck
+          npm test
+          npx playwright install chromium
+          npm run test:e2e
+
+      - name: 运行 Clippy 和 Rust 调试版、发行版测试
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+          cargo test --workspace --release --locked
+
+      - name: 隔离验证内嵌运行库
+        run: powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\tools\test-python-runtime.ps1 -Release

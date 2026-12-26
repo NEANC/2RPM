@@ -1,4 +1,4 @@
-name: Windows Rust、Vue 与内嵌 Python
+name: 构建并发布
 
 on:
   push:
@@ -16,17 +16,20 @@ permissions:
   contents: read
 
 jobs:
+  tests:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    uses: ./.github/workflows/UnitTests.yml
+
   windows:
+    name: 构建并验收 Windows x64 安装版和便携版
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: ${{ github.ref_type == 'tag' && '0' || '1' }}
           persist-credentials: false
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.12.10'
-          architecture: x64
+      - uses: ./.github/actions/setup-windows
+
       - name: 确认标签版本与 v5 分支历史
         if: github.event_name == 'push' && github.ref_type == 'tag'
         shell: python
@@ -42,57 +45,12 @@ jobs:
           if subprocess.run(["git", "merge-base", "--is-ancestor", "HEAD", "refs/remotes/origin/v5"]).returncode:
               raise SystemExit("只允许发布已进入 v5 分支的提交")
 
-      - name: 锁定推送依赖并制备内嵌运行库
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          python -m pip install --disable-pip-version-check uv==0.13.13
-          $python = (Get-Command python.exe).Source
-          "PYO3_PYTHON=$python" | Add-Content -LiteralPath $env:GITHUB_ENV
-          uv lock --check
-          uv sync --locked --python $python
-          uv run --locked --offline python -m pytest -q
-          powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\tools\prepare-python.ps1
-
-      - uses: actions/setup-node@v6
-        with:
-          node-version: '22'
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
-
-      - name: 构建和测试内嵌界面
+      - name: 构建内嵌界面
         working-directory: frontend
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          npm ci
-          npm run typecheck
-          npm test
-          npx playwright install chromium
-          npm run test:e2e
+        run: npm run build
 
-      - name: 配置 Windows Rust 工具链
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
-          rustup default stable
-          rustc --version
-
-      - name: 检查格式和静态诊断
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          cargo fmt --all --check
-          cargo clippy --workspace --all-targets --locked -- -D warnings
-
-      - name: 运行调试版和发行版 Rust 测试
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          cargo test --workspace --locked
-          cargo test --workspace --release --locked
-
-      - name: 构建宿主与启动器并隔离验证运行库
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          cargo build --workspace --release --locked
-          powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\tools\test-python-runtime.ps1 -Release
+      - name: 构建宿主与启动器
+        run: cargo build --workspace --release --locked
 
       - name: 校验 CLI 示例配置
         run: |
@@ -100,7 +58,7 @@ jobs:
           .\target\release\2RPM.exe --version
           .\target\release\2RPM.exe --check -c "$PWD\crates\core\src\default.yaml"
 
-      - uses: actions/setup-dotnet@v5
+      - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: '10.0.x'
 
@@ -131,14 +89,52 @@ jobs:
           if-no-files-found: error
           path: target/dist/*
 
+  notes:
+    name: 生成发布摘要
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 选择上一条可达的 GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pattern=$(python3 tools/release-range.py "$GITHUB_REF_NAME")
+          echo "GIT_CLIFF_TAG_PATTERN=$pattern" >> "$GITHUB_ENV"
+
+      - id: cliff
+        uses: orhun/git-cliff-action@v4
+        with:
+          config: .github/cliff.toml
+          args: --current --offline --output CHANGELOG.md
+
+      - name: 核对摘要与发布标签
+        env:
+          NOTES_VERSION: ${{ steps.cliff.outputs.version }}
+        run: '[[ "$NOTES_VERSION" == "$GITHUB_REF_NAME" && -s CHANGELOG.md ]]'
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-notes
+          path: CHANGELOG.md
+          if-no-files-found: error
+
   publish:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v5.')
-    needs: windows
+    needs: [tests, windows, notes]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-notes
+
+      - uses: actions/download-artifact@v8
         with:
           name: 2RPM-Windows-x64
           path: dist
@@ -167,7 +163,7 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           prerelease: ${{ contains(github.ref_name, '-') }}
-          generate_release_notes: true
+          body_path: CHANGELOG.md
           fail_on_unmatched_files: true
           files: |
             dist/NEANC.2RPM-win-Setup.exe
