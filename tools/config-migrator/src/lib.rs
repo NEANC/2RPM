@@ -58,7 +58,7 @@ fn patch(text: &str, edits: Vec<Value>) -> Result<String, String> {
 
 /// 转换当前使用的监视目标，保留推送、日志和用户自定义动作。
 pub fn transform(source: &str) -> Result<(String, Vec<String>), String> {
-    let text = scalars::normalize(source.trim_start_matches('\u{feff}'))?;
+    let text = scalars::normalize(source.trim_start_matches('\u{feff}'));
     let mut data = parse(&text)?;
     let mut notes = vec![];
     if !has(&data, &["monitor", "monitor_settings"]) {

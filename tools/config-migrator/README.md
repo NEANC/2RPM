@@ -1,30 +1,20 @@
 # 2RPM 旧版配置迁移器
 
-在 Windows 上双击选取 v3、v4 的 YAML 配置，或把文件拖到程序上。程序在原目录另存为 `原名.v5.yaml`，保留原件和已有副本。内置的 2RPM 5.0.0 只执行 `--check`，不会启动监视或发送推送。生成的副本可能包含原配置中的通知密钥，请妥善保管。
+双击 EXE 选取一个或多个 v3、v4 配置，或将 YAML 文件拖到程序图标上。校验通过后，在原目录生成 `原名.v5.yaml`。如已有同名副本，程序会跳过该文件。副本可能包含通知密钥，请和原件一样妥善保管。
+
+转换、文件操作及 Windows 原生界面均由 Rust 实现。迁移器只调用随附的正式版 `2RPM.exe --check`，不会运行监视目标、执行外部动作或发送通知。正式版的通知校验仍使用它自带的 Python 运行库，无需安装 Python。
 
 ## 本地构建
 
-在此目录使用 Python 3.12 x64，需包含 Tk。构建使用 `ruamel.yaml 0.18.6` 和 `PyInstaller 6.10.0`。测试另需 pytest、psutil、pywin32 和 Pillow，以及仓库的 v3、v4 历史标签。
+使用 Windows x64、Rust MSVC 工具链、MSVC 链接器和 Windows SDK。在本目录中构建独立的 Cargo 工作区，不参与主程序的发布流程。
 
-从 v5.0.0 的 `NEANC.2RPM-win-Portable.zip` 中取出 `current/` 下的以下内容，直接放入本目录的 `validator/`，保持 `python/` 的目录结构。
-
-```text
-validator/
-  2RPM.exe
-  LICENSE
-  python/
-  python3.dll
-  python312.dll
-  python312._pth
-  vcruntime140.dll
-  vcruntime140_1.dll
-```
+将 v5.0.0 的原始便携包放在 `validator/NEANC.2RPM-win-Portable.zip`，无需解压。构建脚本会核对 SHA-256，只嵌入只读校验所需的文件。若要更新校验器，请先核对新版本的依赖、版本标识和校验行为。
 
 ```powershell
-.\validator\2RPM.exe --version
-python -m pytest -q test_migrator.py
-python -m PyInstaller --noconfirm .\2RPM-旧版配置迁移器.spec
-python .\smoke.py
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --release
+cargo build --locked --release
 ```
 
-成品位于 `dist/2RPM-旧版配置迁移器.exe`。`smoke.py` 会在临时目录创建测试配置，打开并关闭本次构建的程序窗口。校验运行库、成品和测试截图均由本目录的 `.gitignore` 排除。
+默认产物为 `target/release/rpm-config-migrator.exe`，可单独复制使用。窗口测试需要交互式 Windows 桌面，使用临时文件验证多选、继续选择、取消、同名副本保护和错误脱敏。

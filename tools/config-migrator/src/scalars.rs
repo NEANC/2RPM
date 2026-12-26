@@ -52,9 +52,9 @@ fn literal<'a>(key: &str, text: &'a str) -> Option<(&'a str, &'a str)> {
 }
 
 /// 等长遮盖候选值后按 YAML 节点位置筛选，避免误改注释、同名字段和多行模板。
-pub(super) fn normalize(source: &str) -> Result<String, String> {
+pub(super) fn normalize(source: &str) -> String {
     if !source.contains("screenshot") || !source.contains(['`', '{', '[']) {
-        return Ok(source.into());
+        return source.into();
     }
     static KEY: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?:^|[\s,{])(?P<key>target|token|'target'|'token'|"(?:[^"\\\r\n]|\\.)*")[ \t]*:[ \t]*"#).unwrap()
@@ -88,7 +88,7 @@ pub(super) fn normalize(source: &str) -> Result<String, String> {
         }
     }
     if candidates.is_empty() {
-        return Ok(source.into());
+        return source.into();
     }
     let doc = Document::parse_recovering(masked).into_value();
     let mut edits = vec![];
@@ -111,5 +111,5 @@ pub(super) fn normalize(source: &str) -> Result<String, String> {
     for (span, value) in edits {
         out.replace_range(span.start..span.end, &value);
     }
-    Ok(out)
+    out
 }
