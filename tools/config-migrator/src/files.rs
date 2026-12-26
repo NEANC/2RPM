@@ -1,4 +1,5 @@
-use super::*;
+use crate::validator::Validator;
+use rpm_config_migrator::queue::{Queue, migrate};
 use std::fs;
 use tempfile::tempdir;
 
@@ -104,16 +105,46 @@ fn no_clobber_and_cleanup() {
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
 }
 
-/// 同目录批量报告只显示一次目录，让长路径下的文件名易于区分。
+/// 混合预览使用真实校验器，失败和冲突均不影响后续配置。
 #[test]
-fn report_groups_adjacent_files() {
+fn check_mixed_queue() {
     let dir = tempdir().unwrap();
-    let files = ["第一个.yaml", "另一个.yaml"].map(|name| dir.path().join(name));
-    for p in &files {
-        fs::write(p, "monitor: {target: a.exe}").unwrap();
+    let samples = [
+        ("保留.yaml", "monitor: {target: A.exe}"),
+        (
+            "错误.yaml",
+            "monitor: {target: A.exe}\npush: {templates: {on_end: {content: '{PRIVATE}'}}}",
+        ),
+        (
+            "计划 任务.yml",
+            "monitor: {monitor_mode: task_scheduler}\ntask: {task_name: '\\分组\\测试'}",
+        ),
+    ];
+    let dest = dir.path().join("保留.v5.yaml");
+    fs::write(&dest, "已有内容").unwrap();
+    let mut queue = Queue::default();
+    queue.add(
+        samples
+            .iter()
+            .map(|(name, input)| {
+                let path = dir.path().join(name);
+                fs::write(&path, input).unwrap();
+                path
+            })
+            .collect(),
+    );
+    let checker = Validator::prepare().unwrap();
+    queue.run(&false.into(), |p| checker.check(p), |_, _| {});
+    let rows = queue.rows();
+    assert_eq!(rows[0]["status"], "exists");
+    assert!(rows[1]["message"].as_str().unwrap().contains("on_end"));
+    assert!(!rows[1].to_string().contains("PRIVATE"));
+    assert_eq!(rows[2]["status"], "done");
+    assert_eq!(rows[2]["summary"]["kind"], "计划任务");
+    assert_eq!(fs::read_to_string(dest).unwrap(), "已有内容");
+    assert!(dir.path().join("计划 任务.v5.yaml").exists());
+    for (name, input) in samples {
+        assert_eq!(fs::read_to_string(dir.path().join(name)).unwrap(), input);
     }
-    let (n, report) = batch(&files);
-    assert_eq!(n, 2);
-    assert!(report.contains("第一个.v5.yaml") && report.contains("另一个.v5.yaml"));
-    assert_eq!(report.matches(dir.path().to_str().unwrap()).count(), 1);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 5);
 }

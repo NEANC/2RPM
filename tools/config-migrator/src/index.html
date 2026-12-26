@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+  <title>2RPM 旧版配置迁移器</title>
+  <style>/*STYLE*/</style>
+</head>
+<body>
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <path id="pulse" d="M2 12h5l3-8 4 16 3-8h5"/>
+    <path id="folder" d="M3 19V5h7l2 3h9v11Z M3 11h18"/>
+    <path id="plus" d="M5 12h14M12 5v14"/>
+    <path id="arrow" d="M4 12h16m-6-6 6 6-6 6"/>
+    <path id="again" d="M20 10a8 8 0 1 0-1 6m1-12v6h-6"/>
+    <path id="sun" d="M16 12a4 4 0 1 1-8 0 4 4 0 1 1 8 0M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5M17.5 17.5 19 19m0-14-1.5 1.5m-11 11L5 19"/>
+    <path id="moon" d="M20 15A9 9 0 0 1 9 4a9 9 0 1 0 11 11Z"/>
+    <path id="info" d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M9.3 9a2.8 2.8 0 1 1 4.2 2.5c-1.4.8-1.5 1.3-1.5 2.1m0 3h.01"/>
+    <path id="shield" d="M12 2.5 20 6v5c0 5-3.2 8.2-8 10.5C7.2 19.2 4 16 4 11V6ZM8.5 12l2.2 2.2 4.8-5"/>
+    <path id="copy" d="M9 8h12v13H9z M6 16H3V3h12v2"/>
+    <path id="file" d="M5 3h9l5 5v13H5Z M14 3v5h5M9 12h6m-6 4h5"/>
+    <path id="check" d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M8 12l3 3 5-6"/>
+    <path id="close" d="m6 6 12 12M6 18 18 6"/>
+    <path id="stopIcon" d="M5 5h14v14H5z"/>
+  </svg>
+  <header>
+    <span class="logo"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#pulse"/></svg></span>
+    <h1>2RPM <span>配置迁移器</span></h1>
+    <span class="release">v5.0.0</span>
+    <button id="theme" class="plain icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use/></svg></button>
+    <button id="help" class="plain"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#info"/></svg>使用帮助</button>
+  </header>
+
+  <main id="empty">
+    <section class="drop">
+      <svg class="art" viewBox="0 0 288 126" aria-hidden="true">
+        <g fill="none" stroke="var(--faint)" stroke-width="2">
+          <circle cx="19" cy="74" r="3"/><circle cx="257" cy="47" r="3"/>
+          <path d="M25 30v12m-6-6h12m185 63v12m-6-6h12M136 15v8m-4-4h8"/>
+        </g>
+        <g class="sheet" transform="translate(40 22) rotate(-11 25 39)">
+          <rect width="54" height="73" rx="8"/><path d="M12 17h30M12 26h20"/>
+          <text x="12" y="56">v3</text>
+        </g>
+        <g class="sheet" transform="translate(90 34) rotate(5 27 37)">
+          <rect width="54" height="73" rx="8"/><path d="M12 17h30M12 26h20"/>
+          <text x="12" y="56">v4</text>
+        </g>
+        <g stroke="var(--accent)" stroke-width="2.5" stroke-linecap="round" fill="none">
+          <path d="M155 68h.1m7 0h10m-5-5 5 5-5 5"/>
+        </g>
+        <g transform="translate(183 21)">
+          <path fill="var(--accent)" d="M9 0h33l18 18v53q0 9-9 9H9q-9 0-9-9V9Q0 0 9 0"/>
+          <path fill="var(--fold)" d="M42 0v12q0 6 6 6h12Z"/>
+          <text x="13" y="50" fill="var(--on)" font-size="28">v5</text>
+          <circle cx="54" cy="73" r="15" stroke="var(--panel)" stroke-width="4" fill="var(--accent)"/>
+          <path d="m48 73 4 4 8-9" fill="none" stroke="var(--on)" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+        </g>
+      </svg>
+      <h2>拖放旧版配置到这里</h2>
+      <p>支持 2RPM v3、v4 的 .yaml 和 .yml 文件，可一次添加多份</p>
+      <button id="pick" class="primary" aria-keyshortcuts="Control+O">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#folder"/></svg>添加配置文件 <kbd>Ctrl + O</kbd>
+      </button>
+    </section>
+    <div class="features">
+      <div><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#shield"/></svg><div><b>保留原文件</b><p>添加后先预览，确认再迁移</p></div></div>
+      <div><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#copy"/></svg><div><b>同目录另存</b><p>生成 .v5.yaml，跳过同名副本</p></div></div>
+      <div><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#check"/></svg><div><b>本地校验</b><p>不启动监视目标，不发送通知</p></div></div>
+    </div>
+  </main>
+
+  <main id="workspace" hidden>
+    <section id="queue">
+      <div class="bar">
+        <h2>文件列表 <span id="count"></span></h2>
+        <button class="plain" id="clear" title="仅清空列表，保留磁盘文件">清空</button>
+        <button id="add" aria-keyshortcuts="Control+O" title="添加配置文件 (Ctrl + O)"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#plus"/></svg>添加</button>
+      </div>
+      <nav aria-label="配置文件" id="list"></nav>
+      <template id="item">
+        <button class="item">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#file"/></svg>
+          <span class="source"><b></b><small></small></span>
+          <span class="badge"></span>
+        </button>
+      </template>
+    </section>
+    <section id="detail">
+      <div class="bar">
+        <h2>迁移预览</h2>
+        <button class="plain" id="reload"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#again"/></svg>重新检查</button>
+        <button class="plain" id="remove" title="从列表移出，保留磁盘文件"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#close"/></svg>移出</button>
+      </div>
+      <div id="preview" tabindex="0">
+        <h3 id="name"></h3>
+        <p id="directory"></p>
+        <p id="message" hidden></p>
+        <dl id="fields">
+          <dt>配置格式</dt><dd><span id="version"></span><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#arrow"/></svg><b>v5.0.0</b></dd>
+          <dt>运行模式</dt><dd id="mode"></dd>
+          <dt id="kind"></dt><dd id="target"></dd>
+          <dt>推送通道</dt><dd id="channels"></dd>
+        </dl>
+        <div id="notes"></div>
+        <div id="result">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#folder"/></svg>
+          <div><small id="destination"></small><b id="output"></b></div>
+          <button id="open" hidden>打开文件夹</button>
+        </div>
+      </div>
+    </section>
+    <footer>
+      <div role="status">
+        <b id="summary"></b>
+        <progress id="progress" hidden></progress>
+        <p id="hint"></p>
+      </div>
+      <button id="start" class="primary" aria-keyshortcuts="Control+Enter"><span></span><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#arrow"/></svg></button>
+      <button id="stop" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#stopIcon"/></svg><span>停止迁移</span></button>
+    </footer>
+  </main>
+
+  <div id="drag" hidden>松开鼠标，添加到文件列表</div>
+  <div id="notice" role="status" hidden></div>
+  <dialog id="guide" aria-labelledby="guideTitle">
+    <h2 id="guideTitle">如何迁移旧版配置</h2>
+    <ol>
+      <li><b>添加配置</b><p>点击添加或按 Ctrl + O 多选文件，也可以拖到窗口或程序图标上。移出和清空只改变列表。</p></li>
+      <li><b>核对预览</b><p>逐份查看监视目标，文件名前的黄点表示有迁移提示。“v4 / v5”表示两版共用的配置格式。修改原件或移走同名副本后，点击“重新检查”。</p></li>
+      <li><b>校验并另存</b><p>点击“开始迁移”或按 Ctrl + Enter 处理全部待迁移项。通过 v5.0.0 校验后，任务.yml 会在原目录另存为 任务.v5.yaml。停止或关闭窗口时会先处理完当前文件。</p></li>
+    </ol>
+    <p>校验不会运行监视目标、外部动作或发送通知。副本可能含通知密钥，请和原文件一样妥善保管。</p>
+    <form method="dialog"><button class="primary" autofocus>知道了</button></form>
+  </dialog>
+  <script>/*SCRIPT*/</script>
+</body>
+</html>

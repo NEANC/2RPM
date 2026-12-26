@@ -29,88 +29,60 @@ fn wait_for(pid: u32, title: &str) -> Option<HWND> {
     None
 }
 
-/// 混合批量拖入、已有文件保护、未运行程序、继续选择及取消。
-#[test]
-fn batch_and_select_again() {
-    let dir = tempdir().unwrap();
-    let cwd = dir.path();
-    let samples = [
-        (
-            "进程.YmL",
-            "monitor_settings: {process_name: Demo.exe, monitor_loop_interval: 275}",
-        ),
-        ("保留.yaml", "monitor: {target: A.exe}"),
-        (
-            "错误.yaml",
-            "monitor: {target: A.exe}\npush: {templates: {on_end: {content: '{PRIVATE}'}}}",
-        ),
-        (
-            "计划 任务.yaml",
-            r"monitor: {monitor_mode: task_scheduler}
-task: {task_name: '\分组\测试'}",
-        ),
-        (
-            "启动.yaml",
-            r"monitor: {mode: launch, target: '.\不会执行.cmd'}",
-        ),
-    ];
-    for (name, input) in samples {
-        fs::write(cwd.join(name), input).unwrap();
-    }
-    fs::write(cwd.join("保留.v5.yaml"), "已有内容").unwrap();
-    fs::write(cwd.join("不会执行.cmd"), r#"@echo Fail > "%~dp0ran""#).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_rpm-config-migrator"))
-        .current_dir(cwd)
-        .args(samples.map(|(name, _)| name))
-        .spawn()
-        .unwrap();
-    let Some(result) = wait_for(child.id(), "2RPM 旧版配置迁移器") else {
-        let _ = child.kill();
-        panic!("未显示结果窗口")
-    };
-    let mut buffer = [0u16; 4096];
-    // SAFETY: 系统复制 WM_GETTEXT 文本，按钮 ID 取自本工具的资源文件。
-    let len = unsafe {
-        let count = SendMessageW(
-            GetDlgItem(result, 102),
-            WM_GETTEXT,
-            buffer.len(),
-            buffer.as_mut_ptr() as isize,
-        );
-        PostMessageW(result, WM_COMMAND, IDRETRY as usize, 0);
-        count as usize
-    };
-    let Some(picker) = wait_for(child.id(), "选择 2RPM v3 / v4 配置文件（可多选）")
-    else {
-        let _ = child.kill();
-        panic!("未显示文件选择框")
-    };
-    // SAFETY: 已验证窗口属于本次启动的进程。
+/// 找到本次窗口内已注册 OLE 拖放的子窗口，不读取接口内容。
+unsafe extern "system" fn registered(hwnd: HWND, found: isize) -> i32 {
+    let key = "OleDropTargetInterface\0"
+        .encode_utf16()
+        .collect::<Vec<_>>();
+    // SAFETY: 枚举是同步的，调用方的标记在整个枚举期间有效。
     unsafe {
-        PostMessageW(picker, WM_CLOSE, 0, 0);
+        let present = !GetPropW(hwnd, key.as_ptr()).is_null();
+        *(found as *mut bool) = present;
+        (!present) as i32
     }
-    if wait_timeout::ChildExt::wait_timeout(&mut child, Duration::from_secs(5))
-        .unwrap()
-        .is_none()
-    {
-        let _ = child.kill();
-        panic!("取消后未退出");
+}
+
+/// 双击和拖到程序图标都进入主窗口，预览期间不得写入或强制弹出选取框。
+#[test]
+fn opens_main_window_before_migrating() {
+    let dir = tempdir().unwrap();
+    let input = "monitor_settings: {process_name: Demo.exe, monitor_loop_interval: 275}";
+    let src = dir.path().join("原始 配置.YmL");
+    fs::write(&src, input).unwrap();
+    for paths in [vec![src.clone()], vec![]] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rpm-config-migrator"))
+            .current_dir(dir.path())
+            .args(paths)
+            .spawn()
+            .unwrap();
+        let Some(hwnd) = wait_for(child.id(), "2RPM 旧版配置迁移器") else {
+            let _ = child.kill();
+            panic!("未显示主窗口")
+        };
+        sleep(Duration::from_millis(800));
+        // SAFETY: 确认本次启动的主窗口未被模态文件框阻塞后请求关闭。
+        let (enabled, drop_target) = unsafe {
+            let enabled = GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_DISABLED == 0;
+            let mut drop_target = false;
+            EnumChildWindows(hwnd, Some(registered), (&raw mut drop_target) as isize);
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            (enabled, drop_target)
+        };
+        if wait_timeout::ChildExt::wait_timeout(&mut child, Duration::from_secs(6))
+            .unwrap()
+            .is_none()
+        {
+            let _ = child.kill();
+            panic!("无法关闭主窗口");
+        }
+        assert!(enabled);
+        assert!(drop_target, "WebView2 子窗口没有注册文件拖放");
+        assert!(child.wait().unwrap().success());
+        assert_eq!(fs::read_to_string(&src).unwrap(), input);
+        assert_eq!(
+            fs::read_dir(dir.path()).unwrap().count(),
+            1,
+            "未确认时不能生成副本"
+        );
     }
-    assert!(child.wait().unwrap().success());
-    let report = String::from_utf16_lossy(&buffer[..len]);
-    assert!(
-        report.contains("已存在") && report.contains("on_end") && !report.contains("PRIVATE"),
-        "{report}"
-    );
-    for (name, input) in samples {
-        assert_eq!(fs::read_to_string(cwd.join(name)).unwrap(), input);
-    }
-    assert_eq!(
-        fs::read_to_string(cwd.join("保留.v5.yaml")).unwrap(),
-        "已有内容"
-    );
-    for success in ["进程", "计划 任务", "启动"] {
-        assert!(cwd.join(format!("{success}.v5.yaml")).exists());
-    }
-    assert_eq!(fs::read_dir(cwd).unwrap().count(), 10);
 }

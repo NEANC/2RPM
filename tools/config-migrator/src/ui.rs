@@ -1,78 +1,96 @@
-//! Windows 原生多选框和可滚动的只读迁移报告。
-use std::{
-    path::PathBuf,
-    ptr::{null, null_mut},
+//! 本地 WebView2 窗口。前端只能按编号请求操作，不能自行指定磁盘路径。
+use super::{Action, Message, TITLE};
+use serde_json::json;
+use std::{env, path::PathBuf};
+use tao::{
+    dpi::{LogicalSize, PhysicalPosition},
+    event_loop::{EventLoop, EventLoopProxy},
+    platform::windows::{IconExtWindows, WindowBuilderExtWindows},
+    window::{Icon, Window, WindowBuilder},
 };
-use windows_sys::Win32::{
-    Foundation::HWND, System::LibraryLoader::GetModuleHandleW, UI::WindowsAndMessaging::*,
+use wry::{
+    DragDropEvent, NewWindowResponse, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows,
 };
 
-/// 创建任何窗口前启用系统 DPI 缩放。
-pub(super) fn init() {
-    // SAFETY: 无参数，进程启动时只调用一次。
-    unsafe {
-        SetProcessDPIAware();
-    }
-}
-
-/// 返回明确选择的文件，取消时不处理任何目录。
-pub(super) fn choose() -> Option<Vec<PathBuf>> {
+/// 取消系统选择框后继续保留主窗口和原有列表。
+pub(super) fn choose(window: &Window) -> Option<Vec<PathBuf>> {
     rfd::FileDialog::new()
+        .set_parent(window)
         .set_title("选择 2RPM v3 / v4 配置文件（可多选）")
         .add_filter("YAML 配置文件", &["yaml", "yml"])
         .pick_files()
 }
 
-/// 把 Rust 字符串交给同步的 Win32 文本接口。
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain([0]).collect()
+/// 初始尺寸按屏幕缩放，主窗口居中，文件拖放统一交给 WebView2。
+fn window(events: &EventLoop<Message>) -> Result<Window, tao::error::OsError> {
+    let icon = Icon::from_resource(32512, None).ok();
+    let mut builder = WindowBuilder::new()
+        .with_title(TITLE)
+        .with_window_icon(icon.clone())
+        .with_taskbar_icon(icon)
+        .with_visible(false)
+        // Tao 在这里初始化 OLE，否则 WebView2 子窗口无法注册文件投放。
+        .with_drag_and_drop(true)
+        .with_min_inner_size(LogicalSize::new(680, 450));
+    if let Some(screen) = events.primary_monitor() {
+        let scale = screen.scale_factor();
+        let size = screen.size().to_logical::<f64>(scale);
+        let width = (size.width - 48.0).clamp(680.0, 940.0);
+        let height = (size.height - 104.0).clamp(450.0, 650.0);
+        let origin = screen.position();
+        builder = builder
+            .with_inner_size(LogicalSize::new(width, height))
+            .with_position(PhysicalPosition::new(
+                origin.x + ((size.width - width) * scale / 2.0) as i32,
+                origin.y + ((size.height - height - 72.0) * scale / 2.0).max(0.0) as i32,
+            ));
+    }
+    builder.build(events)
 }
 
-/// 初始化时复制报告内容，按钮与关闭事件只返回用户选择。
-unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
-    // SAFETY: 仅由下方同步 DialogBoxParamW 调用，传入的两段文本活到对话框关闭。
-    unsafe {
-        match msg {
-            WM_INITDIALOG => {
-                let text = &*(l as *const [Vec<u16>; 2]);
-                SetDlgItemTextW(hwnd, 101, text[0].as_ptr());
-                SetDlgItemTextW(hwnd, 102, text[1].as_ptr());
-                let icon = LoadIconW(GetModuleHandleW(null()), 32512 as *const u16);
-                SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, icon as isize);
-                SendMessageW(hwnd, WM_NEXTDLGCTL, GetDlgItem(hwnd, IDOK) as usize, 1);
-                0
+/// 只加载内嵌页面。系统运行时的缓存放在用户数据目录，避免在桌面生成附属文件夹。
+pub(super) fn build(
+    events: &EventLoop<Message>,
+    proxy: EventLoopProxy<Message>,
+) -> Result<(Window, WebView), Box<dyn std::error::Error>> {
+    let window = window(events)?;
+    let cache = env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(env::temp_dir)
+        .join("2RPM")
+        .join("ConfigMigrator");
+    let mut context = WebContext::new(Some(cache));
+    let page = include_str!("index.html")
+        .replace("/*STYLE*/", include_str!("app.css"))
+        .replace("/*SCRIPT*/", include_str!("app.js"));
+    let ipc = proxy.clone();
+    // WebView2 将 NavigateToString 报作 data: 导航，只允许这次内嵌页面加载。
+    let first = std::cell::Cell::new(true);
+    let view = WebViewBuilder::new_with_web_context(&mut context)
+        .with_incognito(true)
+        .with_html(page)
+        .with_devtools(false)
+        .with_browser_accelerator_keys(false)
+        .with_default_context_menus(false)
+        .with_navigation_handler(move |url| {
+            first.replace(false) && (url == "about:blank" || url.starts_with("data:text/html"))
+        })
+        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+        .with_ipc_handler(move |request| {
+            if let Ok(action) = serde_json::from_str::<Action>(request.body()) {
+                let _ = ipc.send_event(Message::Request(action));
             }
-            WM_COMMAND if matches!(w as u16 as i32, IDOK | IDCANCEL | IDRETRY) => {
-                EndDialog(hwnd, w as u16 as isize);
-                1
+        })
+        .with_drag_drop_handler(move |event| {
+            let active = matches!(event, DragDropEvent::Enter { .. });
+            if !matches!(event, DragDropEvent::Over { .. }) {
+                let _ = proxy.send_event(Message::Update(json!({"drag":active})));
             }
-            WM_CLOSE => {
-                EndDialog(hwnd, IDCANCEL as isize);
-                1
+            if let DragDropEvent::Drop { paths, .. } = event {
+                let _ = proxy.send_event(Message::Request(Action::Add(paths)));
             }
-            _ => 0,
-        }
-    }
-}
-
-/// 显示本次结果，按“继续选择”才开始下一批。
-pub(super) fn again(summary: &str, report: &str) -> bool {
-    let text = [wide(summary), wide(report)];
-    // SAFETY: 资源 100 来自 dialog.rc，参数在整个模态调用期间有效。
-    let result = unsafe {
-        DialogBoxParamW(
-            GetModuleHandleW(null()),
-            100 as *const u16,
-            null_mut(),
-            Some(dialog),
-            &text as *const _ as isize,
-        )
-    };
-    if result == -1 {
-        rfd::MessageDialog::new()
-            .set_title("2RPM 旧版配置迁移器")
-            .set_description(format!("{summary}\r\n\r\n{report}"))
-            .show();
-    }
-    result == IDRETRY as isize
+            true
+        })
+        .build(&window)?;
+    Ok((window, view))
 }

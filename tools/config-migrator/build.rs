@@ -38,9 +38,9 @@ fn package_validator() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// 独立编译图标和原生对话框，不修改主程序的资源与版本。
+/// 独立编译迁移器图标，不修改主程序的资源与版本。
 fn main() -> Result<(), Box<dyn Error>> {
-    for path in [PORTABLE, "icon.ico", "dialog.rc", "build.rs"] {
+    for path in [PORTABLE, "icon.ico", "build.rs"] {
         println!("cargo:rerun-if-changed={path}");
     }
     package_validator()?;
@@ -53,7 +53,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         </assembly>"#)
         .set("ProductName", "2RPM 旧版配置迁移器")
         .set("FileDescription", "2RPM 旧版配置迁移器")
-        .append_rc_content(include_str!("dialog.rc"))
         .compile()?;
     Ok(())
 }

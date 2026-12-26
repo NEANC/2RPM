@@ -37,9 +37,10 @@ fn summary(result: &Conversion) -> Value {
         Some("watch") | None => "等待运行",
         _ => "未知模式",
     };
-    let kind = if target.starts_with('\\') && !target.starts_with("\\\\") {
+    let normalized = target.trim().replace('/', "\\");
+    let kind = if normalized.starts_with('\\') && !normalized.starts_with("\\\\") {
         "计划任务"
-    } else if target.contains(['\\', '/']) {
+    } else if normalized.contains('\\') {
         "程序路径"
     } else {
         "进程名称"
@@ -135,6 +136,9 @@ pub fn migrate(
 impl Entry {
     /// 错误信息由内部固定诊断生成，已有副本独立标记。
     fn fail(&mut self, reason: String) {
+        if reason == CHANGED {
+            self.summary = Value::Null;
+        }
         self.status = if reason == EXISTS { "exists" } else { "error" };
         self.message = reason;
     }
@@ -167,8 +171,9 @@ impl Entry {
 }
 
 impl Queue {
-    /// 同一个 Windows 路径在当前列表中只添加一次。
-    pub fn add(&mut self, paths: Vec<PathBuf>) {
+    /// 同一个 Windows 路径在当前列表中只添加一次，返回跳过的重复项数。
+    pub fn add(&mut self, paths: Vec<PathBuf>) -> usize {
+        let mut duplicates = 0;
         for path in paths {
             let source = std::path::absolute(&path).unwrap_or(path);
             if self.entries.iter().any(|e| {
@@ -176,6 +181,7 @@ impl Queue {
                     .as_os_str()
                     .eq_ignore_ascii_case(source.as_os_str())
             }) {
+                duplicates += 1;
                 continue;
             }
             let mut entry = Entry {
@@ -190,6 +196,7 @@ impl Queue {
             self.entries.push(entry);
             self.next += 1;
         }
+        duplicates
     }
 
     /// 返回当前列表和预览，排除校验数据和原始配置。

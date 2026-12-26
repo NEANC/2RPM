@@ -134,3 +134,47 @@ fn no_raw_fields() {
     q.add(vec![path]);
     assert!(!q.rows()[0].to_string().contains("PRIVATE"));
 }
+
+/// 兼容格式同正式版一样按 Windows 路径识别正斜杠任务和网络文件。
+#[test]
+fn preview_classifies_windows_targets() {
+    let dir = tempdir().unwrap();
+    let mut q = Queue::default();
+    let paths = ["/分组/备份", "//server/share/app.exe", "demo.exe"]
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let path = dir.path().join(format!("{index}.yaml"));
+            fs::write(&path, format!("monitor: {{target: '{name}'}}")).unwrap();
+            path
+        });
+    assert_eq!(q.add(paths.collect()), 0);
+    let rows = q.rows();
+    assert_eq!(rows[0]["summary"]["kind"], "计划任务");
+    assert_eq!(rows[1]["summary"]["kind"], "程序路径");
+    assert_eq!(rows[2]["summary"]["kind"], "进程名称");
+}
+
+/// 真实校验结束前再次保存原件，旧版本的摘要和临时副本都不能保留。
+#[test]
+fn changed_during_validation() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("任务.yaml");
+    fs::write(&path, "monitor: {target: old.exe}").unwrap();
+    let mut q = Queue::default();
+    q.add(vec![path.clone()]);
+    q.run(
+        &false.into(),
+        |_| {
+            fs::write(&path, "monitor: {target: new.exe}").unwrap();
+            Ok(())
+        },
+        |_, _| {},
+    );
+    let row = &q.rows()[0];
+    assert_eq!(row["status"], "error");
+    assert!(row["summary"].is_null());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    q.reload(0);
+    assert_eq!(q.rows()[0]["summary"]["target"], "new.exe");
+}
